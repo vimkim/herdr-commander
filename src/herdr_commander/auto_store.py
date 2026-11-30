@@ -133,6 +133,31 @@ def _norm_cwd(cwd: str | None) -> str | None:
     return os.path.normpath(os.path.abspath(os.path.expanduser(cwd.strip())))
 
 
+def is_commander_self_space(
+    space: SpaceSnapshot,
+    *,
+    commander_workspace_id: str | None = None,
+    commander_cwd: str | None = None,
+) -> bool:
+    """Return True when `space` is the Commander's own workspace."""
+    if space.is_self:
+        return True
+    if commander_workspace_id and space.workspace_id == commander_workspace_id:
+        return True
+    pane_cwd = _norm_cwd(space.primary_pane.cwd if space.primary_pane else None)
+    norm_cmd_cwd = _norm_cwd(commander_cwd)
+    if norm_cmd_cwd is not None:
+        if pane_cwd == norm_cmd_cwd and space.label == "herdr-commander":
+            return True
+    elif (
+        space.label == "herdr-commander"
+        and pane_cwd is not None
+        and (pane_cwd == "/temp/herdr-commander" or pane_cwd.endswith("/temp/herdr-commander"))
+    ):
+        return True
+    return False
+
+
 def _is_pid_alive(pid: int | None) -> bool:
     if pid is None or pid <= 0:
         return False
@@ -1256,7 +1281,17 @@ class AutoStore:
         """Sync live Herdr spaces into SQLite WAL, rebinding natural keys after restarts."""
         ts = time.time() if now is None else now
         snippets = blocked_snippets or {}
-        live_spaces = [s for s in spaces if not s.is_self and not s.deleted_hint]
+        cmd_ws, cmd_cwd = self.get_commander_identity()
+        live_spaces = [
+            s
+            for s in spaces
+            if not s.deleted_hint
+            and not is_commander_self_space(
+                s,
+                commander_workspace_id=cmd_ws,
+                commander_cwd=cmd_cwd,
+            )
+        ]
 
         rebound_count = 0
         new_events = 0
@@ -2107,6 +2142,38 @@ class AutoStore:
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_decide_summary', ?)",
                     (summary,),
                 )
+
+    def set_commander_identity(self, workspace_id: str | None, cwd: str | None) -> None:
+        """Persist Commander workspace_id and normalized cwd in `meta`."""
+        ws = workspace_id.strip() if workspace_id and workspace_id.strip() else None
+        norm_cwd = _norm_cwd(cwd)
+        if ws is None and norm_cwd is None:
+            return
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                if ws is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) "
+                        "VALUES ('commander_workspace_id', ?)",
+                        (ws,),
+                    )
+                if norm_cwd is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('commander_cwd', ?)",
+                        (norm_cwd,),
+                    )
+
+    def get_commander_identity(self) -> tuple[str | None, str | None]:
+        """Return persisted `(commander_workspace_id, commander_cwd)` from `meta`."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM meta "
+                "WHERE key IN ('commander_workspace_id', 'commander_cwd')"
+            ).fetchall()
+        mapping = {str(r["key"]): str(r["value"]) for r in rows}
+        ws = mapping.get("commander_workspace_id") or None
+        cwd = _norm_cwd(mapping.get("commander_cwd"))
+        return ws, cwd
 
     def record_audit_entry(
         self,

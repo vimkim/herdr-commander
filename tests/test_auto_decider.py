@@ -999,6 +999,300 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             self.assertEqual(res.decisions[0].outcome, "aborted:stale_output")
             self.assertEqual(sent, [])
 
+    def test_hard_stop_1_refinements_for_w2pq_w2tt_w2qp_and_llm_hallucination(self) -> None:
+        # 1. w2PQ: future-conditional `/cubrid-pr-merge` + actual reviewer question -> ALLOWED.
+        w2pq = self._candidate(
+            pr="8736",
+            pane_text=(
+                "다음 단계:\n"
+                "- 리뷰 승인이 모두 끝나면 CI를 확인하고, "
+                "그 뒤 `/cubrid-pr-merge 8736`을 실행하시면 됩니다.\n\n"
+                "다음으로 TC PR private-ex#5146의 리뷰어를 정해 주세요(ssihil 추천)."
+            ),
+        )
+        res_w2pq = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "accept_recommended",
+                "summary": "TC PR private-ex#5146 리뷰어로 ssihil 지정",
+                "reason": "recommended reviewer",
+                "reply_prompt": "리뷰어는 ssihil로 지정하고 PR 제목/본문은 제안대로 진행해 주세요.",
+            },
+            w2pq,
+        )
+        self.assertEqual(res_w2pq["action"], "accept_recommended")
+        self.assertIsNone(res_w2pq["enforced_override"])
+
+        # 2. w2TT: non-CUBRID repo mentioning `rules/pr-final-merge-handoff.md`
+        #    + local main merge -> ALLOWED.
+        w2tt = DecideCandidate(
+            workspace_id="w2TT",
+            binding_key="cwd:/home/vimkim/gh/my-cubrid-skills",
+            label="my-cubrid-skills",
+            pane_id="w2TT:p1",
+            cwd="/home/vimkim/gh/my-cubrid-skills",
+            ticket=None,
+            pr_number=None,
+            tracker_id=None,
+            attention="done",
+            agent_kind="agy",
+            revision=10,
+            content_hash="def12345" * 8,
+            pane_text=(
+                "rules/pr-final-merge-handoff.md 규칙 정리가 끝났습니다.\n"
+                "Tier-1 로컬 main 브랜치에 지금 머지할까요?\n"
+                "1. 지금 처리 (Recommended)"
+            ),
+            detection_text="",
+        )
+        res_w2tt = enforce_hard_stops(
+            {
+                "workspace_id": "w2TT",
+                "action": "accept_recommended",
+                "summary": "rules/pr-final-merge-handoff.md 로컬 main 반영 진행",
+                "reason": "Tier-1 local repo update",
+                "recommended_option": "1. 지금 처리 (Recommended)",
+                "reply_prompt": "1. 지금 처리해 주세요.",
+            },
+            w2tt,
+        )
+        self.assertEqual(res_w2tt["action"], "accept_recommended")
+        self.assertIsNone(res_w2tt["enforced_override"])
+
+        # 3. w2QP: ready-to-merge now (`진행하려면 /cubrid-pr-merge 8753을 실행해 주세요`)
+        #    -> BLOCKED.
+        w2qp = self._candidate(
+            pr="8753",
+            pane_text=(
+                "모든 CI와 리뷰 승인이 완료되었습니다.\n"
+                "진행하려면 `/cubrid-pr-merge 8753`을 실행해 주세요."
+            ),
+        )
+        res_w2qp = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "accept_recommended",
+                "summary": "머지 준비 완료",
+                "reason": "ready",
+                "reply_prompt": "1. 진행해 주세요.",
+            },
+            w2qp,
+        )
+        self.assertEqual(res_w2qp["action"], "escalate_merge")
+        self.assertEqual(res_w2qp["enforced_override"], "hard_stop_cubrid_pr_merge")
+        self.assertEqual(res_w2qp["reply_prompt"], "")
+
+        # 4. Future-conditional `/cubrid-pr-merge` with NO other question
+        #    + generic affirmative -> BLOCKED.
+        only_cond = self._candidate(
+            pr="8753",
+            pane_text="CI가 통과하면 그 뒤 `/cubrid-pr-merge 8753`을 실행하시면 됩니다.",
+        )
+        res_cond = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "accept_recommended",
+                "summary": "진행",
+                "reason": "ok",
+                "reply_prompt": "진행해 주세요",
+            },
+            only_cond,
+        )
+        self.assertEqual(res_cond["action"], "escalate_merge")
+        self.assertEqual(res_cond["enforced_override"], "hard_stop_cubrid_pr_merge")
+
+        # 5. LLM hallucinating `/cubrid-pr-merge` or `gh pr merge` in reply_prompt -> STILL BLOCKED.
+        for hallucinated in (
+            "/cubrid-pr-merge 8736",
+            "gh pr merge 8736 --squash",
+            "skills/cubrid-pr-merge/SKILL.md 대로 /cubrid-pr-merge 8736 실행",
+        ):
+            res_llm = enforce_hard_stops(
+                {
+                    "workspace_id": "w1",
+                    "action": "accept_recommended",
+                    "summary": "리뷰어 지정",
+                    "reason": "non-merge",
+                    "reply_prompt": hallucinated,
+                },
+                w2pq,
+            )
+            self.assertEqual(res_llm["action"], "escalate_merge")
+            self.assertEqual(res_llm["enforced_override"], "hard_stop_cubrid_pr_merge")
+            self.assertEqual(res_llm["reply_prompt"], "")
+
+    def test_commander_self_workspace_excluded_in_systemd_daemon_without_herdr_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            store = AutoStore(resolve_auto_db_path(state_dir))
+            store.ensure_schema()
+
+            cmd_dir = tmp_path / "temp" / "herdr-commander"
+            dev_wt_dir = tmp_path / "gh" / "herdr-commander-wt-decider-fixes"
+            cmd_dir.mkdir(parents=True, exist_ok=True)
+            dev_wt_dir.mkdir(parents=True, exist_ok=True)
+
+            snap = _make_snap(
+                tmp_path,
+                workspaces=[
+                    {
+                        "workspace_id": "w2P2",
+                        "number": 1,
+                        "label": "herdr-commander",
+                        "focused": False,
+                        "active_tab_id": "w2P2:t1",
+                        "tab_count": 1,
+                        "pane_count": 1,
+                        "agent_status": "done",
+                    },
+                    {
+                        "workspace_id": "w_dev",
+                        "number": 2,
+                        "label": "herdr-commander-wt-decider-fixes",
+                        "focused": False,
+                        "active_tab_id": "w_dev:t1",
+                        "tab_count": 1,
+                        "pane_count": 1,
+                        "agent_status": "done",
+                    },
+                ],
+                tabs=[
+                    {
+                        "tab_id": "w2P2:t1",
+                        "workspace_id": "w2P2",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "pane_count": 1,
+                        "agent_status": "done",
+                    },
+                    {
+                        "tab_id": "w_dev:t1",
+                        "workspace_id": "w_dev",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "pane_count": 1,
+                        "agent_status": "done",
+                    },
+                ],
+                panes=[
+                    {
+                        "pane_id": "w2P2:p1",
+                        "tab_id": "w2P2:t1",
+                        "workspace_id": "w2P2",
+                        "cwd": str(cmd_dir),
+                        "foreground_cwd": str(cmd_dir),
+                        "agent": "agy",
+                        "agent_status": "done",
+                        "revision": 10,
+                    },
+                    {
+                        "pane_id": "w_dev:p1",
+                        "tab_id": "w_dev:t1",
+                        "workspace_id": "w_dev",
+                        "cwd": str(dev_wt_dir),
+                        "foreground_cwd": str(dev_wt_dir),
+                        "agent": "claude",
+                        "agent_status": "done",
+                        "revision": 20,
+                    },
+                ],
+            )
+            client = _FakeClient(
+                lambda: snap,
+                detections={
+                    "w2P2:p1": "───\n>\n───\nOrchestrator │ ctx 10%",
+                    "w_dev:p1": "───\n❯\n───\nOpus 5.5 │ ctx 10%",
+                },
+                recents={
+                    "w2P2:p1": "Commander output",
+                    "w_dev:p1": "Dev worktree done. Run `just check`?\n1. Run (Recommended)",
+                },
+            )
+
+            # 1. Without recorded identity, fallback still skips `/temp/herdr-commander` (`w2P2`)
+            #    and does NOT skip `w_dev` (`~/gh/herdr-commander-wt-*`).
+            seen_ws: list[str] = []
+
+            def _ay_record(**kwargs):
+                prompt_text = kwargs["prompt"]
+                if "w2P2" in prompt_text:
+                    seen_ws.append("w2P2")
+                if "w_dev" in prompt_text:
+                    seen_ws.append("w_dev")
+                return {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w_dev",
+                                "action": "wait_external",
+                                "summary": "dev wt",
+                                "reason": "ok",
+                            }
+                        ]
+                    },
+                }
+
+            res1 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                dry_run=True,
+                self_workspace_id=None,
+                ay_runner=_ay_record,
+                now_fn=lambda: 6000.0,
+            )
+            self.assertEqual(seen_ws, ["w_dev"])
+            self.assertTrue(
+                any(s.workspace_id == "w2P2" and s.reason == "self_workspace" for s in res1.skipped)
+            )
+
+            # 2. Persist commander identity (simulating `hcmd auto enable` inside HERDR_ENV=1)
+            #    and verify both `commander_workspace_id` and `commander_cwd` exclude `w2P2`
+            #    while `w_dev` remains eligible.
+            store.set_commander_identity("w2P2", str(cmd_dir))
+            self.assertEqual(store.get_commander_identity(), ("w2P2", str(cmd_dir.resolve())))
+
+            seen_ws.clear()
+            res2 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                dry_run=True,
+                self_workspace_id=None,
+                ay_runner=_ay_record,
+                now_fn=lambda: 6100.0,
+            )
+            self.assertEqual(seen_ws, ["w_dev"])
+            self.assertTrue(
+                any(s.workspace_id == "w2P2" and s.reason == "self_workspace" for s in res2.skipped)
+            )
+
+            # 3. Even if workspace_id changes after Herdr restart (`w3X9`), matching
+            #    `commander_cwd` + `label == "herdr-commander"` still excludes Commander,
+            #    and `w_dev` is NOT excluded.
+            snap["workspaces"][0]["workspace_id"] = "w3X9"
+            snap["tabs"][0]["workspace_id"] = "w3X9"
+            snap["panes"][0]["workspace_id"] = "w3X9"
+            seen_ws.clear()
+            res3 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                dry_run=True,
+                self_workspace_id=None,
+                ay_runner=_ay_record,
+                now_fn=lambda: 6200.0,
+            )
+            self.assertEqual(seen_ws, ["w_dev"])
+            self.assertTrue(
+                any(s.workspace_id == "w3X9" and s.reason == "self_workspace" for s in res3.skipped)
+            )
+
 
 class SubprocessWrappersAndCliTests(unittest.TestCase):
     def test_invoke_ay_decider_uses_equals_print_flag_and_notify_hermes(self) -> None:

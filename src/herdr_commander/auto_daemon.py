@@ -18,6 +18,7 @@ from .auto_store import (
     acquire_daemon_lock,
     format_epoch_hm,
     install_stop_signal_handlers,
+    is_commander_self_space,
     resolve_auto_daemon_lock_path,
     resolve_auto_db_path,
     resolve_latest_report_path,
@@ -88,10 +89,20 @@ def _write_text_atomic_file(path: Path, text: str, *, mode: int = 0o600) -> None
                 pass
 
 
-def _collect_live_pane_ids(raw_snap: dict[str, Any], spaces: Sequence[SpaceSnapshot]) -> list[str]:
+def _collect_live_pane_ids(
+    raw_snap: dict[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    *,
+    commander_workspace_id: str | None = None,
+    commander_cwd: str | None = None,
+) -> list[str]:
     pane_ids: list[str] = []
     for space in spaces:
-        if space.is_self or space.deleted_hint:
+        if space.deleted_hint or is_commander_self_space(
+            space,
+            commander_workspace_id=commander_workspace_id,
+            commander_cwd=commander_cwd,
+        ):
             continue
         for tab in parse_workspace_tabs(raw_snap, space.workspace_id):
             for pane in tab.panes:
@@ -103,10 +114,17 @@ def _fetch_blocked_snippets(
     raw_snap: dict[str, Any],
     spaces: Sequence[SpaceSnapshot],
     client: HerdrSocketClient,
+    *,
+    commander_workspace_id: str | None = None,
+    commander_cwd: str | None = None,
 ) -> dict[str, str]:
     snippets: dict[str, str] = {}
     for space in spaces:
-        if space.is_self or space.deleted_hint:
+        if space.deleted_hint or is_commander_self_space(
+            space,
+            commander_workspace_id=commander_workspace_id,
+            commander_cwd=commander_cwd,
+        ):
             continue
         is_primary_blocked = space.attention == "blocked"
         is_subtab_blocked = space.sub_tabs.any_blocked
@@ -155,12 +173,25 @@ def run_auto_daemon_cycle(
     now_fn: Callable[[], float] = time.time,
 ) -> tuple[RebindResult, dict[str, Any], list[SpaceSnapshot]]:
     """Run one zero-token snapshot -> natural-key sync -> SQLite commit cycle."""
+    cmd_ws, cmd_cwd = (
+        (self_workspace_id, None) if self_workspace_id else store.get_commander_identity()
+    )
     raw_snap = client.snapshot()
-    spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
+    spaces = parse_snapshot(raw_snap, self_workspace_id=cmd_ws)
     if verify_busy:
         spaces = verify_agent_busy(spaces, client.read_detection)
         spaces = verify_subtabs_agent_busy(raw_snap, spaces, client.read_detection)
-    snippets = _fetch_blocked_snippets(raw_snap, spaces, client) if peek_blocked else {}
+    snippets = (
+        _fetch_blocked_snippets(
+            raw_snap,
+            spaces,
+            client,
+            commander_workspace_id=cmd_ws,
+            commander_cwd=cmd_cwd,
+        )
+        if peek_blocked
+        else {}
+    )
     rebind = store.sync_live_spaces(
         spaces,
         blocked_snippets=snippets,
@@ -385,7 +416,13 @@ def run_auto_daemon(
                     )
                     next_report_mono = time.monotonic() + interval_sec
 
-                pane_ids = _collect_live_pane_ids(raw_snap, spaces)
+                cmd_ws, cmd_cwd = (self_ws, None) if self_ws else store.get_commander_identity()
+                pane_ids = _collect_live_pane_ids(
+                    raw_snap,
+                    spaces,
+                    commander_workspace_id=cmd_ws,
+                    commander_cwd=cmd_cwd,
+                )
                 known_panes = set(pane_ids)
                 deadline = min(next_report_mono, next_decide_mono)
                 try:
@@ -410,7 +447,17 @@ def run_auto_daemon(
                         )
                         last_sync_mono = time.monotonic()
                         store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
-                        new_panes = set(_collect_live_pane_ids(ev_snap, ev_spaces))
+                        cmd_ws_ev, cmd_cwd_ev = (
+                            (self_ws, None) if self_ws else store.get_commander_identity()
+                        )
+                        new_panes = set(
+                            _collect_live_pane_ids(
+                                ev_snap,
+                                ev_spaces,
+                                commander_workspace_id=cmd_ws_ev,
+                                commander_cwd=cmd_cwd_ev,
+                            )
+                        )
                         if new_panes - known_panes:
                             # Re-subscribe so newly spawned worker panes send agent_status events.
                             break

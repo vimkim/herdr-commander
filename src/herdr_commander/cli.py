@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -1779,6 +1780,7 @@ def _dispatch(
     if cmd == "status":
         fields = parse_fields(ns.fields)
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
+        _record_commander_identity(env, spaces=spaces)
         if ns.verify_busy:
             spaces = verify_agent_busy(spaces, client.read_detection)
         warnings: list[str] = []
@@ -1932,6 +1934,7 @@ def _dispatch(
                     sys.stderr.write(f"Warning: {cursor_warn}\n")
 
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
+        _record_commander_identity(env, spaces=spaces)
         if ns.verify_busy:
             spaces = verify_agent_busy(spaces, client.read_detection)
         if ns.with_tracker:
@@ -2132,6 +2135,8 @@ def _dispatch(
                 sys.stderr.write(f"Warning: {warn}\n")
             tracker_items = loaded_items
 
+        _record_commander_identity(env)
+
         result, next_cursor, wait_warnings = execute_wait_with_cursor(
             client=client,
             until=until,
@@ -2271,6 +2276,7 @@ def _dispatch(
             )
         raw_prompt = _read_prompt_arg(ns.prompt, sys.stdin.isatty())
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
+        _record_commander_identity(env, spaces=spaces)
         space = resolve_target(spaces, ns.target)
         if space.primary_pane and space.primary_pane.agent_kind in {"claude", "agy"}:
             verified = verify_agent_busy([space], client.read_detection)
@@ -3084,6 +3090,41 @@ def _open_auto_store(env: Mapping[str, str]):
     return store, state_path, audit_path, db_path
 
 
+def _record_commander_identity(
+    env: Mapping[str, str],
+    *,
+    spaces: Sequence[object] | None = None,
+    store: AutoStore | None = None,
+) -> None:
+    if env.get("HERDR_ENV") != "1":
+        return
+    self_ws = env.get("HERDR_WORKSPACE_ID") or None
+    if not self_ws:
+        return
+    caller_cwd: str | None = None
+    if spaces is not None:
+        for space in spaces:
+            if getattr(space, "is_self", False):
+                pane = getattr(space, "primary_pane", None)
+                if pane is not None and getattr(pane, "cwd", None):
+                    caller_cwd = str(pane.cwd)
+                break
+    if not caller_cwd:
+        caller_cwd = env.get("PWD") or None
+        if not caller_cwd:
+            try:
+                caller_cwd = os.getcwd()
+            except OSError:
+                caller_cwd = None
+    try:
+        target_store = store
+        if target_store is None:
+            target_store, _, _, _ = _open_auto_store(env)
+        target_store.set_commander_identity(self_ws, caller_cwd)
+    except (CliError, OSError, sqlite3.Error):
+        pass
+
+
 def _dispatch_auto(
     ns: argparse.Namespace,
     env: dict[str, str],
@@ -3095,6 +3136,7 @@ def _dispatch_auto(
     lock_path = resolve_auto_daemon_lock_path(state_dir)
 
     if sub == "status":
+        _record_commander_identity(env, store=store)
         if ns.tail < 0:
             raise CliError(
                 "INVALID_TAIL",
@@ -3195,6 +3237,7 @@ def _dispatch_auto(
         return format_auto_reset(reset_res, mode), EXIT_OK
 
     if sub == "enable":
+        _record_commander_identity(env, store=store)
         cfg = store.update_config(
             enabled=True,
             report_interval_seconds=ns.interval,

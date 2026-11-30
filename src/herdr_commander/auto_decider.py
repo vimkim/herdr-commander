@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .auto_store import AutoStore, binding_key_for_space, extract_pr_hint
+from .auto_store import AutoStore, binding_key_for_space, extract_pr_hint, is_commander_self_space
 from .herdr_client import (
     HerdrSocketClient,
     agent_prompt,
@@ -93,6 +93,12 @@ _BENIGN_BRANCH_MERGE_RE = re.compile(
     r"(?:git\s+merge\s+(?:origin/\S+|develop\b)|origin/develop\s*머지)",
     re.IGNORECASE,
 )
+_BENIGN_DOC_PATH_RE = re.compile(
+    r"(?:[\w./-]*(?:pr-final-merge-handoff(?:\.md)?|"
+    r"(?:skills/|references/|docs/)?cubrid-pr-merge/(?:SKILL\.md|[\w./-]+)|"
+    r"skills/cubrid-pr-merge\b))",
+    re.IGNORECASE,
+)
 _EXPLICIT_PR_MERGE_RE = re.compile(
     r"(?:\bgh\s+pr\s+merge\b|/?\bcubrid[- ]pr[- ]merge\b|\bpr\s+merge\b)",
     re.IGNORECASE,
@@ -106,6 +112,23 @@ _WORKER_ASKING_MERGE_RE = re.compile(
     r"(?:pr\s*#?\d*\s*(?:를|을|도)?\s*)?머지\s*(?:할까요|진행할까요|해\s*드릴까요|하시겠습니까|실행해\s*주세요|실행하시면)|"
     r"\bmerge\s+(?:this\s+)?pr\s*#?\d*\s*\?)",
     re.IGNORECASE,
+)
+_WORKER_ASKING_MERGE_EXPLICIT_RE = re.compile(
+    r"(?:/cubrid-pr-merge|\bgh\s+pr\s+merge\b|"
+    r"\bpr\s*#\d+\s*(?:를|을|도)?\s*머지\s*(?:할까요|진행할까요|해\s*드릴까요|하시겠습니까|실행해\s*주세요|실행하시면)|"
+    r"\bmerge\s+(?:this\s+)?pr\s*#?\d*\s*\?)",
+    re.IGNORECASE,
+)
+_FUTURE_CONDITIONAL_RE = re.compile(
+    r"(?:그\s*뒤|끝나면|완료되면|통과하면|이후에|실행하시면\s*됩니다)",
+)
+_GENERIC_AFFIRMATIVE_RE = re.compile(
+    r"^\s*(?:네[,.\s]*|예[,.\s]*|응[,.\s]*)?"
+    r"(?:진행해\s*주세요|진행하세요|진행|승인|확인|ok|yes|proceed|1\.?\s*(?:진행|확인)?)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+_OTHER_QUESTION_RE = re.compile(
+    r"(?:\?|해\s*주세요|정해\s*주세요|알려\s*주세요|선택해\s*주세요|확인해\s*주세요|추천)",
 )
 _WORKSPACE_CLOSE_INTENT_RE = re.compile(
     r"(?:\bherdr\s+workspace\s+close\b|"
@@ -215,6 +238,17 @@ def _strip_benign_merges(text: str) -> str:
     return _BENIGN_BRANCH_MERGE_RE.sub(" ", text)
 
 
+def _strip_benign_doc_paths(text: str) -> str:
+    return _BENIGN_DOC_PATH_RE.sub(" ", text)
+
+
+def _is_cubrid_workspace(candidate: DecideCandidate) -> bool:
+    if candidate.ticket or candidate.pr_number:
+        return True
+    norm_cwd = candidate.cwd.replace("\\", "/")
+    return "/gh/cb/" in norm_cwd or norm_cwd.endswith("/gh/cb")
+
+
 def detect_pr_merge_intent(
     decision: Mapping[str, Any],
     candidate: DecideCandidate,
@@ -229,27 +263,41 @@ def detect_pr_merge_intent(
     rec_opt = str(decision.get("recommended_option") or "")
     reason = str(decision.get("reason") or "")
 
+    cleaned_prompt = _strip_benign_merges(reply_prompt)
+    if _EXPLICIT_PR_MERGE_RE.search(cleaned_prompt):
+        return "explicit PR merge token in reply_prompt"
+    if _DIRECT_PR_MERGE_INTENT_RE.search(cleaned_prompt):
+        return "direct PR merge instruction in reply_prompt"
+
     for field_name, value in (
-        ("reply_prompt", reply_prompt),
         ("summary", summary),
         ("recommended_option", rec_opt),
         ("reason", reason),
     ):
-        cleaned = _strip_benign_merges(value)
+        cleaned = _strip_benign_doc_paths(_strip_benign_merges(value))
         if _EXPLICIT_PR_MERGE_RE.search(cleaned):
             return f"explicit PR merge token in {field_name}"
-
-    cleaned_prompt = _strip_benign_merges(reply_prompt)
-    if _DIRECT_PR_MERGE_INTENT_RE.search(cleaned_prompt):
-        return "direct PR merge instruction in reply_prompt"
 
     if action == "accept_recommended":
         tail_lines = [
             line.strip() for line in strip_ansi(candidate.pane_text).splitlines() if line.strip()
         ][-15:]
-        tail_text = _strip_benign_merges("\n".join(tail_lines))
-        if _WORKER_ASKING_MERGE_RE.search(tail_text):
+        worker_re = (
+            _WORKER_ASKING_MERGE_RE
+            if _is_cubrid_workspace(candidate)
+            else _WORKER_ASKING_MERGE_EXPLICIT_RE
+        )
+        cleaned_lines = [_strip_benign_doc_paths(_strip_benign_merges(ln)) for ln in tail_lines]
+        immediate_lines = [ln for ln in cleaned_lines if not _FUTURE_CONDITIONAL_RE.search(ln)]
+        immediate_text = "\n".join(immediate_lines)
+        if worker_re.search(immediate_text):
             return "worker asked about PR merge and LLM tried accept_recommended"
+
+        full_tail_text = "\n".join(cleaned_lines)
+        if worker_re.search(full_tail_text):
+            has_other_question = any(_OTHER_QUESTION_RE.search(ln) for ln in immediate_lines)
+            if not has_other_question and _GENERIC_AFFIRMATIVE_RE.match(reply_prompt):
+                return "worker asked about PR merge and LLM tried accept_recommended"
 
     return None
 
@@ -667,9 +715,12 @@ def run_auto_decide_cycle(
     now = now_fn()
     config = store.get_config()
     model = (model_override or config.decide_model or DEFAULT_AUTO_DECIDE_MODEL).strip()
+    cmd_ws, cmd_cwd = (
+        (self_workspace_id, None) if self_workspace_id else store.get_commander_identity()
+    )
 
     raw_snap = client.snapshot()
-    spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
+    spaces = parse_snapshot(raw_snap, self_workspace_id=cmd_ws)
     spaces = verify_agent_busy(spaces, client.read_detection)
     spaces = verify_subtabs_agent_busy(raw_snap, spaces, client.read_detection)
 
@@ -691,7 +742,11 @@ def run_auto_decide_cycle(
     candidates: list[DecideCandidate] = []
 
     for space in target_spaces:
-        if space.is_self:
+        if is_commander_self_space(
+            space,
+            commander_workspace_id=cmd_ws,
+            commander_cwd=cmd_cwd,
+        ):
             skipped.append(_build_skip(space, None, "self_workspace"))
             continue
         if space.deleted_hint:
@@ -819,7 +874,16 @@ def run_auto_decide_cycle(
             )
         )
 
-    total_live = sum(1 for s in target_spaces if not s.is_self and not s.deleted_hint)
+    total_live = sum(
+        1
+        for s in target_spaces
+        if not s.deleted_hint
+        and not is_commander_self_space(
+            s,
+            commander_workspace_id=cmd_ws,
+            commander_cwd=cmd_cwd,
+        )
+    )
     if not candidates:
         if not dry_run:
             store.set_last_decide_meta(now, f"0/{total_live} eligible (0 LLM calls)")
@@ -1270,13 +1334,22 @@ def _reverify_live_candidate(
         ):
             return "user_cooldown", None
 
+    cmd_ws, cmd_cwd = (
+        (self_workspace_id, None) if self_workspace_id else store.get_commander_identity()
+    )
     raw_snap = client.snapshot()
-    spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
+    spaces = parse_snapshot(raw_snap, self_workspace_id=cmd_ws)
     spaces = verify_agent_busy(spaces, client.read_detection)
     spaces = verify_subtabs_agent_busy(raw_snap, spaces, client.read_detection)
     live_space = next((s for s in spaces if s.workspace_id == candidate.workspace_id), None)
     if live_space is None:
         return "workspace_vanished", None
+    if is_commander_self_space(
+        live_space,
+        commander_workspace_id=cmd_ws,
+        commander_cwd=cmd_cwd,
+    ):
+        return "self_workspace", None
     if live_space.deleted_hint:
         return "deleted_hint", None
     pane = live_space.primary_pane
