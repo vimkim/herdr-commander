@@ -9,10 +9,15 @@ import shlex
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from .models import (
+    AUTO_DISPATCH_ACTIONS,
+    AUTO_MAX_FIELD_CHARS,
+    DEFAULT_AUTO_MAX_CONSECUTIVE,
+    DEFAULT_AUTO_MAX_PR_SYNC,
     DEFAULT_MAX_PEEK_CHARS,
     DEFAULT_MAX_SESSION_AGENTS,
     DEFAULT_MAX_SPACE_AGENTS,
@@ -24,6 +29,12 @@ from .models import (
     EXIT_USAGE,
     VALID_ON_EXISTING_POLICIES,
     VALID_SPLIT_DIRECTIONS,
+    AutoCheckResult,
+    AutoPrState,
+    AutoRecordResult,
+    AutoResetResult,
+    AutoSpaceState,
+    AutoState,
     CallerContext,
     CliError,
     DigestCursor,
@@ -1142,6 +1153,35 @@ def _is_self_pane_update_event(event: Mapping[str, Any], self_workspace_id: str 
     return isinstance(ev_pane, str) and ev_pane.startswith(f"{self_workspace_id}:")
 
 
+def _extract_event_workspace_id(event: Mapping[str, Any]) -> str | None:
+    data = event.get("data") if isinstance(event.get("data"), Mapping) else event
+    ev_ws = data.get("workspace_id")
+    if isinstance(ev_ws, str) and ev_ws:
+        return ev_ws
+    ev_pane = data.get("pane_id")
+    if isinstance(ev_pane, str) and ":" in ev_pane:
+        prefix = ev_pane.split(":", 1)[0]
+        if prefix:
+            return prefix
+    return None
+
+
+def _is_irrelevant_pane_update_event(
+    event: Mapping[str, Any],
+    watched_ws_ids: frozenset[str],
+    self_workspace_id: str | None,
+) -> bool:
+    ev_type = event.get("event") or event.get("type") or ""
+    if ev_type != "pane.updated":
+        return False
+    if _is_self_pane_update_event(event, self_workspace_id):
+        return True
+    ev_ws = _extract_event_workspace_id(event)
+    if ev_ws is not None and ev_ws not in watched_ws_ids:
+        return True
+    return False
+
+
 def execute_wait(
     *,
     client: WaitClient,
@@ -1190,6 +1230,8 @@ def execute_wait_with_cursor(
     tracker_items: Sequence[dict[str, Any]] | None = None,
     debounce_seconds: float = 0.25,
     sleep_fn: Callable[[float], None] = time.sleep,
+    transitions_only: bool = False,
+    settle_window: float = 0.0,
 ) -> tuple[WaitResult, DigestCursor | None, list[str]]:
     """Wait via Herdr socket events with optional delta cursor, sub-tab watch, and digest."""
     start = time.monotonic()
@@ -1200,6 +1242,14 @@ def execute_wait_with_cursor(
     delta_mode = bool(since_last or changes_only)
     effective_read_pane: ReadPaneFn = read_pane or (lambda pid, **_kw: {"pane_id": pid, "text": ""})
     effective_peek_lines = peek_lines if (emit_digest or read_pane is not None) else 0
+
+    def _has_urgent_blocker(digest_res: DigestResult) -> bool:
+        return any(
+            entry.change_reason in {"newly_blocked", "subtab_blocked"}
+            or entry.space.attention == "blocked"
+            or entry.space.sub_tabs.any_blocked
+            for entry in digest_res.entries
+        )
 
     def evaluate_spaces() -> tuple[dict[str, Any], list[SpaceSnapshot], list[SpaceSnapshot]]:
         raw_snap = client.snapshot()
@@ -1243,6 +1293,7 @@ def execute_wait_with_cursor(
             since_last=force_since_last,
             prev_cursor=baseline,
             cursor_scope=cursor_scope,
+            ignore_output_updates=transitions_only,
         )
         warnings.extend(warn_list)
         return res, next_cur
@@ -1339,90 +1390,161 @@ def execute_wait_with_cursor(
                 warnings,
             )
 
-    pane_ids = _collect_watched_pane_ids(raw_snap, watched, include_subtabs=include_subtabs)
     last_pane_update_eval = 0.0
-    for event in client.subscribe_events(pane_ids, deadline=deadline):
-        if _is_self_pane_update_event(event, self_workspace_id):
-            continue
-        ev_type = event.get("event") or event.get("type") or ""
-        if ev_type == "pane.updated" and debounce_seconds > 0:
-            now_mono = time.monotonic()
-            since_eval = now_mono - last_pane_update_eval
-            if last_pane_update_eval > 0.0 and since_eval < debounce_seconds:
-                remaining_wait = min(debounce_seconds - since_eval, max(0.0, deadline - now_mono))
-                if remaining_wait > 0:
-                    sleep_fn(remaining_wait)
-            last_pane_update_eval = time.monotonic()
+    pending_settle_deadline: float | None = None
+    pending_change_digest: tuple[DigestResult, DigestCursor] | None = None
+    while True:
+        effective_deadline = (
+            pending_settle_deadline if pending_settle_deadline is not None else deadline
+        )
+        if time.monotonic() >= effective_deadline:
+            break
+        pane_ids = sorted(
+            set(_collect_watched_pane_ids(raw_snap, watched, include_subtabs=include_subtabs))
+        )
+        subscribed_set = set(pane_ids)
+        watched_ws_ids = frozenset(s.workspace_id for s in watched)
+        resubscribe = False
 
-        raw_snap, watched, matched = evaluate_spaces()
-        if delta_mode:
-            digest_res, next_cur = build_digest_for_spaces(
-                watched, active_cursor, force_since_last=True
-            )
-            if digest_res.changed:
-                changed_spaces = tuple(entry.space for entry in digest_res.entries)
-                return (
-                    WaitResult(
-                        until=until_tuple,
-                        matched=changed_spaces,
-                        elapsed_seconds=time.monotonic() - start,
-                        from_initial_snapshot=False,
-                        reason="changed",
-                        timed_out=False,
-                        digest=digest_res if emit_digest else None,
-                    ),
-                    next_cur,
-                    warnings,
-                )
-            active_cursor = next_cur
-            if stop_when_idle and not has_active_work(watched):
-                return (
-                    WaitResult(
-                        until=until_tuple,
-                        matched=(),
-                        elapsed_seconds=time.monotonic() - start,
-                        from_initial_snapshot=False,
-                        reason="no_active_work",
-                        timed_out=False,
-                        digest=digest_res if emit_digest else None,
-                    ),
-                    active_cursor,
-                    warnings,
-                )
-        else:
-            if matched:
-                digest_res = None
-                if emit_digest:
-                    digest_res, active_cursor = build_digest_for_spaces(
-                        watched, active_cursor, force_since_last=since_last
+        for event in client.subscribe_events(pane_ids, deadline=effective_deadline):
+            if _is_irrelevant_pane_update_event(event, watched_ws_ids, self_workspace_id):
+                continue
+            ev_type = event.get("event") or event.get("type") or ""
+            if ev_type == "pane.updated" and debounce_seconds > 0:
+                now_mono = time.monotonic()
+                since_eval = now_mono - last_pane_update_eval
+                if last_pane_update_eval > 0.0 and since_eval < debounce_seconds:
+                    remaining_wait = min(
+                        debounce_seconds - since_eval,
+                        max(0.0, effective_deadline - now_mono),
                     )
-                return (
-                    WaitResult(
-                        until=until_tuple,
-                        matched=tuple(matched),
-                        elapsed_seconds=time.monotonic() - start,
-                        from_initial_snapshot=False,
-                        reason="matched",
-                        timed_out=False,
-                        digest=digest_res,
-                    ),
-                    active_cursor,
-                    warnings,
+                    if remaining_wait > 0:
+                        sleep_fn(remaining_wait)
+                last_pane_update_eval = time.monotonic()
+
+            raw_snap, watched, matched = evaluate_spaces()
+            if delta_mode:
+                digest_res, next_cur = build_digest_for_spaces(
+                    watched, active_cursor, force_since_last=True
                 )
-            if stop_when_idle and not has_active_work(watched):
-                return (
-                    WaitResult(
-                        until=until_tuple,
-                        matched=(),
-                        elapsed_seconds=time.monotonic() - start,
-                        from_initial_snapshot=False,
-                        reason="no_active_work",
-                        timed_out=False,
-                        digest=None,
-                    ),
-                    active_cursor,
-                    warnings,
-                )
+                if digest_res.changed:
+                    if settle_window > 0.0 and not _has_urgent_blocker(digest_res):
+                        pending_change_digest = (digest_res, next_cur)
+                        if pending_settle_deadline is None:
+                            pending_settle_deadline = min(
+                                deadline, time.monotonic() + settle_window
+                            )
+                            if time.monotonic() < pending_settle_deadline:
+                                resubscribe = True
+                                break
+                        elif time.monotonic() < pending_settle_deadline:
+                            watched_ws_ids = frozenset(s.workspace_id for s in watched)
+                            updated_pane_ids = set(
+                                _collect_watched_pane_ids(
+                                    raw_snap, watched, include_subtabs=include_subtabs
+                                )
+                            )
+                            if updated_pane_ids - subscribed_set:
+                                resubscribe = True
+                                break
+                            continue
+                    changed_spaces = tuple(entry.space for entry in digest_res.entries)
+                    return (
+                        WaitResult(
+                            until=until_tuple,
+                            matched=changed_spaces,
+                            elapsed_seconds=time.monotonic() - start,
+                            from_initial_snapshot=False,
+                            reason="changed",
+                            timed_out=False,
+                            digest=digest_res if emit_digest else None,
+                        ),
+                        next_cur,
+                        warnings,
+                    )
+                if pending_change_digest is None:
+                    active_cursor = next_cur
+                    if stop_when_idle and not has_active_work(watched):
+                        return (
+                            WaitResult(
+                                until=until_tuple,
+                                matched=(),
+                                elapsed_seconds=time.monotonic() - start,
+                                from_initial_snapshot=False,
+                                reason="no_active_work",
+                                timed_out=False,
+                                digest=digest_res if emit_digest else None,
+                            ),
+                            active_cursor,
+                            warnings,
+                        )
+            else:
+                if matched:
+                    digest_res = None
+                    if emit_digest:
+                        digest_res, active_cursor = build_digest_for_spaces(
+                            watched, active_cursor, force_since_last=since_last
+                        )
+                    return (
+                        WaitResult(
+                            until=until_tuple,
+                            matched=tuple(matched),
+                            elapsed_seconds=time.monotonic() - start,
+                            from_initial_snapshot=False,
+                            reason="matched",
+                            timed_out=False,
+                            digest=digest_res,
+                        ),
+                        active_cursor,
+                        warnings,
+                    )
+                if stop_when_idle and not has_active_work(watched):
+                    return (
+                        WaitResult(
+                            until=until_tuple,
+                            matched=(),
+                            elapsed_seconds=time.monotonic() - start,
+                            from_initial_snapshot=False,
+                            reason="no_active_work",
+                            timed_out=False,
+                            digest=None,
+                        ),
+                        active_cursor,
+                        warnings,
+                    )
+
+            watched_ws_ids = frozenset(s.workspace_id for s in watched)
+            updated_pane_ids = set(
+                _collect_watched_pane_ids(raw_snap, watched, include_subtabs=include_subtabs)
+            )
+            if updated_pane_ids - subscribed_set:
+                resubscribe = True
+                break
+
+        if not resubscribe or time.monotonic() >= effective_deadline:
+            break
+
+    if pending_change_digest is not None:
+        raw_snap, watched, _ = evaluate_spaces()
+        final_digest, final_cur = build_digest_for_spaces(
+            watched, active_cursor, force_since_last=True
+        )
+        best_digest, best_cur = (
+            (final_digest, final_cur) if final_digest.changed else pending_change_digest
+        )
+        return (
+            WaitResult(
+                until=until_tuple,
+                matched=tuple(entry.space for entry in best_digest.entries),
+                elapsed_seconds=time.monotonic() - start,
+                from_initial_snapshot=False,
+                reason="changed",
+                timed_out=False,
+                digest=best_digest if emit_digest else None,
+            ),
+            best_cur,
+            warnings,
+        )
 
     if allow_timeout:
         timeout_digest = None
@@ -2673,6 +2795,7 @@ def execute_digest_with_cursor(
     prev_cursor: DigestCursor | None = None,
     cursor_scope: str = "default",
     now: float | None = None,
+    ignore_output_updates: bool = False,
 ) -> tuple[DigestResult, DigestCursor, list[str]]:
     """Build a non-blocking digest with optional delta cursor deduplication and compact peeks."""
     counts: dict[str, int] = {}
@@ -2753,7 +2876,8 @@ def execute_digest_with_cursor(
                 elif curr_pane_id != prev.primary_pane_id and is_settled_agent:
                     primary_reason = "pane_changed"
                 elif (
-                    is_settled_agent
+                    not ignore_output_updates
+                    and is_settled_agent
                     and curr_rev != prev.revision
                     and pane is not None
                     and peek_lines > 0
@@ -2999,6 +3123,8 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
     decisions = payload.get("pending_decisions") or []
     note = payload.get("note") or ""
     audit_tail = payload.get("recent_audit") or []
+    has_pending_cursor = bool(payload.get("has_pending_cursor", False))
+    auto_state = payload.get("auto_state")
 
     lines = [
         f"# Herdr Commander Handoff — {ws_id} (Generation {gen})",
@@ -3008,19 +3134,28 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
         f"- **Successor Pane**: `{new_pane}`",
         f"- **Digest Cursor**: `{cursor_name}`",
         f"- **Auto Config**: `{auto_config}` (`--rotate-ctx {rotate_ctx}`)",
-        "",
-        "## Resume Checklist",
-        "",
-        (
-            f"1. Run `hcmd digest --since-last --no-advance --compact --json` "
-            f"(or `--cursor {cursor_name}` if named)."
-        ),
-        (
-            "2. Complete `/herdr-commander-init` (or `/hcmd-init`) reconciliation, "
-            f"then retire the old pane with `hcmd rotate --ack {old_pane} --json`."
-        ),
-        f"3. Resume `/hcmd-auto` with `--rotate-ctx {rotate_ctx}`.",
     ]
+    if has_pending_cursor:
+        lines.append(
+            "- **Pending Uncommitted Cursor**: yes (inspect via `hcmd digest --since-last "
+            "--no-advance` and commit via `hcmd digest --commit-cursor` after processing)"
+        )
+    lines.extend(
+        [
+            "",
+            "## Resume Checklist",
+            "",
+            (
+                f"1. Run `hcmd digest --since-last --no-advance --compact --json` "
+                f"(or `--cursor {cursor_name}` if named)."
+            ),
+            (
+                "2. Complete `/herdr-commander-init` (or `/hcmd-init`) reconciliation, "
+                f"then retire the old pane with `hcmd rotate --ack {old_pane} --json`."
+            ),
+            f"3. Resume `/hcmd-auto` with `--rotate-ctx {rotate_ctx}`.",
+        ]
+    )
     if note:
         lines.extend(["", "## Commander Note", "", str(note)])
     lines.extend(["", "## Pending Human Decisions", ""])
@@ -3028,6 +3163,33 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
         lines.extend(f"- {item}" for item in decisions)
     else:
         lines.append("- None recorded.")
+    lines.extend(["", "## Auto Circuit-Breaker State", ""])
+    state_lines: list[str] = []
+    if isinstance(auto_state, Mapping):
+        spaces_raw = auto_state.get("spaces")
+        if isinstance(spaces_raw, Mapping):
+            for wid, entry in sorted(spaces_raw.items()):
+                if not isinstance(entry, Mapping):
+                    continue
+                cnt = int(entry.get("consecutive") or 0)
+                tripped = bool(entry.get("tripped", False))
+                if cnt > 0 or tripped:
+                    flag = " [TRIPPED]" if tripped else ""
+                    state_lines.append(f"- Space `{wid}`: consecutive={cnt}{flag}")
+        prs_raw = auto_state.get("prs")
+        if isinstance(prs_raw, Mapping):
+            for pr, entry in sorted(prs_raw.items()):
+                if not isinstance(entry, Mapping):
+                    continue
+                cnt = int(entry.get("sync_count") or 0)
+                tripped = bool(entry.get("tripped", False))
+                if cnt > 0 or tripped:
+                    flag = " [TRIPPED]" if tripped else ""
+                    state_lines.append(f"- PR `#{pr}`: sync_count={cnt}{flag}")
+    if state_lines:
+        lines.extend(state_lines)
+    else:
+        lines.append("- All counters at 0.")
     lines.extend(["", "## Recent Auto-Audit Tail", ""])
     if audit_tail:
         lines.extend(["```jsonl", *(str(line) for line in audit_tail), "```"])
@@ -3203,6 +3365,8 @@ def execute_rotate(
     poll_interval: float = 0.5,
     sleep_fn: Callable[[float], None] = time.sleep,
     now: float | None = None,
+    auto_state: Mapping[str, Any] | None = None,
+    has_pending_cursor: bool = False,
 ) -> RotateResult:
     """Split caller tab, launch successor agent, save handoff, and verify startup prompt."""
     spec = LAUNCHERS[plan.launcher]
@@ -3278,7 +3442,10 @@ def execute_rotate(
         "pending_decisions": list(plan.pending_decisions),
         "note": plan.note,
         "recent_audit": list(recent_audit),
+        "has_pending_cursor": bool(has_pending_cursor),
     }
+    if auto_state is not None:
+        payload["auto_state"] = dict(auto_state)
     markdown = render_handoff_markdown(payload)
     save_handoff(payload, markdown)
 
@@ -3452,3 +3619,420 @@ def collect_tab_spawn_inputs(
         self_pane_id=caller.pane_id,
     )
     return tabs, count_session_working_agents(raw), collect_live_agent_names(raw)
+
+
+def _sanitize_audit_text(value: str | None, *, default: str = "") -> str:
+    """Collapse whitespace/newlines and cap length for single-line audit JSONL safety."""
+    if value is None:
+        return default
+    cleaned = re.sub(r"\s+", " ", str(value)).strip()
+    if not cleaned:
+        return default
+    if len(cleaned) > AUTO_MAX_FIELD_CHARS:
+        return cleaned[: AUTO_MAX_FIELD_CHARS - 3].rstrip() + "..."
+    return cleaned
+
+
+def _normalize_pr_number(pr: str | int | None) -> str | None:
+    """Normalize optional PR number (e.g. '#1234' -> '1234'), validating digits."""
+    if pr is None:
+        return None
+    cleaned = str(pr).strip().lstrip("#").strip()
+    if not cleaned:
+        return None
+    if not cleaned.isdigit():
+        raise CliError(
+            "INVALID_PR",
+            f"PR number must be numeric, got {pr!r}.",
+            "Pass a numeric PR number such as `--pr 1234`.",
+            exit_code=EXIT_USAGE,
+        )
+    return str(int(cleaned))
+
+
+def _normalize_tracker_id(tracker_id: int | str | None) -> int | str | None:
+    if tracker_id is None:
+        return None
+    if isinstance(tracker_id, int):
+        return tracker_id
+    cleaned = str(tracker_id).strip().lstrip("#").strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        return int(cleaned)
+    return _sanitize_audit_text(cleaned)
+
+
+def _iso_now(now: float | None = None) -> str:
+    ts = now if now is not None else time.time()
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def _resolve_auto_limits(
+    state: AutoState,
+    *,
+    max_consecutive: int | None,
+    max_pr_sync: int | None,
+) -> tuple[int, int]:
+    eff_c = state.max_consecutive if max_consecutive is None else max_consecutive
+    eff_p = state.max_pr_sync if max_pr_sync is None else max_pr_sync
+    if eff_c < 1:
+        raise CliError(
+            "INVALID_CAP",
+            f"--max-consecutive must be >= 1, got {eff_c}.",
+            f"Pass a positive integer (default: {DEFAULT_AUTO_MAX_CONSECUTIVE}).",
+            exit_code=EXIT_USAGE,
+        )
+    if eff_p < 1:
+        raise CliError(
+            "INVALID_CAP",
+            f"--max-pr-sync must be >= 1, got {eff_p}.",
+            f"Pass a positive integer (default: {DEFAULT_AUTO_MAX_PR_SYNC}).",
+            exit_code=EXIT_USAGE,
+        )
+    return eff_c, eff_p
+
+
+def evaluate_auto_budget(
+    state: AutoState,
+    *,
+    workspace_id: str,
+    pr_number: str | int | None = None,
+    is_pr_sync: bool = False,
+    max_consecutive: int | None = None,
+    max_pr_sync: int | None = None,
+) -> AutoCheckResult:
+    """Evaluate whether a Space (and optional PR sync) is within `/hcmd-auto` caps."""
+    ws = workspace_id.strip()
+    if not ws:
+        raise CliError(
+            "INVALID_WORKSPACE",
+            "Workspace ID cannot be empty.",
+            "Pass a workspace ID such as `w1`.",
+            exit_code=EXIT_USAGE,
+        )
+    norm_pr = _normalize_pr_number(pr_number)
+    if is_pr_sync and norm_pr is None:
+        raise CliError(
+            "MISSING_PR",
+            "--pr is required when checking a PR sync action.",
+            "Pass `--pr <number>`.",
+            exit_code=EXIT_USAGE,
+        )
+    eff_c, eff_p = _resolve_auto_limits(
+        state, max_consecutive=max_consecutive, max_pr_sync=max_pr_sync
+    )
+    space_entry = state.spaces_map().get(ws)
+    consecutive = space_entry.consecutive if space_entry else 0
+    pr_entry = state.prs_map().get(norm_pr) if norm_pr is not None else None
+    pr_sync_count = pr_entry.sync_count if pr_entry else 0
+
+    remaining_space = max(0, eff_c - consecutive)
+    remaining_pr = max(0, eff_p - pr_sync_count) if norm_pr is not None else None
+
+    reason = "ok"
+    allowed = True
+    if consecutive >= eff_c:
+        allowed = False
+        reason = "space_circuit_breaker_tripped"
+    elif is_pr_sync and norm_pr is not None and pr_sync_count >= eff_p:
+        allowed = False
+        reason = "pr_sync_cap_reached"
+
+    return AutoCheckResult(
+        allowed=allowed,
+        workspace_id=ws,
+        pr_number=norm_pr,
+        is_pr_sync=bool(is_pr_sync),
+        reason=reason,
+        consecutive=consecutive,
+        max_consecutive=eff_c,
+        remaining_space_budget=remaining_space,
+        pr_sync_count=pr_sync_count,
+        max_pr_sync=eff_p,
+        remaining_pr_budget=remaining_pr,
+    )
+
+
+def apply_auto_record(
+    state: AutoState,
+    *,
+    workspace_id: str,
+    action: str,
+    reason: str,
+    outcome: str,
+    tracker_id: int | str | None = None,
+    pr_number: str | int | None = None,
+    policy: str | None = None,
+    is_pr_sync: bool = False,
+    count_dispatch: bool | None = None,
+    enforce: bool = False,
+    max_consecutive: int | None = None,
+    max_pr_sync: int | None = None,
+    state_path: str = "",
+    audit_path: str = "",
+    now: float | None = None,
+) -> tuple[AutoState, dict[str, Any], AutoRecordResult | None, CliError | None]:
+    """Apply one `/hcmd-auto` action or circuit-breaker check purely against `AutoState`."""
+    ws = workspace_id.strip()
+    if not ws:
+        raise CliError(
+            "INVALID_WORKSPACE",
+            "Workspace ID cannot be empty.",
+            "Pass a workspace ID such as `w1`.",
+            exit_code=EXIT_USAGE,
+        )
+    clean_action = _sanitize_audit_text(action)
+    if not clean_action:
+        raise CliError(
+            "INVALID_ACTION",
+            "--action cannot be empty.",
+            "Pass an action name such as `dispatch_followup` or `skip_blocklist`.",
+            exit_code=EXIT_USAGE,
+        )
+    clean_reason = _sanitize_audit_text(reason, default="unspecified")
+    clean_outcome = _sanitize_audit_text(outcome, default="recorded")
+    clean_policy = _sanitize_audit_text(policy) if policy else None
+    norm_pr = _normalize_pr_number(pr_number)
+    norm_tracker = _normalize_tracker_id(tracker_id)
+
+    effective_pr_sync = bool(is_pr_sync or clean_action == "dispatch_pr_sync")
+    if effective_pr_sync and norm_pr is None:
+        raise CliError(
+            "MISSING_PR",
+            f"--pr is required for PR sync action `{clean_action}`.",
+            "Pass `--pr <number>`.",
+            exit_code=EXIT_USAGE,
+        )
+
+    eff_c, eff_p = _resolve_auto_limits(
+        state, max_consecutive=max_consecutive, max_pr_sync=max_pr_sync
+    )
+    ts_float = now if now is not None else time.time()
+    ts_iso = _iso_now(ts_float)
+
+    counts_space = (
+        (clean_action in AUTO_DISPATCH_ACTIONS or effective_pr_sync)
+        if count_dispatch is None
+        else bool(count_dispatch)
+    )
+    counts_pr = effective_pr_sync and (count_dispatch is not False)
+
+    spaces_next = dict(state.spaces_map())
+    prs_next = dict(state.prs_map())
+    prev_space = spaces_next.get(ws) or AutoSpaceState(workspace_id=ws)
+    prev_pr = (prs_next.get(norm_pr) or AutoPrState(pr_number=norm_pr)) if norm_pr else None
+
+    if enforce and (counts_space or counts_pr):
+        check = evaluate_auto_budget(
+            state,
+            workspace_id=ws,
+            pr_number=norm_pr,
+            is_pr_sync=counts_pr,
+            max_consecutive=eff_c,
+            max_pr_sync=eff_p,
+        )
+        if not check.allowed:
+            tripped_space = replace(
+                prev_space,
+                tripped=prev_space.tripped or (check.reason == "space_circuit_breaker_tripped"),
+                last_action="circuit_breaker_tripped",
+                last_reason=check.reason,
+                last_outcome="blocked",
+                updated_at=ts_float,
+            )
+            spaces_next[ws] = tripped_space
+            if norm_pr is not None and prev_pr is not None:
+                prs_next[norm_pr] = replace(
+                    prev_pr,
+                    tripped=prev_pr.tripped or (check.reason == "pr_sync_cap_reached"),
+                    last_workspace_id=ws,
+                    updated_at=ts_float,
+                )
+            tripped_state = replace(
+                state,
+                max_consecutive=eff_c,
+                max_pr_sync=eff_p,
+                updated_at=ts_float,
+                spaces=spaces_next,
+                prs=prs_next,
+            )
+            trip_audit: dict[str, Any] = {
+                "ts": ts_iso,
+                "workspace_id": ws,
+                "action": "circuit_breaker_tripped",
+                "reason": check.reason,
+                "outcome": "blocked",
+                "consecutive": prev_space.consecutive,
+            }
+            if norm_tracker is not None:
+                trip_audit["tracker_id"] = norm_tracker
+            if norm_pr is not None and prev_pr is not None:
+                trip_audit["pr"] = int(norm_pr)
+                trip_audit["pr_sync_count"] = prev_pr.sync_count
+            if clean_policy:
+                trip_audit["policy"] = clean_policy
+
+            msg = (
+                f"Space {ws} reached consecutive autonomous dispatch cap "
+                f"({check.consecutive}/{eff_c})."
+                if check.reason == "space_circuit_breaker_tripped"
+                else f"PR #{norm_pr} reached session PR sync + /run all cap "
+                f"({check.pr_sync_count}/{eff_p})."
+            )
+            err = CliError(
+                "CIRCUIT_BREAKER_TRIPPED",
+                msg,
+                (
+                    "Pause autonomous dispatch, escalate to the user, and reset after "
+                    f"confirmation via `hcmd auto reset --workspace {ws}`"
+                    + (f" --pr {norm_pr}" if norm_pr else "")
+                    + "."
+                ),
+                exit_code=EXIT_DOMAIN,
+                details=check.to_dict(),
+            )
+            return tripped_state, trip_audit, None, err
+
+    new_consecutive = prev_space.consecutive + (1 if counts_space else 0)
+    is_tripped = prev_space.tripped or (clean_action == "circuit_breaker_tripped")
+    spaces_next[ws] = AutoSpaceState(
+        workspace_id=ws,
+        consecutive=new_consecutive,
+        tripped=is_tripped,
+        last_action=clean_action,
+        last_reason=clean_reason,
+        last_outcome=clean_outcome,
+        updated_at=ts_float,
+    )
+
+    new_pr_count: int | None = prev_pr.sync_count if prev_pr is not None else None
+    if norm_pr is not None and prev_pr is not None:
+        new_pr_count = prev_pr.sync_count + (1 if counts_pr else 0)
+        prs_next[norm_pr] = AutoPrState(
+            pr_number=norm_pr,
+            sync_count=new_pr_count,
+            tripped=prev_pr.tripped or (clean_action == "circuit_breaker_tripped"),
+            last_workspace_id=ws,
+            updated_at=ts_float,
+        )
+
+    next_state = replace(
+        state,
+        max_consecutive=eff_c,
+        max_pr_sync=eff_p,
+        updated_at=ts_float,
+        spaces=spaces_next,
+        prs=prs_next,
+    )
+
+    audit_entry: dict[str, Any] = {
+        "ts": ts_iso,
+        "workspace_id": ws,
+    }
+    if norm_tracker is not None:
+        audit_entry["tracker_id"] = norm_tracker
+    audit_entry.update(
+        {
+            "action": clean_action,
+            "reason": clean_reason,
+            "outcome": clean_outcome,
+            "consecutive": new_consecutive,
+        }
+    )
+    if norm_pr is not None:
+        audit_entry["pr"] = int(norm_pr)
+        audit_entry["pr_sync_count"] = new_pr_count
+    if clean_policy:
+        audit_entry["policy"] = clean_policy
+
+    rec = AutoRecordResult(
+        workspace_id=ws,
+        action=clean_action,
+        counted_space=counts_space,
+        counted_pr_sync=counts_pr,
+        consecutive=new_consecutive,
+        max_consecutive=eff_c,
+        pr_number=norm_pr,
+        pr_sync_count=new_pr_count,
+        max_pr_sync=eff_p,
+        audit_entry=audit_entry,
+        audit_path=audit_path,
+        state_path=state_path,
+    )
+    return next_state, audit_entry, rec, None
+
+
+def apply_auto_reset(
+    state: AutoState,
+    *,
+    workspace_id: str | None = None,
+    pr_number: str | int | None = None,
+    reset_all: bool = False,
+    reason: str = "human_checkin",
+    state_path: str = "",
+    now: float | None = None,
+) -> tuple[AutoState, dict[str, Any], AutoResetResult]:
+    """Reset `/hcmd-auto` counters for a Space, PR, or all entries purely."""
+    ws = workspace_id.strip() if workspace_id else None
+    if ws == "":
+        ws = None
+    norm_pr = _normalize_pr_number(pr_number)
+    if not reset_all and ws is None and norm_pr is None:
+        raise CliError(
+            "MISSING_TARGET",
+            "Specify `--workspace <id>`, `--pr <number>`, or `--all` to reset.",
+            "Pass e.g. `hcmd auto reset --workspace w1` or `hcmd auto reset --all`.",
+            exit_code=EXIT_USAGE,
+        )
+
+    ts_float = now if now is not None else time.time()
+    ts_iso = _iso_now(ts_float)
+    clean_reason = _sanitize_audit_text(reason, default="human_checkin")
+
+    spaces_next = dict(state.spaces_map())
+    prs_next = dict(state.prs_map())
+    spaces_reset: list[str] = []
+    prs_reset: list[str] = []
+
+    if reset_all:
+        spaces_reset = sorted(spaces_next.keys())
+        prs_reset = sorted(prs_next.keys())
+        spaces_next = {}
+        prs_next = {}
+    else:
+        if ws is not None and ws in spaces_next:
+            spaces_next.pop(ws)
+            spaces_reset.append(ws)
+        if norm_pr is not None and norm_pr in prs_next:
+            prs_next.pop(norm_pr)
+            prs_reset.append(norm_pr)
+
+    next_state = replace(
+        state,
+        updated_at=ts_float,
+        spaces=spaces_next,
+        prs=prs_next,
+    )
+    audit_entry: dict[str, Any] = {
+        "ts": ts_iso,
+        "workspace_id": ws or ("*" if reset_all else "-"),
+        "action": "human_reset",
+        "reason": clean_reason,
+        "outcome": "reset",
+        "consecutive": 0,
+    }
+    if norm_pr is not None:
+        audit_entry["pr"] = int(norm_pr)
+        audit_entry["pr_sync_count"] = 0
+
+    res = AutoResetResult(
+        reset_all=reset_all,
+        workspace_id=ws,
+        pr_number=norm_pr,
+        spaces_reset=tuple(spaces_reset),
+        prs_reset=tuple(prs_reset),
+        audit_entry=audit_entry,
+        state_path=state_path,
+    )
+    return next_state, audit_entry, res

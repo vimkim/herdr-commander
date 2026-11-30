@@ -7,28 +7,35 @@ description: Opt-in autonomous event-driven Commander watch loop using hcmd wait
 
 Opt-in autonomous event-driven Commander watch, triage, and self-rotation loop. Never start `hcmd-auto` silently on ordinary dispatch — activate only when the user explicitly requests autonomous monitoring/watch mode (e.g., `/hcmd-auto`, "지켜봐줘", "자동으로 돌리면서 체크해줘").
 
-## 1. Core Loop (Event-Driven + 10m Fallback)
+## 1. Core Loop (Event-Driven + Fallback Timeout)
 
-Run one blocking event wait per cycle (0 LLM tokens while workers run, <1s wakeup on `blocked`, `done`, `working -> idle`, or blocked sub-tabs):
+Run one blocking event wait per cycle (0 LLM tokens while workers run, <1s wakeup on `blocked`, `done`, `working -> idle`, or blocked sub-tabs) using **2-phase cursor staging** (`--stage-cursor`), noise suppression (`--transitions-only`), short completion batching (`--settle-window 5`), and embedded context telemetry (`--rotate-ctx 30`) so unread deltas are never lost and routine cycles take 1–2 turns:
 
+Initial cycle:
 ```bash
-hcmd wait --since-last --include-subtabs --emit-digest --compact --stop-when-idle --allow-timeout --timeout 600 --verify-busy --json
+hcmd wait --since-last --stage-cursor --transitions-only --settle-window 5 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 30 --json
 ```
 
-Pass `--cursor <name>` if a named cursor was provided (or carried in a rotation handoff).
+Subsequent re-arms (after handling a wakeup, to commit the staged cursor and start the next wait in **one single turn**):
+```bash
+hcmd wait --since-last --commit-pending --stage-cursor --transitions-only --settle-window 5 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 30 --json
+```
+
+Pass `--cursor <name>` if a named cursor was provided (or carried in a rotation handoff). Use `--timeout 600` when the host shell tool caps command runtime at 10 minutes or when actively polling `wait-for:` / `cubrid-tcr` blockers.
 
 On each wakeup:
 1. **`reason == "no_active_work"`**:
    - All watched primary and sub-tab agents have settled and no unread deltas remain.
-   - Report final summary via `hcmd-check` format and **auto-stop** (do not re-arm).
+   - Commit the staged cursor (`hcmd digest --commit-cursor [--cursor <name>] --json`), report final summary via `hcmd-check` format, and **auto-stop** (do not re-arm).
 2. **`reason == "changed"`**:
-   - Inspect `data.digest` (`entries`, `still_blocked`, `closed_workspaces`).
-   - Apply the Fail-Closed Policy (Section 2) and Circuit Breaker (Section 3).
-   - Log every autonomous action to `auto-audit.jsonl` (Section 4).
-   - If any item requires human approval/decision, surface it immediately and pause autonomous action on that Space.
-3. **`reason == "timeout"`** (10 minutes elapsed with workers still running and zero deltas):
+   - Inspect `data.digest` (`entries`, `still_blocked`, `closed_workspaces`) and `data.self_context` (Section 5).
+   - Apply the Fail-Closed Policy (Section 2) and CLI-enforced Circuit Breaker (Section 3).
+   - Dispatch allowed follow-ups via `hcmd send <ws> --auto-action ...` and log non-send events via `hcmd auto record ...` (Section 4).
+   - If any item requires human approval/decision, commit the staged cursor (`hcmd digest --commit-cursor [--cursor <name>] --json`), surface the decision immediately, and pause autonomous action on that Space.
+   - If all actions were routine/allowlisted and `data.self_context.should_rotate != true`, re-arm immediately with `--commit-pending` in the next `hcmd wait` call (no separate `--commit-cursor` turn needed).
+3. **`reason == "timeout"`** (workers still running with zero deltas):
    - Optionally check `cubrid-tcr` reverse join if open `wait-for:` items exist.
-   - Check context budget (Section 5), then re-arm `hcmd wait` if `has_active_work == true` (or exit cleanly if stopped/idle).
+   - Check `data.self_context` (Section 5); if not rotating, re-arm `hcmd wait` with `--commit-pending` if `has_active_work == true` (or commit via `hcmd digest --commit-cursor` and exit cleanly if idle).
 
 ## 2. Fail-Closed Safety Policy (Allowlist vs Hard Blocklist)
 
@@ -73,19 +80,24 @@ Pre-approved autonomous CUBRID PR sync and CI recovery is permitted **only** whe
 - **NO** answering `AGENT_BLOCKED` prompts that involve design choices, destructive commands, external side effects, or ambiguous user intent.
 - **NO** overriding circuit-breaker limits or quota exhaustion (`NO_ELIGIBLE_BACKEND` -> never fall back to `codex`).
 
-## 3. Per-Space Circuit Breaker
+## 3. Per-Space Circuit Breaker (CLI-Enforced via `auto-state.json`)
 
-- Maintain a per-Space consecutive autonomous dispatch counter (`<= 3` max, configurable down to `2` if requested) without human check-in, and enforce the Conditional Standing Allowlist cap of **max 2** autonomous `sync + /run all` cycles per PR per session.
-- Reset a Space's counter when the user explicitly interacts with or confirms that Space.
-- When a Space or PR hits its cap (e.g., 3 consecutive autonomous follow-ups without finishing cleanly or needing user input, or max 2 `sync + /run all` recoveries on one PR in a session):
+- Enforce the per-Space consecutive autonomous dispatch counter (`<= 3` max, configurable down to `2` via `--max-consecutive 2` if requested) without human check-in, and enforce the Conditional Standing Allowlist cap of **max 2** autonomous `sync + /run all` cycles per PR per session (`--max-pr-sync 2`).
+- Counters are persisted atomically in `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/auto-state.json` and enforced by `hcmd send --auto-action` and `hcmd auto`:
+  - **Inspect**: `hcmd auto status --json` or preflight `hcmd auto check <ws> [--pr <N>] [--pr-sync] --json`.
+  - **Dispatch with enforcement**: pass `--auto-action <dispatch_followup|dispatch_pr_sync|dispatch_ci_rerun> --auto-reason "<reason>" [--auto-pr <N>] [--auto-policy standing-approved]` to `hcmd send <ws>`. `hcmd send` rejects with `CIRCUIT_BREAKER_TRIPPED` (and logs `"circuit_breaker_tripped"` to `auto-audit.jsonl`) before sending if the Space or PR cap is reached.
+  - **Reset on human check-in**: when the user explicitly interacts with or confirms a Space/PR, reset via `hcmd auto reset --workspace <ws> [--pr <N>] --json` (or `--all`).
+- When a Space or PR hits its cap (`CIRCUIT_BREAKER_TRIPPED`):
   - **Pause** autonomous dispatches to that Space/PR.
-  - Record a `"circuit_breaker_tripped"` entry in `auto-audit.jsonl`.
   - Escalate to the user with a 1-line summary and recommendation.
 
 ## 4. Persistent Audit Log (`auto-audit.jsonl`)
 
-Append one JSON line per autonomous action, skip-on-blocklist, or circuit-breaker event to:
-`${XDG_STATE_HOME:-~/.local/state}/herdr-commander/auto-audit.jsonl`
+Every autonomous dispatch via `hcmd send --auto-action` automatically appends one compact JSON line to `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/auto-audit.jsonl` under an advisory file lock. For non-send events (blocklist skips, `cubrid-tcr` checks, tracker updates, or manual escalations), record explicitly via `hcmd auto record`:
+
+```bash
+hcmd auto record <ws> --action skip_blocklist --reason "needs_human_approval" --outcome escalated --no-count --json
+```
 
 Required fields per JSONL line:
 ```json
@@ -96,19 +108,26 @@ For Conditional Standing Allowlist actions, also include PR, policy, and cap fie
 
 ## 5. Self-Context Check & Safe Same-Tab Rotation
 
-At the end of **every** cycle (before re-arming `hcmd wait`), inspect context window usage:
+Prefer reading `data.self_context` embedded directly in `hcmd wait --rotate-ctx 30 --json` instead of spending an extra turn on `hcmd self-context` every cycle. Use standalone `hcmd self-context` only for ad-hoc checks:
 
 ```bash
 hcmd self-context --rotate-ctx 30 --json
 ```
 
-(Default threshold is `30`%; honor any custom `--rotate-ctx N` configured by the user or carried in handoff.)
+(Default threshold is `30`%; honor any custom `--rotate-ctx N` such as `--rotate-ctx 20` for lower-token long sessions if configured by the user or carried in handoff.)
 
-When `data.should_rotate == true`:
-1. Summarize any pending human decisions (`--decision "..."`) and active watch cursor (`--cursor <name>`).
-2. Initiate 2-phase same-tab rotation (splits `t1` right without creating a new tab, writes handoff state, launches successor `ay`, and verifies startup prompt acceptance); pass `--auto-config "<summary>"` carrying the active Conditional Standing Allowlist summary (and any non-zero per-PR sync counts) so the successor pane preserves the policy across rotation:
+When `data.self_context.should_rotate == true` (or `data.should_rotate == true` from `self-context`):
+1. If you have a staged pending cursor that has already been processed, commit it (`hcmd digest --commit-cursor [--cursor <name>] --json`) before rotating; otherwise leave it staged so `hcmd rotate` marks `has_pending_cursor: true` in handoff.
+2. Summarize any pending human decisions (`--decision "..."`) and active watch cursor (`--cursor <name>`).
+3. Initiate 2-phase same-tab rotation (splits `t1` right without creating a new tab, writes handoff state, launches successor `ay`, and verifies startup prompt acceptance); pass `--auto-config "<summary>"` carrying the active Conditional Standing Allowlist summary (and any non-zero per-PR sync counts) so the successor pane preserves the policy across rotation:
    ```bash
    hcmd rotate --rotate-ctx 30 [--cursor <name>] [--auto-config "<summary>"] [--decision "..."] --json
    ```
-3. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then **stop issuing commands and yield** — do NOT close yourself or call `--ack` from the old pane. The successor pane runs `/herdr-commander-init` (`/hcmd-init`), verifies state, runs `hcmd rotate --ack <old_pane_id> --json`, and resumes `/hcmd-auto`.
-4. If `ROTATE_COOLDOWN_ACTIVE` is returned (within 300s of prior rotation), report the remaining cooldown to the user and stop autonomous looping instead of thrashing.
+4. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then **stop issuing commands and yield** — do NOT close yourself or call `--ack` from the old pane. The successor pane runs `/herdr-commander-init` (`/hcmd-init`), verifies state, runs `hcmd rotate --ack <old_pane_id> --json`, and resumes `/hcmd-auto`.
+5. If `ROTATE_COOLDOWN_ACTIVE` is returned (within 300s of prior rotation), report the remaining cooldown to the user and stop autonomous looping instead of thrashing.
+
+## 6. Token Economy Rules
+
+- **1–2 turns per wakeup**: Combine `--commit-pending`, `--stage-cursor`, and `--rotate-ctx` in `hcmd wait` so routine cycles never waste extra turns on separate `commit-cursor` or `self-context` calls.
+- **Minimal wakeups & payloads**: Keep `--transitions-only --settle-window 5 --peek-lines 15 --max-peek-chars 800` enabled; call `hcmd peek <ws> --lines 60` only when `truncated: true` cuts off needed evidence or an approval prompt.
+- **Zero fluff between cycles**: On routine allowlisted cycles or silent `timeout` re-arms, issue the next tool call directly without verbose status prose; emit full Korean summaries only when surfacing human decisions or on `no_active_work`.

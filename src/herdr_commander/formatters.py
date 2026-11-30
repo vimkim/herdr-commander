@@ -11,8 +11,13 @@ from typing import Any
 from .models import (
     EXIT_USAGE,
     SCHEMA_VERSION,
+    AutoCheckResult,
+    AutoRecordResult,
+    AutoResetResult,
+    AutoStatusResult,
     CallerContext,
     CliError,
+    DigestCommitResult,
     DigestResult,
     EnsureResult,
     FindResult,
@@ -476,6 +481,8 @@ def format_digest(
         if summary_bits
         else f"Workers: {result.total_workspaces}"
     )
+    if result.cursor_staged:
+        header_line += " [cursor staged]"
     if result.total_workspaces == 0:
         if result.since_last and result.closed_workspaces:
             closed_str = ", ".join(
@@ -568,19 +575,23 @@ def format_wait(result: WaitResult, mode: OutputMode) -> str:
             for s in result.matched
         )
 
+    staged_note = " (cursor staged)" if result.cursor_staged else ""
     if result.reason == "no_active_work":
-        lines = [f"No active worker agents remaining ({result.elapsed_seconds:.2f}s)."]
+        lines = [f"No active worker agents remaining ({result.elapsed_seconds:.2f}s){staged_note}."]
     elif result.timed_out:
-        lines = [f"Wait timed out after {result.elapsed_seconds:.2f}s (no matching changes)."]
+        lines = [
+            f"Wait timed out after {result.elapsed_seconds:.2f}s "
+            f"(no matching changes){staged_note}."
+        ]
     elif result.reason == "changed":
         lines = [
             f"Detected changes in {len(result.matched)} workspace(s) "
-            f"in {result.elapsed_seconds:.2f}s:"
+            f"in {result.elapsed_seconds:.2f}s{staged_note}:"
         ]
     else:
         lines = [
             f"Matched {len(result.matched)} workspace(s) for [{', '.join(result.until)}] "
-            f"in {result.elapsed_seconds:.2f}s:"
+            f"in {result.elapsed_seconds:.2f}s{staged_note}:"
         ]
 
     for s in result.matched:
@@ -589,6 +600,17 @@ def format_wait(result: WaitResult, mode: OutputMode) -> str:
     if result.digest is not None:
         lines.append("")
         lines.append(format_digest(result.digest, mode))
+    if result.self_context is not None:
+        if result.self_context.get("parsed"):
+            rot = "YES" if result.self_context.get("should_rotate") else "no"
+            lines.append(
+                f"Self context: {result.self_context.get('ctx_percent')}% "
+                f"(rotate={rot}, threshold={result.self_context.get('rotate_ctx')}%)"
+            )
+        else:
+            lines.append(
+                f"Self context: unparsed (threshold={result.self_context.get('rotate_ctx')}%)"
+            )
     return "\n".join(lines)
 
 
@@ -927,4 +949,164 @@ def format_rotate(result: RotateResult, mode: OutputMode) -> str:
         f"{result.old_pane_id} -> {result.new_pane_id or 'new'} "
         f"({result.agent_kind or result.launcher}:{result.agent_status or 'pending'}), "
         f"handoff={result.handoff_md_path}"
+    )
+
+
+def format_digest_commit(result: DigestCommitResult, mode: OutputMode) -> str:
+    """Render `digest --commit-cursor` output."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                "committed" if result.committed else "noop",
+                result.cursor_scope,
+                result.reason or "-",
+                result.cursor_path,
+            )
+        )
+    if result.committed:
+        return f"Committed staged digest cursor ({result.cursor_scope}) -> {result.cursor_path}"
+    return f"No staged cursor to commit ({result.cursor_scope})."
+
+
+def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
+    """Render `auto status` output."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    spaces = result.state.spaces_map()
+    prs = result.state.prs_map()
+    if mode.fmt == "plain":
+        rows: list[str] = []
+        for wid, s in sorted(spaces.items()):
+            rows.append(
+                "\t".join(
+                    (
+                        "space",
+                        wid,
+                        str(s.consecutive),
+                        str(result.state.max_consecutive),
+                        "tripped" if s.tripped else "ok",
+                        s.last_action or "-",
+                    )
+                )
+            )
+        for pr, p in sorted(prs.items()):
+            rows.append(
+                "\t".join(
+                    (
+                        "pr",
+                        pr,
+                        str(p.sync_count),
+                        str(result.state.max_pr_sync),
+                        "tripped" if p.tripped else "ok",
+                        p.last_workspace_id or "-",
+                    )
+                )
+            )
+        return "\n".join(rows)
+
+    lines = [
+        f"Auto state ({result.state_path}): "
+        f"space_cap={result.state.max_consecutive}, pr_sync_cap={result.state.max_pr_sync}",
+        f"Spaces ({len(spaces)}):",
+    ]
+    if spaces:
+        for wid, s in sorted(spaces.items()):
+            flag = " [TRIPPED]" if s.tripped else ""
+            lines.append(
+                f"  {wid}  consecutive={s.consecutive}/{result.state.max_consecutive}{flag}  "
+                f"last={s.last_action or '-'}:{s.last_outcome or '-'}"
+            )
+    else:
+        lines.append("  (none)")
+    lines.append(f"PRs ({len(prs)}):")
+    if prs:
+        for pr, p in sorted(prs.items()):
+            flag = " [TRIPPED]" if p.tripped else ""
+            lines.append(
+                f"  #{pr}  sync_count={p.sync_count}/{result.state.max_pr_sync}{flag}  "
+                f"ws={p.last_workspace_id or '-'}"
+            )
+    else:
+        lines.append("  (none)")
+    if result.recent_audit:
+        lines.append(f"Recent audit ({len(result.recent_audit)}):")
+        for line in result.recent_audit:
+            lines.append(f"  {line}")
+    return "\n".join(lines)
+
+
+def format_auto_check(result: AutoCheckResult, mode: OutputMode) -> str:
+    """Render `auto check` output."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                "allowed" if result.allowed else "blocked",
+                result.workspace_id,
+                str(result.consecutive),
+                str(result.max_consecutive),
+                result.pr_number or "-",
+                str(result.pr_sync_count),
+                str(result.max_pr_sync),
+                result.reason,
+            )
+        )
+    verdict = "ALLOWED" if result.allowed else f"BLOCKED ({result.reason})"
+    pr_part = (
+        f", pr=#{result.pr_number} sync={result.pr_sync_count}/{result.max_pr_sync}"
+        if result.pr_number
+        else ""
+    )
+    return (
+        f"{verdict}: {result.workspace_id} "
+        f"consecutive={result.consecutive}/{result.max_consecutive}{pr_part}"
+    )
+
+
+def format_auto_record(result: AutoRecordResult, mode: OutputMode) -> str:
+    """Render `auto record` output."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                result.workspace_id,
+                result.action,
+                str(result.consecutive),
+                str(result.max_consecutive),
+                result.pr_number or "-",
+                str(result.pr_sync_count) if result.pr_sync_count is not None else "-",
+            )
+        )
+    pr_part = (
+        f", pr=#{result.pr_number} ({result.pr_sync_count}/{result.max_pr_sync})"
+        if result.pr_number is not None
+        else ""
+    )
+    return (
+        f"Recorded {result.action} for {result.workspace_id} "
+        f"(consecutive={result.consecutive}/{result.max_consecutive}{pr_part})"
+        f" -> {result.audit_path}"
+    )
+
+
+def format_auto_reset(result: AutoResetResult, mode: OutputMode) -> str:
+    """Render `auto reset` output."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                "all" if result.reset_all else (result.workspace_id or result.pr_number or "-"),
+                ",".join(result.spaces_reset) or "-",
+                ",".join(result.prs_reset) or "-",
+            )
+        )
+    target = "all" if result.reset_all else (result.workspace_id or f"#{result.pr_number}")
+    return (
+        f"Reset auto circuit-breaker state ({target}): "
+        f"spaces={list(result.spaces_reset)}, prs={list(result.prs_reset)}"
     )

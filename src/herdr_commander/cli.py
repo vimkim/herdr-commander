@@ -12,7 +12,12 @@ from . import __version__
 from .formatters import (
     STATUS_FIELDS,
     OutputMode,
+    format_auto_check,
+    format_auto_record,
+    format_auto_reset,
+    format_auto_status,
     format_digest,
+    format_digest_commit,
     format_ensure,
     format_error,
     format_find,
@@ -39,30 +44,41 @@ from .herdr_client import (
     agent_send_keys,
     agent_start,
     ai_agent_select_backend,
+    commit_pending_cursor,
     create_workspace_cubrid_pr,
     create_workspace_cubrid_ticket,
     create_workspace_cwd,
     delete_digest_cursor,
     ensure_trusted_workspace,
     fetch_work_tracker_items,
+    has_pending_cursor,
+    load_auto_state,
     load_digest_cursor,
     load_handoff_state,
+    mutate_auto_state,
     pane_close,
     pane_run,
     pane_split,
     read_recent_audit_lines,
+    resolve_auto_audit_path,
+    resolve_auto_state_path,
     resolve_cursor_path,
     resolve_cursor_scope,
     resolve_handoff_paths,
+    resolve_pending_cursor_path,
     resolve_socket_path,
     resolve_state_dir,
     save_digest_cursor,
     save_handoff_state,
+    save_pending_cursor,
     tab_close,
     tab_create,
     workspace_env_overrides,
 )
 from .models import (
+    AUTO_SEND_ACTIONS,
+    DEFAULT_AUTO_MAX_CONSECUTIVE,
+    DEFAULT_AUTO_MAX_PR_SYNC,
     DEFAULT_MAX_SESSION_AGENTS,
     DEFAULT_MAX_SPACE_AGENTS,
     DEFAULT_MAX_SUB_TABS,
@@ -78,7 +94,9 @@ from .models import (
     VALID_SORT_MODES,
     VALID_SPLIT_DIRECTIONS,
     VALID_WAIT_STATES,
+    AutoStatusResult,
     CliError,
+    DigestCommitResult,
     PaneInfo,
     PeekResult,
     SelfContextResult,
@@ -86,7 +104,10 @@ from .models import (
 from .orchestrate import (
     LAUNCHERS,
     TrustWorkspaceFn,
+    apply_auto_record,
+    apply_auto_reset,
     compose_send_prompt,
+    evaluate_auto_budget,
     execute_digest_with_cursor,
     execute_ensure,
     execute_pane_close,
@@ -314,6 +335,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read --since-last delta without updating the persisted cursor",
     )
     p_digest.add_argument(
+        "--stage-cursor",
+        action="store_true",
+        help="Stage --since-last cursor without advancing until `--commit-cursor`",
+    )
+    p_digest.add_argument(
+        "--commit-cursor",
+        action="store_true",
+        help="Promote a staged `--stage-cursor` watermark to the committed cursor and exit",
+    )
+    p_digest.add_argument(
         "--reset-cursor",
         action="store_true",
         help="Delete the persisted cursor for this scope before running",
@@ -439,6 +470,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-advance",
         action="store_true",
         help="Do not update the persisted cursor on --since-last completion",
+    )
+    p_wait.add_argument(
+        "--stage-cursor",
+        action="store_true",
+        help="Stage --since-last cursor without advancing until `digest --commit-cursor`",
+    )
+    p_wait.add_argument(
+        "--commit-pending",
+        action="store_true",
+        help="Commit any staged pending cursor before starting --since-last wait (saves a turn)",
+    )
+    p_wait.add_argument(
+        "--transitions-only",
+        action="store_true",
+        help="With --since-last, ignore cosmetic output_updated noise on already-settled panes",
+    )
+    p_wait.add_argument(
+        "--settle-window",
+        type=float,
+        default=0.0,
+        help="Seconds to batch non-blocking changes before waking (blocked wakes immediately)",
+    )
+    p_wait.add_argument(
+        "--rotate-ctx",
+        type=int,
+        default=None,
+        help=(
+            "Optional context percentage threshold (1-100) to attach compact "
+            "self_context telemetry on wakeup"
+        ),
     )
     p_wait.add_argument(
         "--changes-only",
@@ -609,6 +670,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Validate target and readiness without sending input",
+    )
+    p_send.add_argument(
+        "--auto-action",
+        choices=AUTO_SEND_ACTIONS,
+        default=None,
+        help="Enforce `/hcmd-auto` circuit-breaker caps and record to `auto-audit.jsonl`",
+    )
+    p_send.add_argument(
+        "--auto-reason",
+        default=None,
+        help="Short reason recorded when --auto-action is set",
+    )
+    p_send.add_argument(
+        "--auto-pr",
+        default=None,
+        metavar="N",
+        help="PR number associated with --auto-action (required for dispatch_pr_sync)",
+    )
+    p_send.add_argument(
+        "--auto-policy",
+        default=None,
+        help="Optional policy label (e.g. standing-approved) recorded with --auto-action",
+    )
+    p_send.add_argument(
+        "--auto-tracker",
+        default=None,
+        metavar="ID",
+        help="Optional tracker ID recorded in `auto-audit.jsonl` with --auto-action",
+    )
+    p_send.add_argument(
+        "--max-consecutive",
+        type=int,
+        default=None,
+        help=f"Override Space consecutive autonomous cap (default: {DEFAULT_AUTO_MAX_CONSECUTIVE})",
+    )
+    p_send.add_argument(
+        "--max-pr-sync",
+        type=int,
+        default=None,
+        help=f"Override per-PR sync + /run all cap (default: {DEFAULT_AUTO_MAX_PR_SYNC})",
     )
 
     p_tab = subparsers.add_parser(
@@ -1041,7 +1142,113 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate rotation plan or ACK without splitting or closing panes",
     )
 
-    parser._subcommand_help_map = {"tab": p_tab, "pane": p_pane}  # type: ignore[attr-defined]
+    p_auto = subparsers.add_parser(
+        "auto",
+        parents=[common],
+        help="Manage CLI-enforced /hcmd-auto circuit breaker and audit log",
+    )
+    auto_sub = p_auto.add_subparsers(dest="auto_command", metavar="SUBCOMMAND")
+
+    p_auto_status = auto_sub.add_parser(
+        "status",
+        parents=[common],
+        help="Inspect persisted Space/PR circuit-breaker counters and recent audit entries",
+    )
+    p_auto_status.add_argument("--workspace", default=None, help="Filter status to one workspace")
+    p_auto_status.add_argument("--pr", default=None, help="Filter status to one PR number")
+    p_auto_status.add_argument(
+        "--tail",
+        type=int,
+        default=10,
+        help="Number of recent audit lines to include (default: 10, 0 disables)",
+    )
+
+    p_auto_check = auto_sub.add_parser(
+        "check",
+        parents=[common],
+        help="Check whether a Space (and optional PR sync) is within circuit-breaker caps",
+    )
+    p_auto_check.add_argument("workspace", help="Target workspace ID (e.g. w1)")
+    p_auto_check.add_argument("--pr", default=None, help="Optional PR number")
+    p_auto_check.add_argument(
+        "--pr-sync",
+        action="store_true",
+        help="Also enforce the per-PR sync + /run all cap",
+    )
+    p_auto_check.add_argument(
+        "--max-consecutive",
+        type=int,
+        default=None,
+        help=f"Override Space cap (default: {DEFAULT_AUTO_MAX_CONSECUTIVE})",
+    )
+    p_auto_check.add_argument(
+        "--max-pr-sync",
+        type=int,
+        default=None,
+        help=f"Override per-PR sync cap (default: {DEFAULT_AUTO_MAX_PR_SYNC})",
+    )
+
+    p_auto_record = auto_sub.add_parser(
+        "record",
+        parents=[common],
+        help="Record an autonomous action/skip/escalation to state and auto-audit.jsonl",
+    )
+    p_auto_record.add_argument("workspace", help="Target workspace ID (e.g. w1)")
+    p_auto_record.add_argument("--action", required=True, help="Action name (e.g. skip_blocklist)")
+    p_auto_record.add_argument("--reason", required=True, help="Short trigger or skip reason")
+    p_auto_record.add_argument("--outcome", required=True, help="Action outcome (e.g. sent)")
+    p_auto_record.add_argument("--tracker", default=None, help="Optional work-tracker ID")
+    p_auto_record.add_argument("--pr", default=None, help="Optional PR number")
+    p_auto_record.add_argument("--policy", default=None, help="Optional policy tag")
+    p_auto_record.add_argument(
+        "--pr-sync",
+        action="store_true",
+        help="Treat this record as a PR sync + /run all action",
+    )
+    p_auto_record.add_argument(
+        "--no-count",
+        dest="count_dispatch",
+        action="store_false",
+        default=None,
+        help="Do not increment circuit-breaker counters (audit-only record)",
+    )
+    p_auto_record.add_argument(
+        "--enforce",
+        action="store_true",
+        help="Fail with CIRCUIT_BREAKER_TRIPPED if recording would exceed caps",
+    )
+    p_auto_record.add_argument(
+        "--max-consecutive",
+        type=int,
+        default=None,
+        help=f"Override Space cap (default: {DEFAULT_AUTO_MAX_CONSECUTIVE})",
+    )
+    p_auto_record.add_argument(
+        "--max-pr-sync",
+        type=int,
+        default=None,
+        help=f"Override per-PR sync cap (default: {DEFAULT_AUTO_MAX_PR_SYNC})",
+    )
+
+    p_auto_reset = auto_sub.add_parser(
+        "reset",
+        parents=[common],
+        help="Reset circuit-breaker counters after human check-in or confirmation",
+    )
+    p_auto_reset.add_argument("--workspace", default=None, help="Workspace ID to reset")
+    p_auto_reset.add_argument("--pr", default=None, help="PR number to reset")
+    p_auto_reset.add_argument(
+        "--all",
+        action="store_true",
+        help="Reset all Space and PR counters",
+    )
+    p_auto_reset.add_argument(
+        "--reason",
+        default="human_checkin",
+        help="Audit reason for reset (default: human_checkin)",
+    )
+
+    parser._subcommand_help_map = {"tab": p_tab, "pane": p_pane, "auto": p_auto}  # type: ignore[attr-defined]
     return parser
 
 
@@ -1110,7 +1317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help(sys.stdout)
         return EXIT_OK
 
-    if ns.command in {"tab", "pane"}:
+    if ns.command in {"tab", "pane", "auto"}:
         sub_attr = f"{ns.command}_command"
         if not getattr(ns, sub_attr, None):
             help_map = getattr(parser, "_subcommand_help_map", {})
@@ -1123,9 +1330,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     self_workspace_id = env.get("HERDR_WORKSPACE_ID") or None
 
     try:
-        socket_path = resolve_socket_path(getattr(ns, "socket", None), env)
-        client = HerdrSocketClient(socket_path)
-        output = _dispatch(ns, client, env, self_workspace_id, mode)
+        if ns.command == "auto":
+            output = _dispatch_auto(ns, env, mode)
+        else:
+            socket_path = resolve_socket_path(getattr(ns, "socket", None), env)
+            client = HerdrSocketClient(socket_path)
+            output = _dispatch(ns, client, env, self_workspace_id, mode)
     except KeyboardInterrupt:
         err = CliError(
             "INTERRUPTED",
@@ -1240,11 +1450,52 @@ def _dispatch(
         return format_find(result, mode, warnings=warnings)
 
     if cmd == "digest":
+        if ns.commit_cursor:
+            if ns.no_advance or ns.stage_cursor or ns.reset_cursor:
+                raise CliError(
+                    "INVALID_FLAGS",
+                    (
+                        "--commit-cursor cannot be combined with "
+                        "--no-advance, --stage-cursor, or --reset-cursor."
+                    ),
+                    "Run `hcmd digest --commit-cursor [--cursor NAME] --json` alone.",
+                    exit_code=EXIT_USAGE,
+                )
+            cursor_scope = resolve_cursor_scope(client.socket_path, self_workspace_id, ns.cursor)
+            state_dir = resolve_state_dir(env)
+            cursor_path = resolve_cursor_path(state_dir, cursor_scope)
+            pending_path = resolve_pending_cursor_path(state_dir, cursor_scope)
+            committed, updated_at = commit_pending_cursor(cursor_path, pending_path)
+            return format_digest_commit(
+                DigestCommitResult(
+                    committed=committed,
+                    cursor_scope=cursor_scope,
+                    cursor_path=str(cursor_path),
+                    pending_path=str(pending_path),
+                    updated_at=updated_at,
+                    reason=None if committed else "no_pending_cursor",
+                ),
+                mode,
+            )
         if ns.no_advance and not ns.since_last:
             raise CliError(
                 "INVALID_FLAGS",
                 "--no-advance requires --since-last.",
                 "Add `--since-last` or remove `--no-advance`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.stage_cursor and not ns.since_last:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--stage-cursor requires --since-last.",
+                "Add `--since-last` or remove `--stage-cursor`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.stage_cursor and ns.no_advance:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--stage-cursor cannot be combined with --no-advance.",
+                "Use either `--stage-cursor` or `--no-advance`.",
                 exit_code=EXIT_USAGE,
             )
         peek_lines = ns.peek_lines if ns.peek_lines is not None else (20 if ns.compact else 40)
@@ -1266,6 +1517,7 @@ def _dispatch(
         cursor_scope = resolve_cursor_scope(client.socket_path, self_workspace_id, ns.cursor)
         state_dir = resolve_state_dir(env)
         cursor_path = resolve_cursor_path(state_dir, cursor_scope)
+        pending_path = resolve_pending_cursor_path(state_dir, cursor_scope)
         if ns.reset_cursor:
             delete_digest_cursor(cursor_path)
 
@@ -1309,7 +1561,11 @@ def _dispatch(
             cursor_scope=cursor_scope,
         )
         if ns.since_last and not ns.no_advance:
-            save_digest_cursor(cursor_path, next_cursor)
+            if ns.stage_cursor:
+                save_pending_cursor(cursor_path, pending_path, next_cursor)
+                result = replace(result, cursor_staged=True)
+            else:
+                save_digest_cursor(cursor_path, next_cursor)
         for warn in digest_warnings:
             warnings.append(warn)
             if mode.fmt != "json":
@@ -1371,6 +1627,55 @@ def _dispatch(
                 "Add `--since-last` or remove `--no-advance`.",
                 exit_code=EXIT_USAGE,
             )
+        if ns.stage_cursor and not ns.since_last:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--stage-cursor requires --since-last.",
+                "Add `--since-last` or remove `--stage-cursor`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.stage_cursor and ns.no_advance:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--stage-cursor cannot be combined with --no-advance.",
+                "Use either `--stage-cursor` or `--no-advance`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.commit_pending and not ns.since_last:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--commit-pending requires --since-last.",
+                "Add `--since-last` or remove `--commit-pending`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.commit_pending and ns.no_advance:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--commit-pending cannot be combined with --no-advance.",
+                "Remove `--no-advance` when using `--commit-pending`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.transitions_only and not ns.since_last:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--transitions-only requires --since-last.",
+                "Add `--since-last` or remove `--transitions-only`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.settle_window < 0:
+            raise CliError(
+                "INVALID_TIMEOUT",
+                "--settle-window cannot be negative.",
+                "Pass 0 or a positive duration in seconds (e.g. `--settle-window 5`).",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.rotate_ctx is not None and not (1 <= ns.rotate_ctx <= 100):
+            raise CliError(
+                "INVALID_ROTATE_CTX",
+                f"--rotate-ctx must be between 1 and 100, got {ns.rotate_ctx}.",
+                "Pass e.g. `--rotate-ctx 30`.",
+                exit_code=EXIT_USAGE,
+            )
         peek_lines = ns.peek_lines if ns.peek_lines is not None else (20 if ns.compact else 40)
         if peek_lines < 0:
             raise CliError(
@@ -1391,6 +1696,9 @@ def _dispatch(
         cursor_scope = resolve_cursor_scope(client.socket_path, self_workspace_id, ns.cursor)
         state_dir = resolve_state_dir(env)
         cursor_path = resolve_cursor_path(state_dir, cursor_scope)
+        pending_path = resolve_pending_cursor_path(state_dir, cursor_scope)
+        if ns.commit_pending:
+            commit_pending_cursor(cursor_path, pending_path)
         prev_cursor = None
         if ns.since_last:
             prev_cursor, cursor_warn = load_digest_cursor(cursor_path)
@@ -1426,9 +1734,22 @@ def _dispatch(
             max_peek_chars=ns.max_peek_chars,
             read_pane=getattr(client, "read_pane", None),
             tracker_items=tracker_items,
+            transitions_only=bool(ns.transitions_only),
+            settle_window=float(ns.settle_window),
         )
         if ns.since_last and not ns.no_advance and next_cursor is not None:
-            save_digest_cursor(cursor_path, next_cursor)
+            if ns.stage_cursor:
+                save_pending_cursor(cursor_path, pending_path, next_cursor)
+                result = replace(result, cursor_staged=True)
+            else:
+                save_digest_cursor(cursor_path, next_cursor)
+        if ns.rotate_ctx is not None:
+            result = replace(
+                result,
+                self_context=_collect_compact_self_context(
+                    client, env, rotate_ctx=int(ns.rotate_ctx)
+                ),
+            )
         if mode.fmt != "json":
             for warn in wait_warnings:
                 sys.stderr.write(f"Warning: {warn}\n")
@@ -1497,12 +1818,100 @@ def _dispatch(
                 ),
                 exit_code=EXIT_USAGE,
             )
+        if ns.auto_action is None and any(
+            v is not None
+            for v in (
+                ns.auto_reason,
+                ns.auto_pr,
+                ns.auto_policy,
+                ns.auto_tracker,
+                ns.max_consecutive,
+                ns.max_pr_sync,
+            )
+        ):
+            raise CliError(
+                "INVALID_FLAGS",
+                (
+                    "--auto-reason, --auto-pr, --auto-policy, --auto-tracker, "
+                    "--max-consecutive, and --max-pr-sync require --auto-action."
+                ),
+                "Pass `--auto-action dispatch_followup` (or omit the `--auto-*` flags).",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.auto_action == "dispatch_pr_sync" and not ns.auto_pr:
+            raise CliError(
+                "MISSING_PR",
+                "--auto-pr is required with `--auto-action dispatch_pr_sync`.",
+                "Pass `--auto-pr <number>`.",
+                exit_code=EXIT_USAGE,
+            )
         raw_prompt = _read_prompt_arg(ns.prompt, sys.stdin.isatty())
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
         space = resolve_target(spaces, ns.target)
         if space.primary_pane and space.primary_pane.agent_kind == "claude":
             verified = verify_claude_busy([space], client.read_detection)
             space = verified[0]
+
+        auto_state_path = None
+        auto_audit_path = None
+        if ns.auto_action is not None:
+            state_dir = resolve_state_dir(env)
+            auto_state_path = resolve_auto_state_path(state_dir)
+            auto_audit_path = resolve_auto_audit_path(state_dir)
+            cur_auto, auto_warn = load_auto_state(auto_state_path)
+            if auto_warn and mode.fmt != "json":
+                sys.stderr.write(f"Warning: {auto_warn}\n")
+            budget = evaluate_auto_budget(
+                cur_auto,
+                workspace_id=space.workspace_id,
+                pr_number=ns.auto_pr,
+                is_pr_sync=(ns.auto_action == "dispatch_pr_sync"),
+                max_consecutive=ns.max_consecutive,
+                max_pr_sync=ns.max_pr_sync,
+            )
+            if not budget.allowed:
+                if ns.dry_run:
+                    _, _, _, trip_err = apply_auto_record(
+                        cur_auto,
+                        workspace_id=space.workspace_id,
+                        action=ns.auto_action,
+                        reason=ns.auto_reason or "auto_dispatch",
+                        outcome="blocked",
+                        tracker_id=ns.auto_tracker or ns.tracker,
+                        pr_number=ns.auto_pr,
+                        policy=ns.auto_policy,
+                        enforce=True,
+                        max_consecutive=ns.max_consecutive,
+                        max_pr_sync=ns.max_pr_sync,
+                        state_path=str(auto_state_path),
+                        audit_path=str(auto_audit_path),
+                    )
+                    assert trip_err is not None
+                    raise trip_err
+                trip_err = mutate_auto_state(
+                    auto_state_path,
+                    auto_audit_path,
+                    lambda s: (lambda next_s, audit, _rec, err: (next_s, audit, err))(
+                        *apply_auto_record(
+                            s,
+                            workspace_id=space.workspace_id,
+                            action=ns.auto_action,
+                            reason=ns.auto_reason or "auto_dispatch",
+                            outcome="blocked",
+                            tracker_id=ns.auto_tracker or ns.tracker,
+                            pr_number=ns.auto_pr,
+                            policy=ns.auto_policy,
+                            enforce=True,
+                            max_consecutive=ns.max_consecutive,
+                            max_pr_sync=ns.max_pr_sync,
+                            state_path=str(auto_state_path),
+                            audit_path=str(auto_audit_path),
+                        )
+                    ),
+                )
+                if trip_err is not None:
+                    raise trip_err
+
         final_prompt = compose_send_prompt(
             raw_prompt,
             space=space,
@@ -1521,6 +1930,37 @@ def _dispatch(
             prompt_fn=agent_prompt,
             kickoff=bool(ns.kickoff),
         )
+        if ns.auto_action is not None and not ns.dry_run:
+            assert auto_state_path is not None and auto_audit_path is not None
+            rec, err = mutate_auto_state(
+                auto_state_path,
+                auto_audit_path,
+                lambda s: (lambda next_s, audit, rec, err: (next_s, audit, (rec, err)))(
+                    *apply_auto_record(
+                        s,
+                        workspace_id=space.workspace_id,
+                        action=ns.auto_action,
+                        reason=ns.auto_reason or "auto_dispatch",
+                        outcome="sent",
+                        tracker_id=ns.auto_tracker or ns.tracker,
+                        pr_number=ns.auto_pr,
+                        policy=ns.auto_policy,
+                        enforce=True,
+                        max_consecutive=ns.max_consecutive,
+                        max_pr_sync=ns.max_pr_sync,
+                        state_path=str(auto_state_path),
+                        audit_path=str(auto_audit_path),
+                    )
+                ),
+            )
+            if err is not None:
+                raise err
+            assert rec is not None
+            result = replace(
+                result,
+                auto_consecutive=rec.consecutive,
+                auto_pr_sync_count=rec.pr_sync_count,
+            )
         return format_send(result, mode)
 
     if cmd == "self-context":
@@ -1651,6 +2091,13 @@ def _dispatch(
             force=bool(ns.force),
         )
         recent_audit = read_recent_audit_lines(state_dir, limit=10)
+        auto_state, _ = load_auto_state(resolve_auto_state_path(state_dir))
+        rotate_cursor_scope = resolve_cursor_scope(
+            client.socket_path, caller.workspace_id, plan.cursor_name
+        )
+        pending_cursor_exists = has_pending_cursor(
+            resolve_pending_cursor_path(state_dir, rotate_cursor_scope)
+        )
         result = execute_rotate(
             plan,
             client=client,
@@ -1670,6 +2117,8 @@ def _dispatch(
             dry_run=bool(ns.dry_run),
             ready_timeout=float(ns.ready_timeout),
             verify_timeout=float(ns.verify_timeout),
+            auto_state=auto_state.to_dict(),
+            has_pending_cursor=pending_cursor_exists,
         )
         return format_rotate(result, mode)
 
@@ -1685,6 +2134,63 @@ def _dispatch(
         "Run `hcmd --help`.",
         exit_code=EXIT_USAGE,
     )
+
+
+def _collect_compact_self_context(
+    client: HerdrSocketClient,
+    env: Mapping[str, str],
+    *,
+    rotate_ctx: int,
+) -> dict[str, object]:
+    """Read compact self-context telemetry for `wait --rotate-ctx`, degrading safely."""
+    fallback: dict[str, object] = {
+        "parsed": False,
+        "ctx_percent": None,
+        "rotate_ctx": rotate_ctx,
+        "should_rotate": False,
+    }
+    try:
+        raw_snap = client.snapshot()
+        caller = resolve_caller_context(raw_snap, env)
+        tabs = parse_workspace_tabs(
+            raw_snap,
+            caller.workspace_id,
+            self_tab_id=caller.tab_id,
+            self_pane_id=caller.pane_id,
+        )
+        caller_tab = next(t for t in tabs if t.tab_id == caller.tab_id)
+        caller_pane = next(p for p in caller_tab.panes if p.pane_id == caller.pane_id)
+        read = client.read_pane(
+            caller.pane_id,
+            has_agent=caller_pane.agent_kind is not None,
+            source="visible",
+            lines=15,
+        )
+        parsed = parse_self_context_statusline(str(read["text"]))
+        if not parsed["parsed"]:
+            recent_read = client.read_pane(
+                caller.pane_id,
+                has_agent=caller_pane.agent_kind is not None,
+                source="recent",
+                lines=25,
+            )
+            recent_parsed = parse_self_context_statusline(str(recent_read["text"]))
+            if recent_parsed["parsed"]:
+                parsed = recent_parsed
+        if not parsed["parsed"]:
+            return fallback
+        ctx_pct = parsed["ctx_percent"]
+        payload: dict[str, object] = {
+            "parsed": True,
+            "ctx_percent": ctx_pct,
+            "rotate_ctx": rotate_ctx,
+            "should_rotate": bool(ctx_pct is not None and ctx_pct >= rotate_ctx),
+        }
+        if parsed.get("tokens_display") is not None:
+            payload["tokens_display"] = parsed["tokens_display"]
+        return payload
+    except (CliError, StopIteration, KeyError, OSError, ValueError):
+        return fallback
 
 
 def _make_trust_callback(
@@ -2098,6 +2604,120 @@ def _dispatch_pane(
         "UNKNOWN_COMMAND",
         f"Unsupported pane command {sub!r}.",
         "Run `hcmd pane --help`.",
+        exit_code=EXIT_USAGE,
+    )
+
+
+def _dispatch_auto(
+    ns: argparse.Namespace,
+    env: dict[str, str],
+    mode: OutputMode,
+) -> str:
+    sub = ns.auto_command
+    state_dir = resolve_state_dir(env)
+    state_path = resolve_auto_state_path(state_dir)
+    audit_path = resolve_auto_audit_path(state_dir)
+
+    if sub == "status":
+        if ns.tail < 0:
+            raise CliError(
+                "INVALID_TAIL",
+                "--tail must be 0 or a positive integer.",
+                "Pass e.g. `--tail 10` or `--tail 0`.",
+                exit_code=EXIT_USAGE,
+            )
+        state, warn = load_auto_state(state_path)
+        if warn and mode.fmt != "json":
+            sys.stderr.write(f"Warning: {warn}\n")
+        if ns.workspace:
+            ws = ns.workspace.strip()
+            spaces_filtered = {k: v for k, v in state.spaces_map().items() if k == ws}
+            state = replace(state, spaces=spaces_filtered)
+        if ns.pr:
+            pr_clean = str(ns.pr).strip().lstrip("#").strip()
+            if not pr_clean.isdigit():
+                raise CliError(
+                    "INVALID_PR",
+                    f"PR number must be numeric, got {ns.pr!r}.",
+                    "Pass a numeric PR number such as `--pr 1234`.",
+                    exit_code=EXIT_USAGE,
+                )
+            pr_norm = str(int(pr_clean))
+            prs_filtered = {k: v for k, v in state.prs_map().items() if k == pr_norm}
+            state = replace(state, prs=prs_filtered)
+        recent = tuple(read_recent_audit_lines(state_dir, limit=ns.tail))
+        return format_auto_status(
+            AutoStatusResult(
+                state=state,
+                state_path=str(state_path),
+                audit_path=str(audit_path),
+                recent_audit=recent,
+            ),
+            mode,
+        )
+
+    if sub == "check":
+        state, warn = load_auto_state(state_path)
+        if warn and mode.fmt != "json":
+            sys.stderr.write(f"Warning: {warn}\n")
+        check_res = evaluate_auto_budget(
+            state,
+            workspace_id=ns.workspace,
+            pr_number=ns.pr,
+            is_pr_sync=bool(ns.pr_sync),
+            max_consecutive=ns.max_consecutive,
+            max_pr_sync=ns.max_pr_sync,
+        )
+        return format_auto_check(check_res, mode)
+
+    if sub == "record":
+        rec, err = mutate_auto_state(
+            state_path,
+            audit_path,
+            lambda s: (lambda next_s, audit, rec, err: (next_s, audit, (rec, err)))(
+                *apply_auto_record(
+                    s,
+                    workspace_id=ns.workspace,
+                    action=ns.action,
+                    reason=ns.reason,
+                    outcome=ns.outcome,
+                    tracker_id=ns.tracker,
+                    pr_number=ns.pr,
+                    policy=ns.policy,
+                    is_pr_sync=bool(ns.pr_sync),
+                    count_dispatch=ns.count_dispatch,
+                    enforce=bool(ns.enforce),
+                    max_consecutive=ns.max_consecutive,
+                    max_pr_sync=ns.max_pr_sync,
+                    state_path=str(state_path),
+                    audit_path=str(audit_path),
+                )
+            ),
+        )
+        if err is not None:
+            raise err
+        assert rec is not None
+        return format_auto_record(rec, mode)
+
+    if sub == "reset":
+        reset_res = mutate_auto_state(
+            state_path,
+            audit_path,
+            lambda s: apply_auto_reset(
+                s,
+                workspace_id=ns.workspace,
+                pr_number=ns.pr,
+                reset_all=bool(ns.all),
+                reason=ns.reason,
+                state_path=str(state_path),
+            ),
+        )
+        return format_auto_reset(reset_res, mode)
+
+    raise CliError(
+        "UNKNOWN_COMMAND",
+        f"Unsupported auto command {sub!r}.",
+        "Run `hcmd auto --help`.",
         exit_code=EXIT_USAGE,
     )
 

@@ -37,6 +37,12 @@ DEFAULT_MAX_PEEK_CHARS = 1500
 DEFAULT_ROTATE_CTX = 30
 DEFAULT_ROTATE_COOLDOWN = 300.0
 
+DEFAULT_AUTO_MAX_CONSECUTIVE = 3
+DEFAULT_AUTO_MAX_PR_SYNC = 2
+AUTO_SEND_ACTIONS = ("dispatch_followup", "dispatch_pr_sync", "dispatch_ci_rerun")
+AUTO_DISPATCH_ACTIONS = frozenset(AUTO_SEND_ACTIONS)
+AUTO_MAX_FIELD_CHARS = 240
+
 VALID_SPLIT_DIRECTIONS = ("auto", "right", "down")
 VALID_ON_EXISTING_POLICIES = ("reuse", "fail", "new")
 
@@ -385,6 +391,7 @@ class DigestResult:
     cursor_scope: str | None = None
     still_blocked: tuple[dict[str, str], ...] = ()
     closed_workspaces: tuple[dict[str, str], ...] = ()
+    cursor_staged: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         entries_payload = (
@@ -410,6 +417,33 @@ class DigestResult:
             data["cursor_scope"] = self.cursor_scope
             data["still_blocked"] = list(self.still_blocked)
             data["closed_workspaces"] = list(self.closed_workspaces)
+        if self.cursor_staged:
+            data["cursor_staged"] = True
+        return data
+
+
+@dataclass(frozen=True)
+class DigestCommitResult:
+    """Result of committing a staged `--stage-cursor` watermark to disk."""
+
+    committed: bool
+    cursor_scope: str
+    cursor_path: str
+    pending_path: str
+    updated_at: float | None = None
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "committed": self.committed,
+            "cursor_scope": self.cursor_scope,
+            "cursor_path": self.cursor_path,
+            "pending_path": self.pending_path,
+        }
+        if self.updated_at is not None:
+            data["updated_at"] = round(self.updated_at, 3)
+        if self.reason is not None:
+            data["reason"] = self.reason
         return data
 
 
@@ -424,11 +458,25 @@ class WaitResult:
     reason: str = "matched"  # "matched" | "changed" | "timeout" | "no_active_work"
     timed_out: bool = False
     digest: DigestResult | None = None
+    cursor_staged: bool = False
+    self_context: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        matched_payload = (
+            [
+                {
+                    "workspace_id": space.workspace_id,
+                    "label": space.label,
+                    "attention": space.attention,
+                }
+                for space in self.matched
+            ]
+            if (self.digest is not None and self.digest.compact)
+            else [space.to_dict() for space in self.matched]
+        )
         data: dict[str, Any] = {
             "until": list(self.until),
-            "matched": [space.to_dict() for space in self.matched],
+            "matched": matched_payload,
             "elapsed_seconds": round(self.elapsed_seconds, 3),
             "from_initial_snapshot": self.from_initial_snapshot,
             "reason": self.reason,
@@ -436,6 +484,10 @@ class WaitResult:
         }
         if self.digest is not None:
             data["digest"] = self.digest.to_dict()
+        if self.cursor_staged:
+            data["cursor_staged"] = True
+        if self.self_context is not None:
+            data["self_context"] = self.self_context
         return data
 
 
@@ -543,6 +595,8 @@ class SendResult:
     settled_status: str | None
     prompt_chars: int
     kickoff: bool = False
+    auto_consecutive: int | None = None
+    auto_pr_sync_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -558,6 +612,10 @@ class SendResult:
         }
         if self.kickoff:
             data["kickoff"] = True
+        if self.auto_consecutive is not None:
+            data["auto_consecutive"] = self.auto_consecutive
+        if self.auto_pr_sync_count is not None:
+            data["auto_pr_sync_count"] = self.auto_pr_sync_count
         return data
 
 
@@ -845,4 +903,218 @@ class FindResult:
             "recommendation": self.recommendation,
             "query": self.query.to_dict(),
             "matches": [match.to_dict() for match in self.matches],
+        }
+
+
+@dataclass(frozen=True)
+class AutoSpaceState:
+    """Persisted `/hcmd-auto` circuit-breaker counter for one workspace."""
+
+    workspace_id: str
+    consecutive: int = 0
+    tripped: bool = False
+    last_action: str | None = None
+    last_reason: str | None = None
+    last_outcome: str | None = None
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace_id": self.workspace_id,
+            "consecutive": self.consecutive,
+            "tripped": self.tripped,
+            "last_action": self.last_action,
+            "last_reason": self.last_reason,
+            "last_outcome": self.last_outcome,
+            "updated_at": round(self.updated_at, 3),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> AutoSpaceState:
+        return cls(
+            workspace_id=str(raw.get("workspace_id") or ""),
+            consecutive=max(0, int(raw.get("consecutive") or 0)),
+            tripped=bool(raw.get("tripped", False)),
+            last_action=(
+                str(raw["last_action"]) if isinstance(raw.get("last_action"), str) else None
+            ),
+            last_reason=(
+                str(raw["last_reason"]) if isinstance(raw.get("last_reason"), str) else None
+            ),
+            last_outcome=(
+                str(raw["last_outcome"]) if isinstance(raw.get("last_outcome"), str) else None
+            ),
+            updated_at=float(raw.get("updated_at") or 0.0),
+        )
+
+
+@dataclass(frozen=True)
+class AutoPrState:
+    """Persisted `/hcmd-auto` PR sync + `/run all` counter for one PR."""
+
+    pr_number: str
+    sync_count: int = 0
+    tripped: bool = False
+    last_workspace_id: str | None = None
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pr_number": self.pr_number,
+            "sync_count": self.sync_count,
+            "tripped": self.tripped,
+            "last_workspace_id": self.last_workspace_id,
+            "updated_at": round(self.updated_at, 3),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> AutoPrState:
+        return cls(
+            pr_number=str(raw.get("pr_number") or ""),
+            sync_count=max(0, int(raw.get("sync_count") or 0)),
+            tripped=bool(raw.get("tripped", False)),
+            last_workspace_id=(
+                str(raw["last_workspace_id"])
+                if isinstance(raw.get("last_workspace_id"), str)
+                else None
+            ),
+            updated_at=float(raw.get("updated_at") or 0.0),
+        )
+
+
+@dataclass(frozen=True)
+class AutoState:
+    """Persisted CLI-enforced circuit-breaker state for `/hcmd-auto`."""
+
+    schema_version: int = 1
+    max_consecutive: int = DEFAULT_AUTO_MAX_CONSECUTIVE
+    max_pr_sync: int = DEFAULT_AUTO_MAX_PR_SYNC
+    updated_at: float = 0.0
+    spaces: dict[str, AutoSpaceState] | None = None
+    prs: dict[str, AutoPrState] | None = None
+
+    def spaces_map(self) -> dict[str, AutoSpaceState]:
+        return self.spaces or {}
+
+    def prs_map(self) -> dict[str, AutoPrState]:
+        return self.prs or {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "max_consecutive": self.max_consecutive,
+            "max_pr_sync": self.max_pr_sync,
+            "updated_at": round(self.updated_at, 3),
+            "spaces": {wid: entry.to_dict() for wid, entry in sorted(self.spaces_map().items())},
+            "prs": {pr: entry.to_dict() for pr, entry in sorted(self.prs_map().items())},
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> AutoState:
+        spaces_map: dict[str, AutoSpaceState] = {}
+        raw_spaces = raw.get("spaces")
+        if isinstance(raw_spaces, dict):
+            for wid, entry_raw in raw_spaces.items():
+                if isinstance(wid, str) and isinstance(entry_raw, dict):
+                    spaces_map[wid] = AutoSpaceState.from_dict({**entry_raw, "workspace_id": wid})
+
+        prs_map: dict[str, AutoPrState] = {}
+        raw_prs = raw.get("prs")
+        if isinstance(raw_prs, dict):
+            for pr_key, entry_raw in raw_prs.items():
+                if isinstance(pr_key, str) and isinstance(entry_raw, dict):
+                    prs_map[pr_key] = AutoPrState.from_dict({**entry_raw, "pr_number": pr_key})
+
+        max_c = int(raw.get("max_consecutive") or DEFAULT_AUTO_MAX_CONSECUTIVE)
+        max_p = int(raw.get("max_pr_sync") or DEFAULT_AUTO_MAX_PR_SYNC)
+        return cls(
+            schema_version=int(raw.get("schema_version") or 1),
+            max_consecutive=max(1, max_c),
+            max_pr_sync=max(1, max_p),
+            updated_at=float(raw.get("updated_at") or 0.0),
+            spaces=spaces_map,
+            prs=prs_map,
+        )
+
+
+@dataclass(frozen=True)
+class AutoCheckResult:
+    """Result of checking `/hcmd-auto` circuit-breaker budget for a Space/PR."""
+
+    allowed: bool
+    workspace_id: str
+    pr_number: str | None
+    is_pr_sync: bool
+    reason: str  # "ok" | "space_circuit_breaker_tripped" | "pr_sync_cap_reached"
+    consecutive: int
+    max_consecutive: int
+    remaining_space_budget: int
+    pr_sync_count: int
+    max_pr_sync: int
+    remaining_pr_budget: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AutoRecordResult:
+    """Result of recording an autonomous action to state and `auto-audit.jsonl`."""
+
+    workspace_id: str
+    action: str
+    counted_space: bool
+    counted_pr_sync: bool
+    consecutive: int
+    max_consecutive: int
+    pr_number: str | None
+    pr_sync_count: int | None
+    max_pr_sync: int
+    audit_entry: dict[str, Any]
+    audit_path: str
+    state_path: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AutoResetResult:
+    """Result of resetting `/hcmd-auto` circuit-breaker counters after human check-in."""
+
+    reset_all: bool
+    workspace_id: str | None
+    pr_number: str | None
+    spaces_reset: tuple[str, ...]
+    prs_reset: tuple[str, ...]
+    audit_entry: dict[str, Any]
+    state_path: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reset_all": self.reset_all,
+            "workspace_id": self.workspace_id,
+            "pr_number": self.pr_number,
+            "spaces_reset": list(self.spaces_reset),
+            "prs_reset": list(self.prs_reset),
+            "audit_entry": self.audit_entry,
+            "state_path": self.state_path,
+        }
+
+
+@dataclass(frozen=True)
+class AutoStatusResult:
+    """Snapshot of persisted `/hcmd-auto` circuit-breaker state and recent audit tail."""
+
+    state: AutoState
+    state_path: str
+    audit_path: str
+    recent_audit: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state.to_dict(),
+            "state_path": self.state_path,
+            "audit_path": self.audit_path,
+            "recent_audit": list(self.recent_audit),
         }

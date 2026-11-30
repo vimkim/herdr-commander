@@ -27,12 +27,14 @@ class MockHerdrServer:
         emit_done_event: bool = False,
         read_texts: dict[tuple[str, str], str] | None = None,
         custom_events: list[dict] | None = None,
+        burst_events: bool = False,
     ) -> None:
         self.socket_path = socket_path
         self.snapshot = snapshot
         self.emit_done_event = emit_done_event
         self.read_texts = read_texts or {}
         self.custom_events = custom_events
+        self.burst_events = burst_events
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(socket_path))
@@ -101,21 +103,45 @@ class MockHerdrServer:
                 ack = {"id": req_id, "result": {"type": "subscription_started"}}
                 conn.sendall((json.dumps(ack) + "\n").encode())
                 if self.custom_events:
-                    for item in self.custom_events:
-                        time.sleep(0.03)
-                        for p in self.snapshot["panes"]:
-                            if p["pane_id"] == item.get("pane_id") and "agent_status" in item:
-                                p["agent_status"] = item["agent_status"]
-                                p["revision"] = int(p.get("revision") or 0) + 1
-                        for a in self.snapshot["agents"]:
-                            if a["pane_id"] == item.get("pane_id") and "agent_status" in item:
-                                a["agent_status"] = item["agent_status"]
-                                a["revision"] = int(a.get("revision") or 0) + 1
-                        for t in self.snapshot["tabs"]:
-                            if t["tab_id"] == item.get("tab_id") and "agent_status" in item:
-                                t["agent_status"] = item["agent_status"]
-                        ev = {"event": item.get("event", "pane.agent_status_changed"), "data": item}
-                        conn.sendall((json.dumps(ev) + "\n").encode())
+                    if self.burst_events:
+                        wire_chunks: list[bytes] = []
+                        for item in self.custom_events:
+                            for p in self.snapshot["panes"]:
+                                if p["pane_id"] == item.get("pane_id") and "agent_status" in item:
+                                    p["agent_status"] = item["agent_status"]
+                                    p["revision"] = int(p.get("revision") or 0) + 1
+                            for a in self.snapshot["agents"]:
+                                if a["pane_id"] == item.get("pane_id") and "agent_status" in item:
+                                    a["agent_status"] = item["agent_status"]
+                                    a["revision"] = int(a.get("revision") or 0) + 1
+                            for t in self.snapshot["tabs"]:
+                                if t["tab_id"] == item.get("tab_id") and "agent_status" in item:
+                                    t["agent_status"] = item["agent_status"]
+                            ev = {
+                                "event": item.get("event", "pane.agent_status_changed"),
+                                "data": item,
+                            }
+                            wire_chunks.append((json.dumps(ev) + "\n").encode())
+                        conn.sendall(b"".join(wire_chunks))
+                    else:
+                        for item in self.custom_events:
+                            time.sleep(0.03)
+                            for p in self.snapshot["panes"]:
+                                if p["pane_id"] == item.get("pane_id") and "agent_status" in item:
+                                    p["agent_status"] = item["agent_status"]
+                                    p["revision"] = int(p.get("revision") or 0) + 1
+                            for a in self.snapshot["agents"]:
+                                if a["pane_id"] == item.get("pane_id") and "agent_status" in item:
+                                    a["agent_status"] = item["agent_status"]
+                                    a["revision"] = int(a.get("revision") or 0) + 1
+                            for t in self.snapshot["tabs"]:
+                                if t["tab_id"] == item.get("tab_id") and "agent_status" in item:
+                                    t["agent_status"] = item["agent_status"]
+                            ev = {
+                                "event": item.get("event", "pane.agent_status_changed"),
+                                "data": item,
+                            }
+                            conn.sendall((json.dumps(ev) + "\n").encode())
                 elif self.emit_done_event:
                     time.sleep(0.05)
                     for p in self.snapshot["panes"]:
@@ -840,6 +866,11 @@ class CliContractTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
+            for item in (*snapshot["panes"], *snapshot["agents"]):
+                if item["pane_id"] == "w6:p2":
+                    item["cwd"] = str(tmp_path)
+                    if "foreground_cwd" in item:
+                        item["foreground_cwd"] = str(tmp_path)
             sock_path = tmp_path / "herdr.sock"
             env = {
                 "HERDR_WORKSPACE_ID": "w4",
@@ -958,6 +989,402 @@ class CliContractTests(unittest.TestCase):
                 self.assertEqual(bad.returncode, 2)
                 err = json.loads(bad.stderr.strip().splitlines()[-1])
                 self.assertEqual(err["error"]["code"], "INVALID_FLAGS")
+
+    def test_wait_burst_drain_and_two_phase_cursor_commit(self) -> None:
+        snapshot = copy.deepcopy(json.loads(FIXTURE_PATH.read_text(encoding="utf-8")))
+        for p in snapshot["panes"]:
+            if p["pane_id"] == "w6:p2":
+                p["agent_status"] = "working"
+        for a in snapshot["agents"]:
+            if a["pane_id"] == "w6:p2":
+                a["agent_status"] = "working"
+
+        burst = [
+            {
+                "event": "pane.updated",
+                "workspace_id": "w6",
+                "pane_id": "w6:p2",
+                "seq": i,
+            }
+            for i in range(50)
+        ]
+        burst.append(
+            {
+                "event": "pane.agent_status_changed",
+                "pane_id": "w6:p2",
+                "agent_status": "done",
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            for item in (*snapshot["panes"], *snapshot["agents"]):
+                if item["pane_id"] == "w6:p2":
+                    item["cwd"] = str(tmp_path)
+                    if "foreground_cwd" in item:
+                        item["foreground_cwd"] = str(tmp_path)
+            sock_path = tmp_path / "herdr.sock"
+            env = {
+                "HERDR_WORKSPACE_ID": "w4",
+                "XDG_STATE_HOME": str(tmp_path / "state"),
+            }
+            with MockHerdrServer(
+                sock_path,
+                snapshot,
+                read_texts={("w6:p2", "detection"): "❯ "},
+                custom_events=burst,
+                burst_events=True,
+            ):
+                # Establish initial committed baseline while w6 is working.
+                baseline_proc = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "digest",
+                        "--since-last",
+                        "--cursor",
+                        "staged-slot",
+                        "--no-tracker",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(baseline_proc.returncode, 0, baseline_proc.stderr)
+
+                wait_proc = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "wait",
+                        "--since-last",
+                        "--stage-cursor",
+                        "--cursor",
+                        "staged-slot",
+                        "--emit-digest",
+                        "--compact",
+                        "--allow-timeout",
+                        "--timeout",
+                        "3",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(wait_proc.returncode, 0, wait_proc.stderr)
+                w_data = json.loads(wait_proc.stdout)["data"]
+                self.assertEqual(w_data["reason"], "changed")
+                self.assertTrue(w_data["cursor_staged"])
+                self.assertLess(w_data["elapsed_seconds"], 2.0)
+
+                # Before commit, --since-last --no-advance still sees the uncommitted delta.
+                peek_delta = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "digest",
+                        "--since-last",
+                        "--no-advance",
+                        "--cursor",
+                        "staged-slot",
+                        "--no-tracker",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(peek_delta.returncode, 0, peek_delta.stderr)
+                pd = json.loads(peek_delta.stdout)["data"]
+                self.assertTrue(pd["changed"])
+                self.assertEqual(pd["entries"][0]["workspace"]["workspace_id"], "w6")
+
+                # Commit the staged cursor without needing socket RPC.
+                commit1 = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "digest",
+                        "--commit-cursor",
+                        "--cursor",
+                        "staged-slot",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(commit1.returncode, 0, commit1.stderr)
+                c1 = json.loads(commit1.stdout)["data"]
+                self.assertTrue(c1["committed"])
+
+                # Next digest sees no new changes.
+                after_commit = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "digest",
+                        "--since-last",
+                        "--cursor",
+                        "staged-slot",
+                        "--no-tracker",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(after_commit.returncode, 0, after_commit.stderr)
+                self.assertFalse(json.loads(after_commit.stdout)["data"]["changed"])
+
+                # Repeated commit is idempotent no-op.
+                commit2 = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "digest",
+                        "--commit-cursor",
+                        "--cursor",
+                        "staged-slot",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(commit2.returncode, 0, commit2.stderr)
+                c2 = json.loads(commit2.stdout)["data"]
+                self.assertFalse(c2["committed"])
+                self.assertEqual(c2["reason"], "no_pending_cursor")
+
+                # Verify wait --commit-pending + --rotate-ctx + compact matched payload.
+                status_text = (
+                    "Orchestrator (Neon) │ ~/gh/herdr-commander │ "
+                    "ctx ██░░░░░░░░ 22% 220k/1.0M │ gemini-5h 80%"
+                )
+                for p in snapshot["panes"]:
+                    if p["pane_id"] == "w6:p2":
+                        p["agent_status"] = "working"
+                for a in snapshot["agents"]:
+                    if a["pane_id"] == "w6:p2":
+                        a["agent_status"] = "working"
+                env2 = {
+                    "HERDR_WORKSPACE_ID": "w4",
+                    "HERDR_TAB_ID": "w4:t1",
+                    "HERDR_PANE_ID": "w4:p1",
+                    "XDG_STATE_HOME": str(tmp_path / "state"),
+                }
+                with MockHerdrServer(
+                    tmp_path / "herdr2.sock",
+                    snapshot,
+                    read_texts={("w4:p1", "visible"): status_text},
+                    custom_events=[
+                        {
+                            "event": "pane.agent_status_changed",
+                            "pane_id": "w6:p2",
+                            "agent_status": "done",
+                        }
+                    ],
+                ):
+                    wait2 = run_cli(
+                        [
+                            "--socket",
+                            str(tmp_path / "herdr2.sock"),
+                            "wait",
+                            "--since-last",
+                            "--commit-pending",
+                            "--stage-cursor",
+                            "--transitions-only",
+                            "--cursor",
+                            "staged-slot",
+                            "--emit-digest",
+                            "--compact",
+                            "--rotate-ctx",
+                            "20",
+                            "--allow-timeout",
+                            "--timeout",
+                            "3",
+                            "--json",
+                        ],
+                        env=env2,
+                    )
+                    self.assertEqual(wait2.returncode, 0, wait2.stderr)
+                    w2_data = json.loads(wait2.stdout)["data"]
+                    self.assertEqual(w2_data["reason"], "changed")
+                    self.assertEqual(w2_data["self_context"]["ctx_percent"], 22)
+                    self.assertTrue(w2_data["self_context"]["should_rotate"])
+                    self.assertEqual(
+                        set(w2_data["matched"][0].keys()),
+                        {"workspace_id", "label", "attention"},
+                    )
+
+    def test_auto_subcommand_and_send_flag_validation_without_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            env = {"HERDR_ENV": "0", "HERDR_SOCKET_PATH": "", "XDG_STATE_HOME": str(state_dir)}
+
+            # hcmd auto works even with HERDR_ENV=0.
+            st0 = run_cli(["auto", "status", "--json"], env=env)
+            self.assertEqual(st0.returncode, 0, st0.stderr)
+            self.assertEqual(json.loads(st0.stdout)["data"]["state"]["spaces"], {})
+
+            # Record 3 autonomous dispatches -> 4th --enforce trips circuit breaker.
+            for idx in range(1, 4):
+                rec = run_cli(
+                    [
+                        "auto",
+                        "record",
+                        "w1",
+                        "--action",
+                        "dispatch_followup",
+                        "--reason",
+                        f"repro_{idx}",
+                        "--outcome",
+                        "sent",
+                        "--enforce",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(rec.returncode, 0, rec.stderr)
+                self.assertEqual(json.loads(rec.stdout)["data"]["consecutive"], idx)
+
+            chk = run_cli(["auto", "check", "w1", "--json"], env=env)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            chk_data = json.loads(chk.stdout)["data"]
+            self.assertFalse(chk_data["allowed"])
+            self.assertEqual(chk_data["reason"], "space_circuit_breaker_tripped")
+
+            tripped = run_cli(
+                [
+                    "auto",
+                    "record",
+                    "w1",
+                    "--action",
+                    "dispatch_followup",
+                    "--reason",
+                    "repro_4",
+                    "--outcome",
+                    "sent",
+                    "--enforce",
+                    "--json",
+                ],
+                env=env,
+            )
+            self.assertEqual(tripped.returncode, 1)
+            trip_err = json.loads(tripped.stderr.strip().splitlines()[-1])
+            self.assertEqual(trip_err["error"]["code"], "CIRCUIT_BREAKER_TRIPPED")
+
+            audit_path = state_dir / "herdr-commander" / "auto-audit.jsonl"
+            audit_lines = [json.loads(line) for line in audit_path.read_text().splitlines() if line]
+            self.assertEqual(len(audit_lines), 4)
+            self.assertEqual(audit_lines[-1]["action"], "circuit_breaker_tripped")
+
+            # Reset restores budget.
+            rst = run_cli(["auto", "reset", "--workspace", "w1", "--json"], env=env)
+            self.assertEqual(rst.returncode, 0, rst.stderr)
+            self.assertEqual(json.loads(rst.stdout)["data"]["spaces_reset"], ["w1"])
+
+            chk2 = run_cli(["auto", "check", "w1", "--json"], env=env)
+            self.assertTrue(json.loads(chk2.stdout)["data"]["allowed"])
+
+        # Flag validation checks on send, wait, and digest.
+        snapshot = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = Path(tmpdir) / "herdr.sock"
+            env_sock = {"HERDR_WORKSPACE_ID": "w4", "XDG_STATE_HOME": str(Path(tmpdir) / "state")}
+            with MockHerdrServer(sock_path, snapshot):
+                invalid_cases = [
+                    ["--socket", str(sock_path), "wait", "--stage-cursor", "--json"],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "wait",
+                        "--since-last",
+                        "--stage-cursor",
+                        "--no-advance",
+                        "--json",
+                    ],
+                    ["--socket", str(sock_path), "wait", "--commit-pending", "--json"],
+                    ["--socket", str(sock_path), "wait", "--transitions-only", "--json"],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "wait",
+                        "--settle-window",
+                        "-1",
+                        "--json",
+                    ],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "wait",
+                        "--rotate-ctx",
+                        "0",
+                        "--json",
+                    ],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "digest",
+                        "--commit-cursor",
+                        "--reset-cursor",
+                        "--json",
+                    ],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "send",
+                        "w2",
+                        "--auto-reason",
+                        "test",
+                        "--prompt",
+                        "hi",
+                        "--json",
+                    ],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "send",
+                        "w2",
+                        "--auto-action",
+                        "dispatch_pr_sync",
+                        "--prompt",
+                        "hi",
+                        "--json",
+                    ],
+                ]
+                for args in invalid_cases:
+                    bad_proc = run_cli(args, env=env_sock)
+                    self.assertEqual(bad_proc.returncode, 2, f"Expected exit 2 for {args}")
+
+                # Pre-trip w2 in state and verify send --auto-action --dry-run rejects it.
+                for idx in range(3):
+                    ok_rec = run_cli(
+                        [
+                            "auto",
+                            "record",
+                            "w2",
+                            "--action",
+                            "dispatch_followup",
+                            "--reason",
+                            f"r{idx}",
+                            "--outcome",
+                            "sent",
+                            "--json",
+                        ],
+                        env=env_sock,
+                    )
+                    self.assertEqual(ok_rec.returncode, 0, ok_rec.stderr)
+
+                blocked_send = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "send",
+                        "w2",
+                        "--auto-action",
+                        "dispatch_followup",
+                        "--prompt",
+                        "1. continue",
+                        "--dry-run",
+                        "--json",
+                    ],
+                    env=env_sock,
+                )
+                self.assertEqual(blocked_send.returncode, 1)
+                send_err = json.loads(blocked_send.stderr.strip().splitlines()[-1])
+                self.assertEqual(send_err["error"]["code"], "CIRCUIT_BREAKER_TRIPPED")
 
 
 if __name__ == "__main__":

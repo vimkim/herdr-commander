@@ -15,12 +15,14 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
-from .models import EXIT_CONFIG, EXIT_DOMAIN, EXIT_TEMP, CliError, DigestCursor
+from .models import EXIT_CONFIG, EXIT_DOMAIN, EXIT_TEMP, AutoState, CliError, DigestCursor
+
+_T = TypeVar("_T")
 
 _EVENT_TYPES = (
     "workspace.created",
@@ -242,24 +244,38 @@ class HerdrSocketClient:
                 )
 
             sock.setblocking(False)
+            eof = False
             while True:
                 if time.monotonic() >= deadline:
                     return
-                line, buf = _read_next_line(sock, buf, deadline=deadline, max_bytes=max_bytes)
-                if line is None:
-                    return
-                msg = json.loads(line)
-                if not isinstance(msg, dict):
-                    continue
-                if "error" in msg:
+                if eof and b"\n" not in buf:
                     raise CliError(
-                        "HERDR_EVENT_ERROR",
-                        f"Herdr event stream error: {msg['error']}",
+                        "HERDR_DISCONNECTED",
+                        "Herdr event stream disconnected.",
                         "Retry `wait`.",
                         exit_code=EXIT_TEMP,
                         transient=True,
                     )
-                yield msg
+                line, buf = _read_next_line(sock, buf, deadline=deadline, max_bytes=max_bytes)
+                if line is None:
+                    return
+                extra_lines, buf, saw_eof = _drain_available_lines(sock, buf, max_bytes=max_bytes)
+                eof = eof or saw_eof
+                batch: list[dict[str, Any]] = []
+                for raw_line in (line, *extra_lines):
+                    msg = json.loads(raw_line)
+                    if not isinstance(msg, dict):
+                        continue
+                    if "error" in msg:
+                        raise CliError(
+                            "HERDR_EVENT_ERROR",
+                            f"Herdr event stream error: {msg['error']}",
+                            "Retry `wait`.",
+                            exit_code=EXIT_TEMP,
+                            transient=True,
+                        )
+                    batch.append(msg)
+                yield from coalesce_events(batch)
         except OSError as exc:
             raise CliError(
                 "HERDR_SOCKET_ERROR",
@@ -339,6 +355,62 @@ def _read_next_line(
                 "Herdr event payload exceeded size limit.",
                 "Retry `wait`.",
             )
+
+
+def coalesce_events(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prioritize non-output events ahead of deduplicated `pane.updated` bursts."""
+    priority: list[dict[str, Any]] = []
+    pane_updates: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+    for ev in events:
+        ev_type = ev.get("event") or ev.get("type") or ""
+        if ev_type != "pane.updated":
+            priority.append(ev)
+            continue
+        data = ev.get("data") if isinstance(ev.get("data"), Mapping) else ev
+        ws_id = data.get("workspace_id") if isinstance(data.get("workspace_id"), str) else None
+        pane_id = data.get("pane_id") if isinstance(data.get("pane_id"), str) else None
+        pane_updates[(ws_id, pane_id)] = ev
+    return priority + list(pane_updates.values())
+
+
+def _drain_available_lines(
+    sock: socket.socket,
+    buf: bytearray,
+    *,
+    max_bytes: int,
+    max_chunks: int = 64,
+) -> tuple[list[bytes], bytearray, bool]:
+    """Drain any already-buffered or immediately readable lines without blocking."""
+    lines: list[bytes] = []
+    eof = False
+
+    def _pop_complete_lines() -> None:
+        while True:
+            idx = buf.find(b"\n")
+            if idx == -1:
+                break
+            lines.append(bytes(buf[:idx]))
+            del buf[: idx + 1]
+
+    _pop_complete_lines()
+    for _ in range(max_chunks):
+        try:
+            chunk = sock.recv(65536)
+        except BlockingIOError:
+            break
+        if not chunk:
+            eof = True
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise CliError(
+                "HERDR_OVERSIZED_RESPONSE",
+                "Herdr event payload exceeded size limit.",
+                "Retry `wait`.",
+            )
+        _pop_complete_lines()
+
+    return lines, buf, eof
 
 
 def _run_subprocess(
@@ -1097,6 +1169,20 @@ def resolve_cursor_path(state_dir: Path, scope: str) -> Path:
     return state_dir / "cursors" / f"{scope}.json"
 
 
+def resolve_pending_cursor_path(state_dir: Path, scope: str) -> Path:
+    """Return path to a staged (uncommitted) digest cursor JSON file."""
+    return state_dir / "cursors" / f"{scope}.pending.json"
+
+
+def _sibling_pending_cursor_path(cursor_path: Path) -> Path:
+    return cursor_path.with_name(f"{cursor_path.stem}.pending.json")
+
+
+def has_pending_cursor(pending_path: Path) -> bool:
+    """Return True when a staged pending cursor file exists."""
+    return pending_path.exists()
+
+
 def load_digest_cursor(path: Path) -> tuple[DigestCursor | None, str | None]:
     """Load persisted DigestCursor, degrading gracefully with a warning if corrupt."""
     if not path.exists():
@@ -1118,19 +1204,57 @@ def load_digest_cursor(path: Path) -> tuple[DigestCursor | None, str | None]:
 
 
 def save_digest_cursor(path: Path, cursor: DigestCursor) -> None:
-    """Persist DigestCursor atomically under an advisory lock."""
+    """Persist DigestCursor atomically under an advisory lock and clear stale pending."""
     serialized = json.dumps(cursor.to_dict(), indent=2, ensure_ascii=False) + "\n"
     with _config_file_lock(path):
         _write_text_atomic(path, serialized, default_mode=0o600)
+        _sibling_pending_cursor_path(path).unlink(missing_ok=True)
+
+
+def save_pending_cursor(cursor_path: Path, pending_path: Path, cursor: DigestCursor) -> None:
+    """Stage a DigestCursor without advancing the committed cursor."""
+    serialized = json.dumps(cursor.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    with _config_file_lock(cursor_path):
+        _write_text_atomic(pending_path, serialized, default_mode=0o600)
+
+
+def commit_pending_cursor(cursor_path: Path, pending_path: Path) -> tuple[bool, float | None]:
+    """Promote a staged pending cursor into the committed cursor atomically."""
+    with _config_file_lock(cursor_path):
+        if not pending_path.exists():
+            return False, None
+        try:
+            raw = pending_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+        except (OSError, ValueError) as exc:
+            pending_path.unlink(missing_ok=True)
+            raise CliError(
+                "CORRUPT_PENDING_CURSOR",
+                f"Staged pending cursor ({pending_path}) is unreadable or corrupt: {exc}",
+                "Re-run `hcmd digest --since-last` to re-establish the cursor.",
+            ) from exc
+        if not isinstance(parsed, dict):
+            pending_path.unlink(missing_ok=True)
+            raise CliError(
+                "CORRUPT_PENDING_CURSOR",
+                f"Staged pending cursor ({pending_path}) is malformed: expected JSON object.",
+                "Re-run `hcmd digest --since-last` to re-establish the cursor.",
+            )
+        cursor = DigestCursor.from_dict(parsed)
+        serialized = json.dumps(cursor.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        _write_text_atomic(cursor_path, serialized, default_mode=0o600)
+        pending_path.unlink(missing_ok=True)
+        return True, cursor.updated_at
 
 
 def delete_digest_cursor(path: Path) -> bool:
-    """Delete an existing cursor file safely under lock; return True if removed."""
+    """Delete an existing cursor file (and any pending cursor) safely under lock."""
     with _config_file_lock(path):
-        if not path.exists():
-            return False
+        pending = _sibling_pending_cursor_path(path)
+        existed = path.exists() or pending.exists()
         path.unlink(missing_ok=True)
-        return True
+        pending.unlink(missing_ok=True)
+        return existed
 
 
 def resolve_handoff_paths(state_dir: Path, workspace_id: str) -> tuple[Path, Path]:
@@ -1165,11 +1289,81 @@ def save_handoff_state(
         _write_text_atomic(md_path, markdown, default_mode=0o600)
 
 
+def resolve_auto_state_path(state_dir: Path) -> Path:
+    """Return path to persisted `/hcmd-auto` circuit-breaker state JSON."""
+    return state_dir / "auto-state.json"
+
+
+def resolve_auto_audit_path(state_dir: Path) -> Path:
+    """Return path to persistent `/hcmd-auto` JSONL audit log."""
+    return state_dir / "auto-audit.jsonl"
+
+
+def _load_auto_state_unlocked(state_path: Path) -> tuple[AutoState, str | None]:
+    if not state_path.exists():
+        return AutoState(), None
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return AutoState(), f"Could not read auto state ({state_path}): {exc}"
+    if not raw.strip():
+        return AutoState(), None
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        return AutoState(), f"Ignoring corrupt auto state ({state_path}): {exc}"
+    if not isinstance(parsed, dict):
+        return AutoState(), f"Ignoring malformed auto state ({state_path}): expected JSON object"
+    return AutoState.from_dict(parsed), None
+
+
+def load_auto_state(state_path: Path) -> tuple[AutoState, str | None]:
+    """Load persisted `/hcmd-auto` circuit-breaker state under an advisory lock."""
+    if not state_path.exists():
+        return AutoState(), None
+    with _config_file_lock(state_path):
+        return _load_auto_state_unlocked(state_path)
+
+
+def save_auto_state(state_path: Path, state: AutoState) -> None:
+    """Persist `/hcmd-auto` circuit-breaker state atomically under lock."""
+    serialized = json.dumps(state.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    with _config_file_lock(state_path):
+        _write_text_atomic(state_path, serialized, default_mode=0o600)
+
+
+def append_auto_audit(audit_path: Path, entry: Mapping[str, Any]) -> None:
+    """Append one compact JSONL line to `auto-audit.jsonl` under lock."""
+    line = json.dumps(dict(entry), separators=(",", ":"), ensure_ascii=False) + "\n"
+    with _config_file_lock(audit_path):
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(audit_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+
+
+def mutate_auto_state(
+    state_path: Path,
+    audit_path: Path,
+    mutator: Callable[[AutoState], tuple[AutoState, dict[str, Any] | None, _T]],
+) -> _T:
+    """Atomically load, mutate, save `auto-state.json`, and append audit JSONL."""
+    with _config_file_lock(state_path):
+        current, _warn = _load_auto_state_unlocked(state_path)
+        next_state, audit_entry, result = mutator(current)
+        serialized = json.dumps(next_state.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        _write_text_atomic(state_path, serialized, default_mode=0o600)
+        if audit_entry is not None:
+            append_auto_audit(audit_path, audit_entry)
+        return result
+
+
 def read_recent_audit_lines(state_dir: Path, limit: int = 10) -> list[str]:
     """Read the most recent lines from `auto-audit.jsonl` if present."""
     if limit <= 0:
         return []
-    audit_path = state_dir / "auto-audit.jsonl"
+    audit_path = resolve_auto_audit_path(state_dir)
     if not audit_path.exists():
         return []
     try:

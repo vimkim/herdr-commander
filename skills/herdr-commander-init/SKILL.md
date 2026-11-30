@@ -142,13 +142,14 @@ When launched as a successor pane from `hcmd rotate` (or invoked with `--handoff
 
 1. Read the handoff file (`${XDG_STATE_HOME:-~/.local/state}/herdr-commander/handoff/<ws>.md` and `.json`) to recover:
    - Retiring `old_pane_id`
-   - Digest `cursor_name`
-   - `rotate_ctx` threshold and `auto_config`
+   - Digest `cursor_name` and `has_pending_cursor`
+   - `rotate_ctx` threshold, `auto_config`, and `auto_state` (also inspect live counters via `hcmd auto status --json`)
    - `pending_decisions` and `recent_audit` tail
 2. Inspect live Spaces **without** consuming unread deltas:
    ```bash
    hcmd digest --since-last --no-advance --compact --json  # add --cursor <name> if set
    ```
+   If `has_pending_cursor` is `true` in handoff, process any uncommitted delta first and then commit it with `hcmd digest --commit-cursor [--cursor <name>] --json`.
 3. Reconcile `work-tracker todo today --json` if needed, and verify `HERDR_ENV=1`.
 4. **Only after init completes cleanly**, acknowledge takeover and retire the old pane in the same tab:
    ```bash

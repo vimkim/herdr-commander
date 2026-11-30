@@ -10,16 +10,27 @@ from unittest.mock import patch
 
 from herdr_commander.cli import _dispatch, build_parser
 from herdr_commander.formatters import OutputMode
-from herdr_commander.herdr_client import ai_agent_select_backend
-from herdr_commander.models import EXIT_CONFIG, EXIT_DOMAIN, EXIT_USAGE, CliError
+from herdr_commander.herdr_client import ai_agent_select_backend, coalesce_events
+from herdr_commander.models import (
+    EXIT_CONFIG,
+    EXIT_DOMAIN,
+    EXIT_USAGE,
+    AutoState,
+    CliError,
+    DigestResult,
+    WaitResult,
+)
 from herdr_commander.orchestrate import (
     LAUNCHERS,
+    apply_auto_record,
+    apply_auto_reset,
     build_agent_start_args,
     build_commander_kickoff_envelope,
     build_pane_run_command,
     compact_peek_text,
     compose_send_prompt,
     detect_startup_overlay,
+    evaluate_auto_budget,
     execute_digest,
     execute_digest_with_cursor,
     execute_ensure,
@@ -1999,6 +2010,514 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertIn("Context: Own file A", sent_prompts[-1])
         self.assertIn("Context: Use flock", sent_prompts[-1])
         self.assertTrue(sent_prompts[-1].endswith("\n\nObjective: run tests"))
+
+    def test_coalesce_events_prioritizes_status_and_collapses_pane_updates(self) -> None:
+        burst = [
+            {"event": "pane.updated", "data": {"workspace_id": "w1", "pane_id": "w1:p1", "seq": i}}
+            for i in range(50)
+        ]
+        burst.append({"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p1"}})
+        burst.append(
+            {"event": "pane.updated", "data": {"workspace_id": "w2", "pane_id": "w2:p1", "seq": 7}}
+        )
+        burst.append({"event": "pane.created", "data": {"pane_id": "w1:p5"}})
+
+        coalesced = coalesce_events(burst)
+        self.assertEqual(
+            [ev["event"] for ev in coalesced],
+            ["pane.agent_status_changed", "pane.created", "pane.updated", "pane.updated"],
+        )
+        self.assertEqual(coalesced[2]["data"]["seq"], 49)
+        self.assertEqual(coalesced[3]["data"]["seq"], 7)
+
+    def test_execute_wait_filters_unwatched_updates_and_resubscribes_new_panes(self) -> None:
+        snap1 = copy.deepcopy(load_fixture())
+        for p in snap1["panes"]:
+            if p["pane_id"] == "w6:p2":
+                p["agent_status"] = "working"
+        for a in snap1["agents"]:
+            if a["pane_id"] == "w6:p2":
+                a["agent_status"] = "working"
+
+        # Snap2 adds a brand-new working sub-tab pane w1:p9 mid-wait.
+        snap2 = copy.deepcopy(snap1)
+        snap2["tabs"].append(
+            {
+                "agent_status": "working",
+                "focused": False,
+                "label": "ci",
+                "number": 5,
+                "pane_count": 1,
+                "tab_id": "w1:t5",
+                "workspace_id": "w1",
+            }
+        )
+        snap2["panes"].append(
+            {
+                "agent": "claude",
+                "agent_status": "working",
+                "cwd": "/tmp/repo",
+                "foreground_cwd": "/tmp/repo",
+                "focused": False,
+                "pane_id": "w1:p9",
+                "revision": 10,
+                "tab_id": "w1:t5",
+                "workspace_id": "w1",
+            }
+        )
+        snap2["agents"].append(
+            {
+                "agent": "claude",
+                "agent_status": "working",
+                "cwd": "/tmp/repo",
+                "interactive_ready": True,
+                "name": "ci",
+                "pane_id": "w1:p9",
+                "revision": 10,
+                "tab_id": "w1:t5",
+                "workspace_id": "w1",
+            }
+        )
+
+        # Snap3 sets w1:p9 to blocked.
+        snap3 = copy.deepcopy(snap2)
+        for p in snap3["panes"]:
+            if p["pane_id"] == "w1:p9":
+                p["agent_status"] = "blocked"
+                p["revision"] = 11
+        for a in snap3["agents"]:
+            if a["pane_id"] == "w1:p9":
+                a["agent_status"] = "blocked"
+                a["revision"] = 11
+        for t in snap3["tabs"]:
+            if t["tab_id"] == "w1:t5":
+                t["agent_status"] = "blocked"
+
+        class DynamicSubtabClient:
+            def __init__(self) -> None:
+                self.snap_calls = 0
+                self.subscriptions: list[list[str]] = []
+
+            def snapshot(self) -> dict:
+                self.snap_calls += 1
+                if self.snap_calls == 1:
+                    return snap1
+                if self.snap_calls == 2:
+                    return snap2
+                return snap3
+
+            def read_detection(self, _pane_id: str) -> str:
+                return ""
+
+            def subscribe_events(self, pane_ids, *, deadline: float):
+                self.subscriptions.append(list(pane_ids))
+                if len(self.subscriptions) == 1:
+                    # Unwatched workspace w99 update must not trigger extra snapshot.
+                    yield {
+                        "event": "pane.updated",
+                        "data": {"workspace_id": "w99", "pane_id": "w99:p1"},
+                    }
+                    yield {
+                        "event": "pane.created",
+                        "data": {"workspace_id": "w1", "pane_id": "w1:p9"},
+                    }
+                else:
+                    yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p9"}}
+
+        client = DynamicSubtabClient()
+        res, _cur, _warns = execute_wait_with_cursor(
+            client=client,
+            until=("blocked", "done"),
+            workspace="w1",
+            workers_only=True,
+            timeout=5.0,
+            verify_busy=False,
+            self_workspace_id="w4",
+            changes_only=True,
+            include_subtabs=True,
+            emit_digest=True,
+            compact=True,
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": f"blocked:{pid}"},
+            debounce_seconds=0.0,
+        )
+        self.assertEqual(len(client.subscriptions), 2)
+        self.assertNotIn("w1:p9", client.subscriptions[0])
+        self.assertIn("w1:p9", client.subscriptions[1])
+        self.assertEqual(client.snap_calls, 3)
+        self.assertEqual(res.reason, "changed")
+        assert res.digest is not None
+        self.assertEqual(res.digest.entries[0].change_reason, "subtab_blocked")
+
+    def test_auto_circuit_breaker_and_rotate_handoff_integration(self) -> None:
+        state = AutoState()
+        # Non-dispatch audit entries do not consume consecutive budget.
+        state, audit0, rec0, err0 = apply_auto_record(
+            state,
+            workspace_id="w1",
+            action="skip_blocklist",
+            reason="needs_human",
+            outcome="escalated",
+            enforce=True,
+            now=100.0,
+        )
+        self.assertIsNone(err0)
+        assert rec0 is not None
+        self.assertFalse(rec0.counted_space)
+        self.assertEqual(rec0.consecutive, 0)
+        self.assertEqual(audit0["action"], "skip_blocklist")
+
+        # 3 autonomous dispatches succeed; 4th trips circuit breaker.
+        for i in range(1, 4):
+            state, _audit, rec, err = apply_auto_record(
+                state,
+                workspace_id="w1",
+                action="dispatch_followup",
+                reason=f"step_{i}",
+                outcome="sent",
+                tracker_id="#1124",
+                enforce=True,
+                now=100.0 + i,
+            )
+            self.assertIsNone(err)
+            assert rec is not None
+            self.assertEqual(rec.consecutive, i)
+
+        tripped_state, trip_audit, rec_fail, err_trip = apply_auto_record(
+            state,
+            workspace_id="w1",
+            action="dispatch_followup",
+            reason="step_4",
+            outcome="sent",
+            enforce=True,
+            now=105.0,
+        )
+        self.assertIsNone(rec_fail)
+        self.assertIsNotNone(err_trip)
+        assert err_trip is not None
+        self.assertEqual(err_trip.code, "CIRCUIT_BREAKER_TRIPPED")
+        self.assertEqual(trip_audit["action"], "circuit_breaker_tripped")
+        self.assertTrue(tripped_state.spaces_map()["w1"].tripped)
+
+        # PR sync cap = 2 even across different workspaces.
+        pr_state = AutoState()
+        for idx, ws in enumerate(("w2", "w3"), start=1):
+            pr_state, _a, rec_p, err_p = apply_auto_record(
+                pr_state,
+                workspace_id=ws,
+                action="dispatch_pr_sync",
+                reason="tcr_ready",
+                outcome="sent",
+                pr_number="#1234",
+                policy="standing-approved",
+                enforce=True,
+                now=200.0 + idx,
+            )
+            self.assertIsNone(err_p)
+            assert rec_p is not None
+            self.assertEqual(rec_p.pr_sync_count, idx)
+
+        chk = evaluate_auto_budget(pr_state, workspace_id="w5", pr_number="1234", is_pr_sync=True)
+        self.assertFalse(chk.allowed)
+        self.assertEqual(chk.reason, "pr_sync_cap_reached")
+
+        # Reset clears specified workspace and PR counters.
+        reset_state, reset_audit, reset_res = apply_auto_reset(
+            tripped_state, workspace_id="w1", reason="user_confirmed", now=300.0
+        )
+        self.assertEqual(reset_res.spaces_reset, ("w1",))
+        self.assertEqual(reset_audit["action"], "human_reset")
+        self.assertNotIn("w1", reset_state.spaces_map())
+
+        # Rotate handoff embeds auto_state and has_pending_cursor.
+        raw = copy.deepcopy(load_fixture())
+        caller = resolve_caller_context(
+            raw,
+            {"HERDR_WORKSPACE_ID": "w2", "HERDR_TAB_ID": "w2:t4", "HERDR_PANE_ID": "w2:p4"},
+        )
+        tabs = parse_workspace_tabs(raw, "w2", self_tab_id="w2:t4", self_pane_id="w2:p4")
+        plan = plan_rotate(caller=caller, tabs=tabs, now=1000.0)
+        raw_after = copy.deepcopy(raw)
+        raw_after["panes"].append(
+            {
+                "agent": "agy",
+                "agent_status": "working",
+                "cwd": "/tmp/repo",
+                "foreground_cwd": "/tmp/repo",
+                "focused": False,
+                "pane_id": "w2:p9",
+                "revision": 301,
+                "tab_id": "w2:t4",
+                "workspace_id": "w2",
+            }
+        )
+        raw_after["agents"].append(
+            {
+                "agent": "agy",
+                "agent_status": "working",
+                "cwd": "/tmp/repo",
+                "interactive_ready": True,
+                "name": "cmd-g1",
+                "pane_id": "w2:p9",
+                "revision": 301,
+                "tab_id": "w2:t4",
+                "workspace_id": "w2",
+            }
+        )
+
+        class RotClient:
+            def snapshot(self) -> dict:
+                return raw_after
+
+        saved: list[tuple[dict, str]] = []
+        execute_rotate(
+            plan,
+            client=RotClient(),
+            split_pane=lambda *_a, **_kw: {"pane_id": "w2:p9"},
+            run_pane=lambda _pid, _cmd: None,
+            start_agent=lambda *_a, **_kw: {},
+            prompt_fn=lambda *_a, **_kw: {},
+            env={},
+            handoff_json_path="/tmp/w2.json",
+            handoff_md_path="/tmp/w2.md",
+            save_handoff=lambda p, m: saved.append((dict(p), m)),
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Orchestrator │ >"},
+            send_keys=lambda _pid, _keys: {},
+            verify_timeout=0.05,
+            poll_interval=0.01,
+            sleep_fn=lambda _s: None,
+            auto_state=tripped_state.to_dict(),
+            has_pending_cursor=True,
+        )
+        self.assertTrue(saved[0][0]["has_pending_cursor"])
+        self.assertEqual(saved[0][0]["auto_state"]["spaces"]["w1"]["consecutive"], 3)
+        self.assertIn("Pending Uncommitted Cursor", saved[0][1])
+        self.assertIn("Space `w1`: consecutive=3 [TRIPPED]", saved[0][1])
+
+    def test_send_auto_action_enforces_and_records_via_dispatch(self) -> None:
+        raw = load_fixture()
+
+        class SnapClient:
+            def snapshot(self) -> dict:
+                return raw
+
+            def read_detection(self, _pane_id: str) -> str:
+                return ""
+
+        parser = build_parser()
+        mode = OutputMode("json", False, False, False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {"XDG_STATE_HOME": tmpdir}
+            with patch("herdr_commander.cli.agent_prompt", return_value={}):
+                for idx in (1, 2):
+                    ns = parser.parse_args(
+                        [
+                            "send",
+                            "w2",
+                            "--auto-action",
+                            "dispatch_pr_sync",
+                            "--auto-pr",
+                            "1234",
+                            "--auto-reason",
+                            f"sync_{idx}",
+                            "--auto-policy",
+                            "standing-approved",
+                            "--prompt",
+                            "Sync PR",
+                            "--json",
+                        ]
+                    )
+                    out = json.loads(_dispatch(ns, SnapClient(), env, "w4", mode))
+                    self.assertEqual(out["data"]["auto_consecutive"], idx)
+                    self.assertEqual(out["data"]["auto_pr_sync_count"], idx)
+
+                ns_trip = parser.parse_args(
+                    [
+                        "send",
+                        "w2",
+                        "--auto-action",
+                        "dispatch_pr_sync",
+                        "--auto-pr",
+                        "1234",
+                        "--auto-reason",
+                        "sync_3",
+                        "--prompt",
+                        "Sync PR again",
+                        "--json",
+                    ]
+                )
+                with self.assertRaises(CliError) as trip_err:
+                    _dispatch(ns_trip, SnapClient(), env, "w4", mode)
+                self.assertEqual(trip_err.exception.code, "CIRCUIT_BREAKER_TRIPPED")
+
+    def test_transitions_only_settle_window_and_compact_wait_result(self) -> None:
+        base = copy.deepcopy(load_fixture())
+        for p in base["panes"]:
+            if p["workspace_id"] in {"w1", "w2", "w6"}:
+                p["cwd"] = "/tmp"
+                if "foreground_cwd" in p:
+                    p["foreground_cwd"] = "/tmp"
+            if p["pane_id"] in {"w1:p1", "w6:p2"}:
+                p["agent_status"] = "working"
+        for a in base["agents"]:
+            if a["workspace_id"] in {"w1", "w2", "w6"}:
+                a["cwd"] = "/tmp"
+            if a["pane_id"] in {"w1:p1", "w6:p2"}:
+                a["agent_status"] = "working"
+
+        # 1) transitions_only ignores output_updated on already-idle w2:p4.
+        idle_redraw = copy.deepcopy(base)
+        for p in idle_redraw["panes"]:
+            if p["pane_id"] == "w2:p4":
+                p["revision"] = 201
+        for a in idle_redraw["agents"]:
+            if a["pane_id"] == "w2:p4":
+                a["revision"] = 201
+
+        spaces_base = parse_snapshot(base, self_workspace_id="w4", path_exists=lambda _p: True)
+        _, cur0, _ = execute_digest_with_cursor(
+            [s for s in spaces_base if not s.is_self],
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Prompt >"},
+            since_last=True,
+            prev_cursor=None,
+            cursor_scope="t",
+        )
+        spaces_redraw = parse_snapshot(
+            idle_redraw, self_workspace_id="w4", path_exists=lambda _p: True
+        )
+        res_ignored, _, _ = execute_digest_with_cursor(
+            [s for s in spaces_redraw if not s.is_self],
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Spinner updated"},
+            since_last=True,
+            prev_cursor=cur0,
+            cursor_scope="t",
+            ignore_output_updates=True,
+        )
+        self.assertFalse(res_ignored.changed)
+
+        # 2) settle_window batches w6 done + w1 done into one wakeup.
+        snap_w6_done = copy.deepcopy(base)
+        for p in snap_w6_done["panes"]:
+            if p["pane_id"] == "w6:p2":
+                p["agent_status"] = "done"
+        for a in snap_w6_done["agents"]:
+            if a["pane_id"] == "w6:p2":
+                a["agent_status"] = "done"
+
+        snap_both_done = copy.deepcopy(snap_w6_done)
+        for p in snap_both_done["panes"]:
+            if p["pane_id"] == "w1:p1":
+                p["agent_status"] = "done"
+        for a in snap_both_done["agents"]:
+            if a["pane_id"] == "w1:p1":
+                a["agent_status"] = "done"
+
+        class BatchClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def snapshot(self) -> dict:
+                self.calls += 1
+                if self.calls == 1:
+                    return base
+                if self.calls == 2:
+                    return snap_w6_done
+                return snap_both_done
+
+            def read_detection(self, _pane_id: str) -> str:
+                return ""
+
+            def subscribe_events(self, _pane_ids, *, deadline: float):
+                if self.calls == 1:
+                    yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w6:p2"}}
+                else:
+                    yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p1"}}
+
+        batch_res, _, _ = execute_wait_with_cursor(
+            client=BatchClient(),
+            until=("blocked", "done"),
+            workspace=None,
+            workers_only=True,
+            timeout=5.0,
+            verify_busy=False,
+            self_workspace_id="w4",
+            changes_only=True,
+            emit_digest=True,
+            compact=True,
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": f"done:{pid}"},
+            debounce_seconds=0.0,
+            transitions_only=True,
+            settle_window=1.0,
+        )
+        self.assertEqual(batch_res.reason, "changed")
+        assert batch_res.digest is not None
+        matched_ids = sorted(s.workspace_id for s in batch_res.matched)
+        self.assertEqual(matched_ids, ["w1", "w6"])
+
+        # Compact WaitResult trims `matched` entries when compact digest is attached.
+        compact_payload = WaitResult(
+            until=("blocked", "done"),
+            matched=batch_res.matched,
+            elapsed_seconds=0.1,
+            from_initial_snapshot=False,
+            reason="changed",
+            digest=DigestResult(
+                total_workspaces=2,
+                counts={"done": 2},
+                sub_tabs_blocked_count=0,
+                entries=(),
+                peek_lines=15,
+                include_all=False,
+                compact=True,
+            ),
+        ).to_dict()
+        self.assertEqual(
+            set(compact_payload["matched"][0].keys()),
+            {"workspace_id", "label", "attention"},
+        )
+
+        # 3) Urgent newly_blocked bypasses settle_window immediately.
+        snap_blocked = copy.deepcopy(base)
+        for p in snap_blocked["panes"]:
+            if p["pane_id"] == "w6:p2":
+                p["agent_status"] = "blocked"
+        for a in snap_blocked["agents"]:
+            if a["pane_id"] == "w6:p2":
+                a["agent_status"] = "blocked"
+
+        class UrgentClient:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.sub_calls = 0
+
+            def snapshot(self) -> dict:
+                self.calls += 1
+                return base if self.calls == 1 else snap_blocked
+
+            def read_detection(self, _pane_id: str) -> str:
+                return ""
+
+            def subscribe_events(self, _pane_ids, *, deadline: float):
+                self.sub_calls += 1
+                yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w6:p2"}}
+
+        uc = UrgentClient()
+        urgent_res, _, _ = execute_wait_with_cursor(
+            client=uc,
+            until=("blocked", "done"),
+            workspace=None,
+            workers_only=True,
+            timeout=5.0,
+            verify_busy=False,
+            self_workspace_id="w4",
+            changes_only=True,
+            emit_digest=True,
+            compact=True,
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Allow?"},
+            debounce_seconds=0.0,
+            settle_window=10.0,
+        )
+        self.assertEqual(uc.sub_calls, 1)
+        self.assertEqual([s.workspace_id for s in urgent_res.matched], ["w6"])
 
 
 if __name__ == "__main__":

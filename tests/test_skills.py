@@ -72,6 +72,15 @@ class SkillPackagingTests(unittest.TestCase):
             "auto-audit.jsonl",
             "hcmd rotate --auto-config",
             "[AUTO-POLICY: standing-approved]",
+            "--stage-cursor",
+            "--commit-cursor",
+            "--commit-pending",
+            "--transitions-only",
+            "--settle-window",
+            "--rotate-ctx",
+            "--auto-action",
+            "hcmd auto",
+            "auto-state.json",
         )
         for marker in required_markers:
             self.assertIn(marker, text)
