@@ -69,6 +69,7 @@ Launcher meanings:
 
 - `ai-agent` is the `ensure` default. It picks `ay` (Herdr agent `agy`) or `ai-round` (Herdr agent `claude`) by remaining quota at launch time. It never selects Codex. `ensure` runs `ai-agent --dry-run --json` first, so `--dry-run` reports the predicted agent kind and an exhausted quota fails before any worktree is created.
 - `ay` forces Antigravity CLI. `ai-round` forces Claude round-robin across numbered slots. `ai-best` forces the strongest Claude setup.
+- Pass `--model <slug>` and/or `--effort <low|medium|high>` on `ensure`, `tab spawn`, or `pane spawn` to tier routine workers (e.g. repro/test/sync) onto lighter models, and use `--launcher shell` for pure build/test/log-tail sub-tabs without spawning an AI agent.
 
 Do not choose `codex` or `claude` unless the user asks for it.
 
@@ -143,7 +144,7 @@ When launched as a successor pane from `hcmd rotate` (or invoked with `--handoff
 1. Read the handoff file (`${XDG_STATE_HOME:-~/.local/state}/herdr-commander/handoff/<ws>.md` and `.json`) to recover:
    - Retiring `old_pane_id`
    - Digest `cursor_name` and `has_pending_cursor`
-   - `rotate_ctx` threshold, `auto_config`, and `auto_state` (also inspect live counters via `hcmd auto status --json`)
+   - `rotate_ctx` threshold, `model`/`effort` (automatically propagated on subsequent `hcmd rotate`), `auto_config`, and `auto_state` (also inspect live counters via `hcmd auto status --json`)
    - `pending_decisions` and `recent_audit` tail
 2. Inspect live Spaces **without** consuming unread deltas:
    ```bash

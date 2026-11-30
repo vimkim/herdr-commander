@@ -45,6 +45,8 @@ AUTO_MAX_FIELD_CHARS = 240
 
 VALID_SPLIT_DIRECTIONS = ("auto", "right", "down")
 VALID_ON_EXISTING_POLICIES = ("reuse", "fail", "new")
+VALID_EFFORT_LEVELS = ("low", "medium", "high")
+VALID_WAKE_POLICIES = ("all", "urgent-only")
 
 
 class CliError(Exception):
@@ -217,6 +219,22 @@ class DigestPeek:
             data["truncated"] = True
         return data
 
+    def to_compact_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "pane_id": self.pane_id,
+            "agent_status": self.agent_status,
+            "text": self.text,
+        }
+        if self.agent_kind is not None:
+            data["agent_kind"] = self.agent_kind
+        if not self.is_primary:
+            data["is_primary"] = False
+            data["tab_id"] = self.tab_id
+            data["tab_label"] = self.tab_label
+        if self.truncated:
+            data["truncated"] = True
+        return data
+
 
 @dataclass(frozen=True)
 class DigestCursorEntry:
@@ -233,6 +251,7 @@ class DigestCursorEntry:
     peek_hash: str | None = None
     blocked_subtabs: tuple[tuple[str, int, str | None], ...] = ()
     deleted_hint: bool = False
+    subtabs_working: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -250,6 +269,7 @@ class DigestCursorEntry:
                 for pid, rev, ph in self.blocked_subtabs
             ],
             "deleted_hint": self.deleted_hint,
+            "subtabs_working": self.subtabs_working,
         }
 
     @classmethod
@@ -282,6 +302,7 @@ class DigestCursorEntry:
             peek_hash=str(raw["peek_hash"]) if isinstance(raw.get("peek_hash"), str) else None,
             blocked_subtabs=tuple(subtabs),
             deleted_hint=bool(raw.get("deleted_hint", False)),
+            subtabs_working=bool(raw.get("subtabs_working", False)),
         )
 
 
@@ -349,25 +370,40 @@ class DigestEntry:
             "workspace_id": self.space.workspace_id,
             "label": self.space.label,
             "attention": self.space.attention,
-            "effective_status": pane.effective_status if pane else None,
-            "agent_kind": pane.agent_kind if pane else None,
-            "primary_tab_id": self.space.primary_tab_id,
-            "pane_id": pane.pane_id if pane else None,
-            "sub_tabs": {
-                "extra_tab_count": self.space.sub_tabs.extra_tab_count,
-                "extra_pane_count": self.space.sub_tabs.extra_pane_count,
-                "status_counts": self.space.sub_tabs.status_counts,
-                "any_blocked": self.space.sub_tabs.any_blocked,
-                "any_working": self.space.sub_tabs.any_working,
-            },
-            "ticket_key": self.space.ticket_key,
-            "work_item_ids": list(self.space.work_item_ids),
-            "deleted_hint": self.space.deleted_hint,
         }
+        if pane is not None:
+            if pane.effective_status is not None:
+                compact_ws["effective_status"] = pane.effective_status
+            if pane.agent_kind is not None:
+                compact_ws["agent_kind"] = pane.agent_kind
+            if pane.pane_id is not None:
+                compact_ws["pane_id"] = pane.pane_id
+        if self.space.primary_tab_id is not None:
+            compact_ws["primary_tab_id"] = self.space.primary_tab_id
+        sub = self.space.sub_tabs
+        if (
+            sub.extra_tab_count > 0
+            or sub.extra_pane_count > 0
+            or sub.any_blocked
+            or sub.any_working
+        ):
+            compact_ws["sub_tabs"] = {
+                "extra_tab_count": sub.extra_tab_count,
+                "extra_pane_count": sub.extra_pane_count,
+                "status_counts": sub.status_counts,
+                "any_blocked": sub.any_blocked,
+                "any_working": sub.any_working,
+            }
+        if self.space.ticket_key:
+            compact_ws["ticket_key"] = self.space.ticket_key
+        if self.space.work_item_ids:
+            compact_ws["work_item_ids"] = list(self.space.work_item_ids)
+        if self.space.deleted_hint:
+            compact_ws["deleted_hint"] = True
         data: dict[str, Any] = {
             "needs_attention": self.needs_attention,
             "workspace": compact_ws,
-            "peeks": [peek.to_dict() for peek in self.peeks],
+            "peeks": [peek.to_compact_dict() for peek in self.peeks],
         }
         if self.change_reason is not None:
             data["change_reason"] = self.change_reason
@@ -534,9 +570,16 @@ class RotateResult:
     handoff_md_path: str | None
     old_pane_closed: bool = False
     prompt_sent: bool = False
+    model: str | None = None
+    effort: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.model is None:
+            data.pop("model", None)
+        if self.effort is None:
+            data.pop("effort", None)
+        return data
 
 
 @dataclass(frozen=True)
@@ -555,6 +598,8 @@ class EnsurePlan:
     existing_workspace_id: str | None
     existing_pane_id: str | None
     agent_name: str | None
+    model: str | None = None
+    effort: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -712,6 +757,8 @@ class TabSpawnPlan:
     max_space_agents: int
     session_working_agents: int
     max_session_agents: int
+    model: str | None = None
+    effort: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -790,6 +837,8 @@ class PaneSpawnPlan:
     max_space_agents: int
     session_working_agents: int
     max_session_agents: int
+    model: str | None = None
+    effort: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

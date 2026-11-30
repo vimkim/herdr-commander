@@ -90,10 +90,12 @@ from .models import (
     EXIT_OK,
     EXIT_SIGINT,
     EXIT_USAGE,
+    VALID_EFFORT_LEVELS,
     VALID_ON_EXISTING_POLICIES,
     VALID_SORT_MODES,
     VALID_SPLIT_DIRECTIONS,
     VALID_WAIT_STATES,
+    VALID_WAKE_POLICIES,
     AutoStatusResult,
     CliError,
     DigestCommitResult,
@@ -350,6 +352,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delete the persisted cursor for this scope before running",
     )
     p_digest.add_argument(
+        "--wait-subtabs-done",
+        action="store_true",
+        help="With --since-last, hold primary settled events until working sub-tabs finish",
+    )
+    p_digest.add_argument(
         "--compact",
         action="store_true",
         help="Emit compact workspace metadata and bounded reporting-tail peeks",
@@ -487,6 +494,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --since-last, ignore cosmetic output_updated noise on already-settled panes",
     )
     p_wait.add_argument(
+        "--wait-subtabs-done",
+        action="store_true",
+        help="With --since-last, do not wake when Tab 1 settles while sub-tabs are still working",
+    )
+    p_wait.add_argument(
+        "--wake-policy",
+        choices=VALID_WAKE_POLICIES,
+        default="all",
+        help=(
+            "Wake policy for --since-last: all (default) or urgent-only "
+            "(wake only on blocked/subtab_blocked or when all workers settle)"
+        ),
+    )
+    p_wait.add_argument(
         "--settle-window",
         type=float,
         default=0.0,
@@ -598,6 +619,17 @@ def build_parser() -> argparse.ArgumentParser:
             "First-tab launcher (default: ai-agent, which picks `ay` (agy) or "
             "`ai-round` (claude) by remaining quota)"
         ),
+    )
+    p_ensure.add_argument(
+        "--model",
+        default=None,
+        help="Optional model slug/alias forwarded to the AI launcher",
+    )
+    p_ensure.add_argument(
+        "--effort",
+        choices=VALID_EFFORT_LEVELS,
+        default=None,
+        help="Optional reasoning effort level (low|medium|high) forwarded to the AI launcher",
     )
     p_ensure.add_argument(
         "--ready-timeout",
@@ -746,6 +778,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="ai-agent",
         choices=tuple(LAUNCHERS.keys()),
         help="Worker launcher (default: ai-agent)",
+    )
+    p_tab_spawn.add_argument(
+        "--model",
+        default=None,
+        help="Optional model slug/alias forwarded to the AI launcher",
+    )
+    p_tab_spawn.add_argument(
+        "--effort",
+        choices=VALID_EFFORT_LEVELS,
+        default=None,
+        help="Optional reasoning effort level (low|medium|high) forwarded to the AI launcher",
     )
     p_tab_spawn.add_argument("--prompt", help="Optional kickoff prompt (or `-` for stdin)")
     p_tab_spawn.add_argument(
@@ -902,6 +945,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="ai-agent",
         choices=tuple(LAUNCHERS.keys()),
         help="Worker launcher (default: ai-agent)",
+    )
+    p_pane_spawn.add_argument(
+        "--model",
+        default=None,
+        help="Optional model slug/alias forwarded to the AI launcher",
+    )
+    p_pane_spawn.add_argument(
+        "--effort",
+        choices=VALID_EFFORT_LEVELS,
+        default=None,
+        help="Optional reasoning effort level (low|medium|high) forwarded to the AI launcher",
     )
     p_pane_spawn.add_argument(
         "--cmd",
@@ -1071,6 +1125,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="ay",
         choices=tuple(LAUNCHERS.keys()),
         help="Successor pane agent launcher (default: ay)",
+    )
+    p_rotate.add_argument(
+        "--model",
+        default=None,
+        help="Optional model slug/alias (falls back to HCMD_ROTATE_MODEL or handoff)",
+    )
+    p_rotate.add_argument(
+        "--effort",
+        choices=VALID_EFFORT_LEVELS,
+        default=None,
+        help="Optional reasoning effort level (falls back to HCMD_ROTATE_EFFORT or handoff)",
     )
     p_rotate.add_argument(
         "--direction",
@@ -1498,6 +1563,13 @@ def _dispatch(
                 "Use either `--stage-cursor` or `--no-advance`.",
                 exit_code=EXIT_USAGE,
             )
+        if ns.wait_subtabs_done and not ns.since_last:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--wait-subtabs-done requires --since-last.",
+                "Add `--since-last` or remove `--wait-subtabs-done`.",
+                exit_code=EXIT_USAGE,
+            )
         peek_lines = ns.peek_lines if ns.peek_lines is not None else (20 if ns.compact else 40)
         if peek_lines < 0:
             raise CliError(
@@ -1559,6 +1631,7 @@ def _dispatch(
             since_last=bool(ns.since_last),
             prev_cursor=prev_cursor,
             cursor_scope=cursor_scope,
+            wait_subtabs_done=bool(ns.wait_subtabs_done),
         )
         if ns.since_last and not ns.no_advance:
             if ns.stage_cursor:
@@ -1662,6 +1735,20 @@ def _dispatch(
                 "Add `--since-last` or remove `--transitions-only`.",
                 exit_code=EXIT_USAGE,
             )
+        if ns.wait_subtabs_done and not ns.since_last:
+            raise CliError(
+                "INVALID_FLAGS",
+                "--wait-subtabs-done requires --since-last.",
+                "Add `--since-last` or remove `--wait-subtabs-done`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.wake_policy != "all" and not ns.since_last:
+            raise CliError(
+                "INVALID_FLAGS",
+                f"--wake-policy {ns.wake_policy} requires --since-last.",
+                "Add `--since-last` or omit `--wake-policy`.",
+                exit_code=EXIT_USAGE,
+            )
         if ns.settle_window < 0:
             raise CliError(
                 "INVALID_TIMEOUT",
@@ -1736,6 +1823,8 @@ def _dispatch(
             tracker_items=tracker_items,
             transitions_only=bool(ns.transitions_only),
             settle_window=float(ns.settle_window),
+            wait_subtabs_done=bool(ns.wait_subtabs_done),
+            wake_policy=ns.wake_policy,
         )
         if ns.since_last and not ns.no_advance and next_cursor is not None:
             if ns.stage_cursor:
@@ -1780,6 +1869,8 @@ def _dispatch(
             panes_by_workspace=panes_by_workspace,
             read_detection=client.read_detection,
             existing_agent_names=collect_live_agent_names(raw_snap),
+            model=ns.model,
+            effort=ns.effort,
         )
         result = execute_ensure(
             plan,
@@ -2078,6 +2169,26 @@ def _dispatch(
             )
             return format_rotate(result, mode)
 
+        raw_rotate_model = (
+            ns.model
+            or env.get("HCMD_ROTATE_MODEL")
+            or (prev_handoff.get("model") if isinstance(prev_handoff, dict) else None)
+        )
+        raw_rotate_effort = (
+            ns.effort
+            or env.get("HCMD_ROTATE_EFFORT")
+            or (prev_handoff.get("effort") if isinstance(prev_handoff, dict) else None)
+        )
+        rotate_model = (
+            raw_rotate_model.strip()
+            if isinstance(raw_rotate_model, str) and raw_rotate_model.strip()
+            else None
+        )
+        rotate_effort = (
+            raw_rotate_effort.strip()
+            if isinstance(raw_rotate_effort, str) and raw_rotate_effort.strip()
+            else None
+        )
         plan = plan_rotate(
             caller=caller,
             tabs=tabs,
@@ -2091,6 +2202,8 @@ def _dispatch(
             pending_decisions=ns.decision,
             note=ns.note,
             force=bool(ns.force),
+            model=rotate_model,
+            effort=rotate_effort,
         )
         recent_audit = read_recent_audit_lines(state_dir, limit=10)
         auto_state, _ = load_auto_state(resolve_auto_state_path(state_dir))
@@ -2323,6 +2436,8 @@ def _dispatch_tab(
             ),
             session_working_agents=count_session_working_agents(raw_snap),
             existing_agent_names=collect_live_agent_names(raw_snap),
+            model=ns.model,
+            effort=ns.effort,
         )
         result = execute_tab_spawn(
             plan,
@@ -2503,6 +2618,8 @@ def _dispatch_pane(
             ),
             session_working_agents=count_session_working_agents(raw_snap),
             existing_agent_names=collect_live_agent_names(raw_snap),
+            model=ns.model,
+            effort=ns.effort,
         )
         result = execute_pane_spawn(
             plan,

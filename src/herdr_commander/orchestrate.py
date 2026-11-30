@@ -27,8 +27,10 @@ from .models import (
     DEFAULT_ROTATE_CTX,
     EXIT_DOMAIN,
     EXIT_USAGE,
+    VALID_EFFORT_LEVELS,
     VALID_ON_EXISTING_POLICIES,
     VALID_SPLIT_DIRECTIONS,
+    VALID_WAKE_POLICIES,
     AutoCheckResult,
     AutoPrState,
     AutoRecordResult,
@@ -344,23 +346,69 @@ def resolve_claude_local_settings(env: Mapping[str, str]) -> str:
     return str(base.resolve() / "local-settings.json")
 
 
-def build_agent_start_args(launcher: LauncherSpec, env: Mapping[str, str]) -> list[str]:
+def _validate_model_and_effort(
+    spec: LauncherSpec,
+    model: str | None,
+    effort: str | None,
+) -> tuple[str | None, str | None]:
+    clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+    clean_effort = effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
+    if clean_effort is not None and clean_effort not in VALID_EFFORT_LEVELS:
+        raise CliError(
+            "INVALID_EFFORT",
+            f"Unsupported reasoning effort {effort!r}.",
+            f"Choose one of: {', '.join(VALID_EFFORT_LEVELS)}.",
+            exit_code=EXIT_USAGE,
+        )
+    if (clean_model is not None or clean_effort is not None) and not spec.launches_agent:
+        raise CliError(
+            "CONFLICTING_OPTIONS",
+            "--model and --effort require an AI agent launcher, not `shell`.",
+            "Remove --model/--effort or choose an agent launcher such as `ay` or `ai-agent`.",
+            exit_code=EXIT_USAGE,
+        )
+    return clean_model, clean_effort
+
+
+def build_agent_start_args(
+    launcher: LauncherSpec,
+    env: Mapping[str, str],
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+) -> list[str]:
     """Build native CLI flags passed after `--` to `herdr agent start`."""
+    clean_model, clean_effort = _validate_model_and_effort(launcher, model, effort)
     if launcher.name == "codex":
-        return ["--profile", "local", "--dangerously-bypass-approvals-and-sandbox"]
+        args = ["--profile", "local", "--dangerously-bypass-approvals-and-sandbox"]
+        if clean_model:
+            args.extend(["-m", clean_model])
+        return args
     if launcher.name == "claude":
-        return [
+        args = [
             "--settings",
             resolve_claude_local_settings(env),
             "--dangerously-skip-permissions",
         ]
+        if clean_model:
+            args.extend(["--model", clean_model])
+        if clean_effort:
+            args.extend(["--effort", clean_effort])
+        return args
     return []
 
 
-def build_pane_run_command(launcher: LauncherSpec, env: Mapping[str, str]) -> str:
+def build_pane_run_command(
+    launcher: LauncherSpec,
+    env: Mapping[str, str],
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+) -> str:
     """Build the shell command line sent to `herdr pane run`."""
     if not launcher.command:
         raise ValueError(f"Launcher {launcher.name!r} has no pane_run command")
+    clean_model, clean_effort = _validate_model_and_effort(launcher, model, effort)
     assignments: list[str] = []
     if launcher.forward_claude_env:
         for var in _CLAUDE_ENV_VARS:
@@ -372,9 +420,17 @@ def build_pane_run_command(launcher: LauncherSpec, env: Mapping[str, str]) -> st
         value = env.get(var, "").strip()
         if value:
             assignments.append(f"{var}={shlex.quote(value)}")
-    if not assignments:
-        return launcher.command
-    return f"{' '.join(assignments)} {launcher.command}"
+    extra: list[str] = []
+    if clean_model:
+        extra.extend(["--model", shlex.quote(clean_model)])
+    if clean_effort:
+        extra.extend(["--effort", shlex.quote(clean_effort)])
+    parts: list[str] = [*assignments, launcher.command]
+    if extra:
+        if launcher.selects_backend:
+            parts.append("--")
+        parts.extend(extra)
+    return " ".join(parts)
 
 
 def sanitize_agent_name(
@@ -432,6 +488,8 @@ def plan_ensure(
     realpath_fn: Callable[[str], str] = os.path.realpath,
     existing_agent_names: set[str] | frozenset[str] = frozenset(),
     dir_exists: Callable[[str], bool] = os.path.isdir,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> EnsurePlan:
     """Create a validated, idempotent plan for `ensure` without side effects."""
     spec = LAUNCHERS.get(launcher_name)
@@ -442,6 +500,7 @@ def plan_ensure(
             f"Choose one of: {', '.join(LAUNCHERS)}.",
             exit_code=EXIT_USAGE,
         )
+    clean_model, clean_effort = _validate_model_and_effort(spec, model, effort)
 
     if on_existing is not None and on_existing not in VALID_ON_EXISTING_POLICIES:
         raise CliError(
@@ -658,6 +717,8 @@ def plan_ensure(
                 if pane and pane.agent_name
                 else sanitize_agent_name(existing.label, existing_agent_names)
             ),
+            model=clean_model,
+            effort=clean_effort,
         )
 
     if norm_ticket:
@@ -680,6 +741,8 @@ def plan_ensure(
         existing_workspace_id=None,
         existing_pane_id=None,
         agent_name=sanitize_agent_name(derived_label, existing_agent_names),
+        model=clean_model,
+        effort=clean_effort,
     )
 
 
@@ -802,7 +865,7 @@ def execute_ensure(
             agent_name,
             spec.agent_kind,
             pane.pane_id,
-            build_agent_start_args(spec, env),
+            build_agent_start_args(spec, env, model=plan.model, effort=plan.effort),
             timeout_ms=timeout_ms,
         )
         refreshed = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
@@ -813,7 +876,7 @@ def execute_ensure(
         )
         return _build_ensure_result(plan, final_space or target_space, agent_action="launch")
 
-    cmd = build_pane_run_command(spec, env)
+    cmd = build_pane_run_command(spec, env, model=plan.model, effort=plan.effort)
     run_pane(pane.pane_id, cmd)
     settled = _wait_for_launched_agent(
         client=client,
@@ -1374,8 +1437,17 @@ def execute_wait_with_cursor(
     sleep_fn: Callable[[float], None] = time.sleep,
     transitions_only: bool = False,
     settle_window: float = 0.0,
+    wait_subtabs_done: bool = False,
+    wake_policy: str = "all",
 ) -> tuple[WaitResult, DigestCursor | None, list[str]]:
     """Wait via Herdr socket events with optional delta cursor, sub-tab watch, and digest."""
+    if wake_policy not in VALID_WAKE_POLICIES:
+        raise CliError(
+            "INVALID_WAKE_POLICY",
+            f"Unsupported wake policy {wake_policy!r}.",
+            f"Choose one of: {', '.join(VALID_WAKE_POLICIES)}.",
+            exit_code=EXIT_USAGE,
+        )
     start = time.monotonic()
     deadline = start + timeout
     until_tuple = tuple(until)
@@ -1436,6 +1508,7 @@ def execute_wait_with_cursor(
             prev_cursor=baseline,
             cursor_scope=cursor_scope,
             ignore_output_updates=transitions_only,
+            wait_subtabs_done=wait_subtabs_done,
         )
         warnings.extend(warn_list)
         return res, next_cur
@@ -1449,21 +1522,29 @@ def execute_wait_with_cursor(
                 watched, prev_cursor, force_since_last=True
             )
             if digest_res.changed:
-                changed_spaces = tuple(entry.space for entry in digest_res.entries)
-                return (
-                    WaitResult(
-                        until=until_tuple,
-                        matched=changed_spaces,
-                        elapsed_seconds=time.monotonic() - start,
-                        from_initial_snapshot=True,
-                        reason="changed",
-                        timed_out=False,
-                        digest=digest_res if emit_digest else None,
-                    ),
-                    next_cur,
-                    warnings,
-                )
-            active_cursor = next_cur
+                if (
+                    wake_policy == "urgent-only"
+                    and not _has_urgent_blocker(digest_res)
+                    and has_active_work(watched)
+                ):
+                    pass
+                else:
+                    changed_spaces = tuple(entry.space for entry in digest_res.entries)
+                    return (
+                        WaitResult(
+                            until=until_tuple,
+                            matched=changed_spaces,
+                            elapsed_seconds=time.monotonic() - start,
+                            from_initial_snapshot=True,
+                            reason="changed",
+                            timed_out=False,
+                            digest=digest_res if emit_digest else None,
+                        ),
+                        next_cur,
+                        warnings,
+                    )
+            else:
+                active_cursor = next_cur
         else:
             # Establish initial baseline without firing on already-settled workspaces.
             _, active_cursor = build_digest_for_spaces(watched, None, force_since_last=True)
@@ -1570,41 +1651,57 @@ def execute_wait_with_cursor(
                     watched, active_cursor, force_since_last=True
                 )
                 if digest_res.changed:
-                    if settle_window > 0.0 and not _has_urgent_blocker(digest_res):
-                        pending_change_digest = (digest_res, next_cur)
-                        if pending_settle_deadline is None:
-                            pending_settle_deadline = min(
-                                deadline, time.monotonic() + settle_window
+                    if (
+                        wake_policy == "urgent-only"
+                        and not _has_urgent_blocker(digest_res)
+                        and has_active_work(watched)
+                    ):
+                        # Keep active_cursor pinned until all workers finish or a blocker arrives.
+                        pass
+                    else:
+                        if (
+                            settle_window > 0.0
+                            and not _has_urgent_blocker(digest_res)
+                            and has_active_work(watched)
+                            and (
+                                pending_settle_deadline is None
+                                or time.monotonic() < pending_settle_deadline
                             )
-                            if time.monotonic() < pending_settle_deadline:
-                                resubscribe = True
-                                break
-                        elif time.monotonic() < pending_settle_deadline:
-                            watched_ws_ids = frozenset(s.workspace_id for s in watched)
-                            updated_pane_ids = set(
-                                _collect_watched_pane_ids(
-                                    raw_snap, watched, include_subtabs=include_subtabs
+                        ):
+                            pending_change_digest = (digest_res, next_cur)
+                            if pending_settle_deadline is None:
+                                pending_settle_deadline = min(
+                                    deadline, time.monotonic() + settle_window
                                 )
-                            )
-                            if updated_pane_ids - subscribed_set:
-                                resubscribe = True
-                                break
-                            continue
-                    changed_spaces = tuple(entry.space for entry in digest_res.entries)
-                    return (
-                        WaitResult(
-                            until=until_tuple,
-                            matched=changed_spaces,
-                            elapsed_seconds=time.monotonic() - start,
-                            from_initial_snapshot=False,
-                            reason="changed",
-                            timed_out=False,
-                            digest=digest_res if emit_digest else None,
-                        ),
-                        next_cur,
-                        warnings,
-                    )
-                if pending_change_digest is None:
+                                if time.monotonic() < pending_settle_deadline:
+                                    resubscribe = True
+                                    break
+                            else:
+                                watched_ws_ids = frozenset(s.workspace_id for s in watched)
+                                updated_pane_ids = set(
+                                    _collect_watched_pane_ids(
+                                        raw_snap, watched, include_subtabs=include_subtabs
+                                    )
+                                )
+                                if updated_pane_ids - subscribed_set:
+                                    resubscribe = True
+                                    break
+                                continue
+                        changed_spaces = tuple(entry.space for entry in digest_res.entries)
+                        return (
+                            WaitResult(
+                                until=until_tuple,
+                                matched=changed_spaces,
+                                elapsed_seconds=time.monotonic() - start,
+                                from_initial_snapshot=False,
+                                reason="changed",
+                                timed_out=False,
+                                digest=digest_res if emit_digest else None,
+                            ),
+                            next_cur,
+                            warnings,
+                        )
+                elif pending_change_digest is None:
                     active_cursor = next_cur
                     if stop_when_idle and not has_active_work(watched):
                         return (
@@ -1839,6 +1936,8 @@ def _launch_agent_in_pane(
     sleep_fn: Callable[[float], None],
     read_pane: ReadPaneFn | None = None,
     send_keys: SendKeysFn | None = None,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> PaneInfo | None:
     if spec.mode == "agent_start":
         assert spec.agent_kind is not None
@@ -1847,12 +1946,12 @@ def _launch_agent_in_pane(
             agent_name,
             spec.agent_kind,
             pane_id,
-            build_agent_start_args(spec, env),
+            build_agent_start_args(spec, env, model=model, effort=effort),
             timeout_ms=timeout_ms,
         )
         return _find_pane_in_workspace(client.snapshot(), workspace_id, pane_id)
 
-    cmd = build_pane_run_command(spec, env)
+    cmd = build_pane_run_command(spec, env, model=model, effort=effort)
     run_pane(pane_id, cmd)
     return _wait_for_pane_agent(
         client=client,
@@ -2214,6 +2313,8 @@ def plan_tab_spawn(
     session_working_agents: int = 0,
     existing_agent_names: set[str] | frozenset[str] = frozenset(),
     dir_exists: Callable[[str], bool] = os.path.isdir,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> TabSpawnPlan:
     """Create a validated plan for spawning a worker sub-tab inside the caller's Space."""
     if caller.role != "space_lead":
@@ -2239,6 +2340,7 @@ def plan_tab_spawn(
             f"Choose one of: {', '.join(LAUNCHERS)}.",
             exit_code=EXIT_USAGE,
         )
+    clean_model, clean_effort = _validate_model_and_effort(spec, model, effort)
     if prompt is not None and not spec.launches_agent:
         raise CliError(
             "CONFLICTING_OPTIONS",
@@ -2295,6 +2397,8 @@ def plan_tab_spawn(
         max_space_agents=max_space_agents,
         session_working_agents=session_working_agents,
         max_session_agents=max_session_agents,
+        model=clean_model,
+        effort=clean_effort,
     )
 
 
@@ -2379,6 +2483,8 @@ def execute_tab_spawn(
         sleep_fn=sleep_fn,
         read_pane=read_pane,
         send_keys=send_keys,
+        model=plan.model,
+        effort=plan.effort,
     )
     prompt_sent = False
     if plan.prompt and plan.prompt.strip():
@@ -2592,6 +2698,8 @@ def plan_pane_spawn(
     session_working_agents: int = 0,
     existing_agent_names: set[str] | frozenset[str] = frozenset(),
     dir_exists: Callable[[str], bool] = os.path.isdir,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> PaneSpawnPlan:
     """Create a validated plan for splitting a worker pane inside the caller's tab."""
     if caller.role == "pane_worker":
@@ -2616,6 +2724,7 @@ def plan_pane_spawn(
             f"Choose one of: {', '.join(LAUNCHERS)}.",
             exit_code=EXIT_USAGE,
         )
+    clean_model, clean_effort = _validate_model_and_effort(spec, model, effort)
     if shell_cmd is not None and spec.launches_agent:
         raise CliError(
             "CONFLICTING_OPTIONS",
@@ -2695,6 +2804,8 @@ def plan_pane_spawn(
         max_space_agents=max_space_agents,
         session_working_agents=session_working_agents,
         max_session_agents=max_session_agents,
+        model=clean_model,
+        effort=clean_effort,
     )
 
 
@@ -2784,6 +2895,8 @@ def execute_pane_spawn(
         sleep_fn=sleep_fn,
         read_pane=read_pane,
         send_keys=send_keys,
+        model=plan.model,
+        effort=plan.effort,
     )
     prompt_sent = False
     if plan.prompt and plan.prompt.strip():
@@ -3086,6 +3199,7 @@ def execute_digest_with_cursor(
     cursor_scope: str = "default",
     now: float | None = None,
     ignore_output_updates: bool = False,
+    wait_subtabs_done: bool = False,
 ) -> tuple[DigestResult, DigestCursor, list[str]]:
     """Build a non-blocking digest with optional delta cursor deduplication and compact peeks."""
     counts: dict[str, int] = {}
@@ -3212,6 +3326,22 @@ def execute_digest_with_cursor(
                         curr_blocked_subtabs.append((bp_pid, bp_rev, prev_sub[1]))
                 else:
                     curr_blocked_subtabs.append((bp_pid, bp_rev, prev_sub[1]))
+
+            if wait_subtabs_done and prev_cursor is not None and prev is not None:
+                if (
+                    space.sub_tabs.any_working
+                    and primary_reason in {"settled_done", "settled_idle", "output_updated"}
+                    and space.attention != "blocked"
+                ):
+                    primary_reason = None
+                elif (
+                    primary_reason is None
+                    and prev.subtabs_working
+                    and not space.sub_tabs.any_working
+                    and is_settled_agent
+                    and space.attention != "blocked"
+                ):
+                    primary_reason = "subtabs_settled"
 
             if primary_reason is not None:
                 change_reason: str | None = primary_reason
@@ -3348,6 +3478,7 @@ def execute_digest_with_cursor(
             peek_hash=curr_peek_hash,
             blocked_subtabs=tuple(sorted(subtab_by_pid.values(), key=lambda t: t[0])),
             deleted_hint=space.deleted_hint,
+            subtabs_working=space.sub_tabs.any_working,
         )
 
         if include_entry:
@@ -3415,6 +3546,9 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
     audit_tail = payload.get("recent_audit") or []
     has_pending_cursor = bool(payload.get("has_pending_cursor", False))
     auto_state = payload.get("auto_state")
+    launcher = payload.get("launcher")
+    model = payload.get("model")
+    effort = payload.get("effort")
 
     lines = [
         f"# Herdr Commander Handoff — {ws_id} (Generation {gen})",
@@ -3425,6 +3559,13 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
         f"- **Digest Cursor**: `{cursor_name}`",
         f"- **Auto Config**: `{auto_config}` (`--rotate-ctx {rotate_ctx}`)",
     ]
+    if launcher or model or effort:
+        parts = [str(launcher)] if launcher else []
+        if model:
+            parts.append(f"model={model}")
+        if effort:
+            parts.append(f"effort={effort}")
+        lines.append(f"- **Launcher / Model**: `{' '.join(parts)}`")
     if has_pending_cursor:
         lines.append(
             "- **Pending Uncommitted Cursor**: yes (inspect via `hcmd digest --since-last "
@@ -3494,11 +3635,17 @@ def build_rotate_bootstrap_prompt(
     old_pane_id: str,
     cursor_name: str | None,
     rotate_ctx: int,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> str:
     """Build the successor pane's bootstrap prompt for 2-phase same-tab rotation."""
     cursor_hint = f" --cursor {cursor_name}" if cursor_name else ""
+    model_hint = ""
+    if model or effort:
+        bits = [f"model={model}" if model else None, f"effort={effort}" if effort else None]
+        model_hint = f" ({', '.join(b for b in bits if b)})"
     return (
-        f"Commander context rotation handoff: read `{handoff_md_path}` first.\n"
+        f"Commander context rotation handoff{model_hint}: read `{handoff_md_path}` first.\n"
         "1. Follow `/herdr-commander-init` (alias `/hcmd-init`) handoff resume procedure.\n"
         f"2. Run `hcmd digest --since-last --no-advance{cursor_hint} --compact --json` "
         "to inspect live Spaces without dropping deltas.\n"
@@ -3526,6 +3673,8 @@ class RotatePlan:
     auto_config: str | None
     pending_decisions: tuple[str, ...]
     note: str | None
+    model: str | None = None
+    effort: str | None = None
 
 
 def plan_rotate(
@@ -3543,6 +3692,8 @@ def plan_rotate(
     note: str | None = None,
     force: bool = False,
     now: float | None = None,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> RotatePlan:
     """Validate authority, launcher, direction, and cooldown before same-tab rotation."""
     if caller.role == "pane_worker" and not force:
@@ -3561,6 +3712,7 @@ def plan_rotate(
             f"Choose one of: {valid}.",
             exit_code=EXIT_USAGE,
         )
+    clean_model, clean_effort = _validate_model_and_effort(spec, model, effort)
     if direction not in VALID_SPLIT_DIRECTIONS:
         raise CliError(
             "INVALID_DIRECTION",
@@ -3629,6 +3781,8 @@ def plan_rotate(
         auto_config=auto_config,
         pending_decisions=tuple(d for d in pending_decisions if d.strip()),
         note=note,
+        model=clean_model,
+        effort=clean_effort,
     )
 
 
@@ -3681,6 +3835,8 @@ def execute_rotate(
             handoff_md_path=handoff_md_path,
             old_pane_closed=False,
             prompt_sent=False,
+            model=plan.model,
+            effort=plan.effort,
         )
 
     created = split_pane(
@@ -3713,6 +3869,8 @@ def execute_rotate(
         sleep_fn=sleep_fn,
         read_pane=read_pane,
         send_keys=send_keys,
+        model=plan.model,
+        effort=plan.effort,
     )
 
     created_ts = now if now is not None else time.time()
@@ -3736,6 +3894,10 @@ def execute_rotate(
     }
     if auto_state is not None:
         payload["auto_state"] = dict(auto_state)
+    if plan.model is not None:
+        payload["model"] = plan.model
+    if plan.effort is not None:
+        payload["effort"] = plan.effort
     markdown = render_handoff_markdown(payload)
     save_handoff(payload, markdown)
 
@@ -3745,6 +3907,8 @@ def execute_rotate(
         old_pane_id=plan.old_pane_id,
         cursor_name=plan.cursor_name,
         rotate_ctx=plan.rotate_ctx,
+        model=plan.model,
+        effort=plan.effort,
     )
     pane = (
         _send_kickoff_prompt_verified(
@@ -3781,6 +3945,8 @@ def execute_rotate(
         handoff_md_path=handoff_md_path,
         old_pane_closed=False,
         prompt_sent=True,
+        model=plan.model,
+        effort=plan.effort,
     )
 
 

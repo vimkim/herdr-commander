@@ -944,10 +944,16 @@ def format_rotate(result: RotateResult, mode: OutputMode) -> str:
             f"{prefix}Rotation ACK complete in {result.tab_id} (gen {result.generation}): "
             f"successor={result.new_pane_id}, retired={result.old_pane_id} ({closed_note})"
         )
+    model_bits = []
+    if result.model:
+        model_bits.append(f"model={result.model}")
+    if result.effort:
+        model_bits.append(f"effort={result.effort}")
+    model_str = f", {', '.join(model_bits)}" if model_bits else ""
     return (
         f"{prefix}Rotation initiated in {result.tab_id} (gen {result.generation}): "
         f"{result.old_pane_id} -> {result.new_pane_id or 'new'} "
-        f"({result.agent_kind or result.launcher}:{result.agent_status or 'pending'}), "
+        f"({result.agent_kind or result.launcher}:{result.agent_status or 'pending'}{model_str}), "
         f"handoff={result.handoff_md_path}"
     )
 

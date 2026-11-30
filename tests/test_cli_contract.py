@@ -1343,6 +1343,39 @@ class CliContractTests(unittest.TestCase):
                         "hi",
                         "--json",
                     ],
+                    ["--socket", str(sock_path), "wait", "--wait-subtabs-done", "--json"],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "wait",
+                        "--wake-policy",
+                        "urgent-only",
+                        "--json",
+                    ],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "ensure",
+                        "--cwd",
+                        str(tmpdir),
+                        "--launcher",
+                        "shell",
+                        "--model",
+                        "sonnet",
+                        "--dry-run",
+                        "--json",
+                    ],
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "ensure",
+                        "--cwd",
+                        str(tmpdir),
+                        "--effort",
+                        "invalid",
+                        "--dry-run",
+                        "--json",
+                    ],
                 ]
                 for args in invalid_cases:
                     bad_proc = run_cli(args, env=env_sock)
@@ -1385,6 +1418,44 @@ class CliContractTests(unittest.TestCase):
                 self.assertEqual(blocked_send.returncode, 1)
                 send_err = json.loads(blocked_send.stderr.strip().splitlines()[-1])
                 self.assertEqual(send_err["error"]["code"], "CIRCUIT_BREAKER_TRIPPED")
+
+                # Verify rotate --dry-run resolves --model/--effort and HCMD_ROTATE_* env vars.
+                rot_env = {
+                    **env_sock,
+                    "HERDR_WORKSPACE_ID": "w4",
+                    "HERDR_TAB_ID": "w4:t1",
+                    "HERDR_PANE_ID": "w4:p1",
+                    "HCMD_ROTATE_MODEL": "gemini-4-hydrogen-medium",
+                    "HCMD_ROTATE_EFFORT": "low",
+                }
+                rot_dry = run_cli(
+                    ["--socket", str(sock_path), "rotate", "--dry-run", "--json"],
+                    env=rot_env,
+                )
+                self.assertEqual(rot_dry.returncode, 0, rot_dry.stderr)
+                rot_data = json.loads(rot_dry.stdout)["data"]
+                self.assertEqual(rot_data["model"], "gemini-4-hydrogen-medium")
+                self.assertEqual(rot_data["effort"], "low")
+
+                ens_dry = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "ensure",
+                        "--cwd",
+                        str(tmpdir),
+                        "--launcher",
+                        "ay",
+                        "--model",
+                        "gemini-4-hydrogen-medium",
+                        "--effort",
+                        "low",
+                        "--dry-run",
+                        "--json",
+                    ],
+                    env=env_sock,
+                )
+                self.assertEqual(ens_dry.returncode, 0, ens_dry.stderr)
 
 
 if __name__ == "__main__":

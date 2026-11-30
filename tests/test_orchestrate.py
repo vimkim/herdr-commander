@@ -2540,6 +2540,310 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertEqual(uc.sub_calls, 1)
         self.assertEqual([s.workspace_id for s in urgent_res.matched], ["w6"])
 
+    def test_model_effort_launch_args_wait_filters_and_compact_pruning(self) -> None:
+        # 1) Model & effort command building across launchers.
+        self.assertEqual(
+            build_pane_run_command(
+                LAUNCHERS["ay"], {}, model="gemini-4-hydrogen-medium", effort="low"
+            ),
+            "ay --model gemini-4-hydrogen-medium --effort low",
+        )
+        self.assertEqual(
+            build_pane_run_command(LAUNCHERS["ai-round"], {}, model="sonnet", effort="medium"),
+            "ai-round --model sonnet --effort medium",
+        )
+        self.assertEqual(
+            build_pane_run_command(
+                LAUNCHERS["ai-agent"], {}, model="gemini-4-hydrogen-medium", effort="low"
+            ),
+            "ai-agent -- --model gemini-4-hydrogen-medium --effort low",
+        )
+        self.assertEqual(
+            build_agent_start_args(LAUNCHERS["claude"], {}, model="sonnet", effort="low")[2:],
+            ["--dangerously-skip-permissions", "--model", "sonnet", "--effort", "low"],
+        )
+        self.assertEqual(
+            build_agent_start_args(LAUNCHERS["codex"], {}, model="gpt-5-codex", effort="high"),
+            [
+                "--profile",
+                "local",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-m",
+                "gpt-5-codex",
+            ],
+        )
+        with self.assertRaises(CliError) as shell_err:
+            build_agent_start_args(LAUNCHERS["shell"], {}, model="sonnet")
+        self.assertEqual(shell_err.exception.code, "CONFLICTING_OPTIONS")
+
+        # 2) wait_subtabs_done suppresses Tab 1 settled_done while subtab w1:p4 is working,
+        # wakes with subtabs_settled once w1:p4 finishes, and never suppresses subtab_blocked.
+        base = copy.deepcopy(load_fixture())
+        for p in base["panes"]:
+            if p["workspace_id"] in {"w1", "w6"}:
+                p["cwd"] = "/tmp"
+                if "foreground_cwd" in p:
+                    p["foreground_cwd"] = "/tmp"
+            if p["pane_id"] in {"w1:p1", "w1:p4", "w6:p2"}:
+                p["agent_status"] = "working"
+            elif p["pane_id"] == "w1:p2":
+                p["agent_status"] = "done"
+        for a in base["agents"]:
+            if a["workspace_id"] in {"w1", "w6"}:
+                a["cwd"] = "/tmp"
+            if a["pane_id"] in {"w1:p1", "w1:p4", "w6:p2"}:
+                a["agent_status"] = "working"
+            elif a["pane_id"] == "w1:p2":
+                a["agent_status"] = "done"
+        for t in base["tabs"]:
+            if t["tab_id"] == "w1:t4":
+                t["agent_status"] = "working"
+            elif t["tab_id"] == "w1:t2":
+                t["agent_status"] = "done"
+
+        snap_tab1_done = copy.deepcopy(base)
+        for p in snap_tab1_done["panes"]:
+            if p["pane_id"] == "w1:p1":
+                p["agent_status"] = "done"
+                p["revision"] = 101
+        for a in snap_tab1_done["agents"]:
+            if a["pane_id"] == "w1:p1":
+                a["agent_status"] = "done"
+                a["revision"] = 101
+
+        snap_subtab_done = copy.deepcopy(snap_tab1_done)
+        for p in snap_subtab_done["panes"]:
+            if p["pane_id"] == "w1:p4":
+                p["agent_status"] = "done"
+                p["revision"] = 102
+        for a in snap_subtab_done["agents"]:
+            if a["pane_id"] == "w1:p4":
+                a["agent_status"] = "done"
+                a["revision"] = 102
+        for t in snap_subtab_done["tabs"]:
+            if t["tab_id"] == "w1:t4":
+                t["agent_status"] = "done"
+
+        class SubtabGateClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def snapshot(self) -> dict:
+                self.calls += 1
+                if self.calls == 1:
+                    return base
+                if self.calls == 2:
+                    return snap_tab1_done
+                return snap_subtab_done
+
+            def read_detection(self, _pane_id: str) -> str:
+                return ""
+
+            def subscribe_events(self, _pane_ids, *, deadline: float):
+                yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p1"}}
+                yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p4"}}
+
+        sub_res, _, _ = execute_wait_with_cursor(
+            client=SubtabGateClient(),
+            until=("blocked", "done"),
+            workspace="w1",
+            workers_only=True,
+            timeout=5.0,
+            verify_busy=False,
+            self_workspace_id="w4",
+            changes_only=True,
+            include_subtabs=True,
+            emit_digest=True,
+            compact=True,
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "All subtabs done."},
+            debounce_seconds=0.0,
+            wait_subtabs_done=True,
+        )
+        self.assertEqual(sub_res.reason, "changed")
+        assert sub_res.digest is not None
+        self.assertEqual(sub_res.digest.entries[0].change_reason, "subtabs_settled")
+        # Compact entry omits empty/null optional keys and compact peek omits redundant keys.
+        compact_entry = sub_res.digest.to_dict()["entries"][0]
+        self.assertNotIn("work_item_ids", compact_entry["workspace"])
+        self.assertNotIn("deleted_hint", compact_entry["workspace"])
+        self.assertNotIn("lines", compact_entry["peeks"][0])
+        self.assertNotIn("is_primary", compact_entry["peeks"][0])
+
+        # Subtab blocked still wakes immediately even when wait_subtabs_done=True.
+        snap_subtab_blocked = copy.deepcopy(base)
+        for p in snap_subtab_blocked["panes"]:
+            if p["pane_id"] == "w1:p4":
+                p["agent_status"] = "blocked"
+        for a in snap_subtab_blocked["agents"]:
+            if a["pane_id"] == "w1:p4":
+                a["agent_status"] = "blocked"
+        for t in snap_subtab_blocked["tabs"]:
+            if t["tab_id"] == "w1:t4":
+                t["agent_status"] = "blocked"
+
+        class SubtabBlockedClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def snapshot(self) -> dict:
+                self.calls += 1
+                return base if self.calls == 1 else snap_subtab_blocked
+
+            def read_detection(self, _pane_id: str) -> str:
+                return ""
+
+            def subscribe_events(self, _pane_ids, *, deadline: float):
+                yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p4"}}
+
+        sb_res, _, _ = execute_wait_with_cursor(
+            client=SubtabBlockedClient(),
+            until=("blocked", "done"),
+            workspace="w1",
+            workers_only=True,
+            timeout=5.0,
+            verify_busy=False,
+            self_workspace_id="w4",
+            changes_only=True,
+            include_subtabs=True,
+            emit_digest=True,
+            compact=True,
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Approve?"},
+            debounce_seconds=0.0,
+            wait_subtabs_done=True,
+        )
+        assert sb_res.digest is not None
+        self.assertEqual(sb_res.digest.entries[0].change_reason, "subtab_blocked")
+
+        # 3) wake_policy="urgent-only" sleeps past w6 done while w1 is still working,
+        # waking once with both w1 and w6 when all workers settle.
+        snap_w6_done = copy.deepcopy(base)
+        for p in snap_w6_done["panes"]:
+            if p["pane_id"] == "w6:p2":
+                p["agent_status"] = "done"
+        for a in snap_w6_done["agents"]:
+            if a["pane_id"] == "w6:p2":
+                a["agent_status"] = "done"
+
+        snap_all_done = copy.deepcopy(snap_w6_done)
+        for p in snap_all_done["panes"]:
+            if p["pane_id"] in {"w1:p1", "w1:p4"}:
+                p["agent_status"] = "done"
+        for a in snap_all_done["agents"]:
+            if a["pane_id"] in {"w1:p1", "w1:p4"}:
+                a["agent_status"] = "done"
+        for t in snap_all_done["tabs"]:
+            if t["tab_id"] == "w1:t4":
+                t["agent_status"] = "done"
+
+        class UrgentOnlyClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def snapshot(self) -> dict:
+                self.calls += 1
+                if self.calls == 1:
+                    return base
+                if self.calls == 2:
+                    return snap_w6_done
+                return snap_all_done
+
+            def read_detection(self, _pane_id: str) -> str:
+                return ""
+
+            def subscribe_events(self, _pane_ids, *, deadline: float):
+                yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w6:p2"}}
+                yield {"event": "pane.agent_status_changed", "data": {"pane_id": "w1:p1"}}
+
+        uo_res, _, _ = execute_wait_with_cursor(
+            client=UrgentOnlyClient(),
+            until=("blocked", "done"),
+            workspace=None,
+            workers_only=True,
+            timeout=5.0,
+            verify_busy=False,
+            self_workspace_id="w4",
+            changes_only=True,
+            emit_digest=True,
+            compact=True,
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": f"done:{pid}"},
+            debounce_seconds=0.0,
+            wake_policy="urgent-only",
+        )
+        self.assertEqual(uo_res.reason, "changed")
+        self.assertEqual(sorted(s.workspace_id for s in uo_res.matched), ["w1", "w6"])
+
+        # 4) Rotate stores model and effort in handoff JSON and Markdown.
+        raw_rot = copy.deepcopy(load_fixture())
+        caller = resolve_caller_context(
+            raw_rot,
+            {"HERDR_WORKSPACE_ID": "w2", "HERDR_TAB_ID": "w2:t4", "HERDR_PANE_ID": "w2:p4"},
+        )
+        tabs = parse_workspace_tabs(raw_rot, "w2", self_tab_id="w2:t4", self_pane_id="w2:p4")
+        rot_plan = plan_rotate(
+            caller=caller,
+            tabs=tabs,
+            launcher_name="ay",
+            model="gemini-4-hydrogen-medium",
+            effort="low",
+            now=1000.0,
+        )
+        raw_rot_after = copy.deepcopy(raw_rot)
+        raw_rot_after["panes"].append(
+            {
+                "agent": "agy",
+                "agent_status": "working",
+                "cwd": "/tmp",
+                "foreground_cwd": "/tmp",
+                "focused": False,
+                "pane_id": "w2:p9",
+                "revision": 301,
+                "tab_id": "w2:t4",
+                "workspace_id": "w2",
+            }
+        )
+        raw_rot_after["agents"].append(
+            {
+                "agent": "agy",
+                "agent_status": "working",
+                "cwd": "/tmp",
+                "interactive_ready": True,
+                "name": "cmd-g1",
+                "pane_id": "w2:p9",
+                "revision": 301,
+                "tab_id": "w2:t4",
+                "workspace_id": "w2",
+            }
+        )
+
+        class RotClient:
+            def snapshot(self) -> dict:
+                return raw_rot_after
+
+        saved_rot: list[tuple[dict, str]] = []
+        run_cmds: list[str] = []
+        rot_res = execute_rotate(
+            rot_plan,
+            client=RotClient(),
+            split_pane=lambda *_a, **_kw: {"pane_id": "w2:p9"},
+            run_pane=lambda _pid, cmd: run_cmds.append(cmd),
+            start_agent=lambda *_a, **_kw: {},
+            prompt_fn=lambda *_a, **_kw: {},
+            env={},
+            handoff_json_path="/tmp/w2.json",
+            handoff_md_path="/tmp/w2.md",
+            save_handoff=lambda p, m: saved_rot.append((dict(p), m)),
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Orchestrator │ >"},
+            send_keys=lambda _pid, _keys: {},
+            verify_timeout=0.05,
+            poll_interval=0.01,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(rot_res.model, "gemini-4-hydrogen-medium")
+        self.assertEqual(rot_res.effort, "low")
+        self.assertEqual(run_cmds[0], "ay --model gemini-4-hydrogen-medium --effort low")
+        self.assertEqual(saved_rot[0][0]["model"], "gemini-4-hydrogen-medium")
+        self.assertIn("model=gemini-4-hydrogen-medium effort=low", saved_rot[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()
