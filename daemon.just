@@ -22,7 +22,8 @@ setup:
     mkdir -p "$unit_dir" "$state_home/herdr-commander"
     tmp_unit="$(mktemp "${unit_dir}/.herdr-commander-auto.XXXXXX")"
     trap 'rm -f "${tmp_unit:?}"' EXIT
-    HCMD_BIN="$hcmd_bin" HERDR_SOCKET="$herdr_sock" XDG_STATE_HOME="$state_home" \
+    path_entries="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/usr/bin:/bin"
+    HCMD_BIN="$hcmd_bin" HERDR_SOCKET="$herdr_sock" XDG_STATE_HOME="$state_home" PATH_ENV="$path_entries" \
         python3 -c '
     import os, pathlib, sys
     tpl = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -30,6 +31,7 @@ setup:
         tpl.replace("@HCMD_BIN@", os.environ["HCMD_BIN"])
         .replace("@HERDR_SOCKET@", os.environ["HERDR_SOCKET"])
         .replace("@XDG_STATE_HOME@", os.environ["XDG_STATE_HOME"])
+        .replace("@PATH_ENV@", os.environ["PATH_ENV"])
     )
     pathlib.Path(sys.argv[2]).write_text(out, encoding="utf-8")
     ' "$template" "$tmp_unit"

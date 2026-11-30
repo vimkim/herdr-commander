@@ -77,9 +77,9 @@ from .snapshot import (
     resolve_target,
     strip_ansi,
     strip_tab_decorations,
-    verify_claude_busy,
-    verify_panes_claude_busy,
-    verify_subtabs_claude_busy,
+    verify_agent_busy,
+    verify_panes_agent_busy,
+    verify_subtabs_agent_busy,
 )
 
 _CLAUDE_ENV_VARS = ("CLAUDE_ACCOUNTS_DIR", "CLAUDE_CONFIG_DIR", "XDG_STATE_HOME")
@@ -609,7 +609,7 @@ def plan_ensure(
             )
             if find_result.found:
                 if read_detection is not None:
-                    verified_spaces = verify_claude_busy(
+                    verified_spaces = verify_agent_busy(
                         [m.space for m in find_result.matches], read_detection
                     )
                     updated_matches = tuple(
@@ -1469,9 +1469,9 @@ def execute_wait_with_cursor(
         raw_snap = client.snapshot()
         spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
         if verify_busy:
-            spaces = verify_claude_busy(spaces, client.read_detection)
+            spaces = verify_agent_busy(spaces, client.read_detection)
             if include_subtabs or stop_when_idle:
-                spaces = verify_subtabs_claude_busy(raw_snap, spaces, client.read_detection)
+                spaces = verify_subtabs_agent_busy(raw_snap, spaces, client.read_detection)
         if tracker_items:
             spaces = correlate_work_tracker(spaces, tracker_items)
         watched, matched = match_wait_targets(
@@ -2283,10 +2283,10 @@ def verify_tabs_claude_busy(
     tabs: Sequence[WorkspaceTabInfo],
     read_detection: Callable[[str], str],
 ) -> list[WorkspaceTabInfo]:
-    """Verify Claude background activity on each tab's panes and refresh tab agent_status."""
+    """Verify Claude and `agy` background activity on tabs and refresh `agent_status`."""
     updated: list[WorkspaceTabInfo] = []
     for tab in tabs:
-        verified_panes = tuple(verify_panes_claude_busy(tab.panes, read_detection))
+        verified_panes = tuple(verify_panes_agent_busy(tab.panes, read_detection))
         primary = verified_panes[0] if verified_panes else None
         status = (
             primary.effective_status
@@ -3019,7 +3019,7 @@ def execute_pane_wait(
             else [p for p in tab.panes if not p.is_primary]
         )
         if verify_busy and watched:
-            watched = verify_panes_claude_busy(watched, client.read_detection)
+            watched = verify_panes_agent_busy(watched, client.read_detection)
         matched = [p for p in watched if p.effective_status in until_set]
         return watched, matched
 

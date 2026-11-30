@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
+from .auto_decider import run_auto_decide_cycle
 from .auto_store import (
     AutoStore,
     acquire_daemon_lock,
@@ -23,8 +24,15 @@ from .auto_store import (
     resolve_reports_log_path,
 )
 from .formatters import OutputMode, format_auto_report
-from .herdr_client import HerdrSocketClient, resolve_auto_state_path, resolve_state_dir
+from .herdr_client import (
+    HerdrSocketClient,
+    resolve_auto_audit_path,
+    resolve_auto_state_path,
+    resolve_executable,
+    resolve_state_dir,
+)
 from .models import (
+    DEFAULT_AUTO_DECIDE_INTERVAL,
     DEFAULT_AUTO_REPORT_INTERVAL,
     AutoDoctorCheck,
     AutoDoctorResult,
@@ -37,8 +45,8 @@ from .orchestrate import compact_peek_text
 from .snapshot import (
     parse_snapshot,
     parse_workspace_tabs,
-    verify_claude_busy,
-    verify_subtabs_claude_busy,
+    verify_agent_busy,
+    verify_subtabs_agent_busy,
 )
 
 _BACKOFF_SCHEDULE = (2.0, 5.0, 10.0, 30.0)
@@ -150,8 +158,8 @@ def run_auto_daemon_cycle(
     raw_snap = client.snapshot()
     spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
     if verify_busy:
-        spaces = verify_claude_busy(spaces, client.read_detection)
-        spaces = verify_subtabs_claude_busy(raw_snap, spaces, client.read_detection)
+        spaces = verify_agent_busy(spaces, client.read_detection)
+        spaces = verify_subtabs_agent_busy(raw_snap, spaces, client.read_detection)
     snippets = _fetch_blocked_snippets(raw_snap, spaces, client) if peek_blocked else {}
     rebind = store.sync_live_spaces(
         spaces,
@@ -228,12 +236,43 @@ def run_auto_daemon(
     store = AutoStore(
         resolve_auto_db_path(state_dir),
         legacy_state_path=resolve_auto_state_path(state_dir),
+        audit_jsonl_path=resolve_auto_audit_path(state_dir),
     )
     store.ensure_schema()
     lock_path = resolve_auto_daemon_lock_path(state_dir)
     target_report_path = report_path or resolve_latest_report_path(state_dir)
     log_path = resolve_reports_log_path(state_dir)
-    self_ws = (env or {}).get("HERDR_WORKSPACE_ID") if (env or {}).get("HERDR_ENV") == "1" else None
+    env_map = env or os.environ
+    self_ws = env_map.get("HERDR_WORKSPACE_ID") if env_map.get("HERDR_ENV") == "1" else None
+
+    def _maybe_run_decider() -> None:
+        cfg = store.get_config()
+        if not cfg.auto_decide_enabled:
+            return
+        try:
+            res = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env=env_map,
+                dry_run=False,
+                self_workspace_id=self_ws,
+            )
+            store.record_activity_event(
+                event_type="auto_decide_tick",
+                summary=(
+                    f"Auto-decider tick: {res.candidate_count} candidate(s), "
+                    f"llm_called={res.llm_called}, decisions={len(res.decisions)}"
+                ),
+                source="daemon",
+            )
+        except Exception as exc:
+            err_msg = str(exc)[:220]
+            store.record_activity_event(
+                event_type="auto_decide_error",
+                summary=f"Auto-decider cycle error: {err_msg}",
+                source="daemon",
+            )
 
     stop = stop_event or threading.Event()
     restore_signals = install_stop_signal_handlers(stop.set) if install_signals else (lambda: None)
@@ -261,6 +300,8 @@ def run_auto_daemon(
                     live_ok = True
                 except (CliError, OSError):
                     store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
+                if live_ok:
+                    _maybe_run_decider()
                 emit_periodic_report(
                     store,
                     report_path=target_report_path,
@@ -279,12 +320,20 @@ def run_auto_daemon(
                 cfg = store.get_config()
                 return max(5, cfg.report_interval_seconds or DEFAULT_AUTO_REPORT_INTERVAL)
 
+            def current_decide_interval() -> int:
+                if interval_override is not None:
+                    return interval_override
+                cfg = store.get_config()
+                return max(5, cfg.decide_interval_seconds or DEFAULT_AUTO_DECIDE_INTERVAL)
+
             next_report_mono = time.monotonic() + current_interval()
+            next_decide_mono = time.monotonic() + current_decide_interval()
             last_prune_mono = time.monotonic()
             backoff_idx = 0
 
             while not stop.is_set():
                 interval_sec = current_interval()
+                decide_sec = current_decide_interval()
                 now_mono = time.monotonic()
                 if now_mono - last_prune_mono >= 3600.0:
                     store.prune_old_events()
@@ -301,6 +350,8 @@ def run_auto_daemon(
                     backoff_idx = 0
                 except (CliError, OSError):
                     store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
+                    if time.monotonic() >= next_decide_mono:
+                        next_decide_mono = time.monotonic() + current_decide_interval()
                     if time.monotonic() >= next_report_mono:
                         emit_periodic_report(
                             store,
@@ -318,6 +369,10 @@ def run_auto_daemon(
                     _sleep_interruptible(wait_sec, stop)
                     continue
 
+                if time.monotonic() >= next_decide_mono:
+                    _maybe_run_decider()
+                    next_decide_mono = time.monotonic() + decide_sec
+
                 if time.monotonic() >= next_report_mono:
                     emit_periodic_report(
                         store,
@@ -332,7 +387,7 @@ def run_auto_daemon(
 
                 pane_ids = _collect_live_pane_ids(raw_snap, spaces)
                 known_panes = set(pane_ids)
-                deadline = next_report_mono
+                deadline = min(next_report_mono, next_decide_mono)
                 try:
                     last_sync_mono = 0.0
                     for _ev in client.subscribe_events(
@@ -359,6 +414,21 @@ def run_auto_daemon(
                         if new_panes - known_panes:
                             # Re-subscribe so newly spawned worker panes send agent_status events.
                             break
+                        if time.monotonic() >= next_decide_mono:
+                            _maybe_run_decider()
+                            next_decide_mono = time.monotonic() + current_decide_interval()
+                            if time.monotonic() >= next_report_mono:
+                                emit_periodic_report(
+                                    store,
+                                    report_path=target_report_path,
+                                    log_path=log_path,
+                                    stream=output_stream,
+                                    lock_path=lock_path,
+                                    mark_reported=True,
+                                    live_refreshed=True,
+                                )
+                                next_report_mono = time.monotonic() + current_interval()
+                            break
                         if time.monotonic() >= next_report_mono:
                             emit_periodic_report(
                                 store,
@@ -375,6 +445,10 @@ def run_auto_daemon(
                     store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
                     if not stop.is_set():
                         _sleep_interruptible(1.0, stop)
+
+                if not stop.is_set() and time.monotonic() >= next_decide_mono:
+                    _maybe_run_decider()
+                    next_decide_mono = time.monotonic() + current_decide_interval()
 
                 if not stop.is_set() and time.monotonic() >= next_report_mono:
                     emit_periodic_report(
@@ -541,6 +615,32 @@ def evaluate_auto_doctor(
             required=True,
             detail=hcmd_bin or "not found on PATH",
             remedy=None if hcmd_bin else "Run `just sync` from main checkout.",
+        )
+    )
+
+    # 3b. `ay` and `hermes-notify` binaries (advisory unless auto-decide is used)
+    ay_bin = resolve_executable("ay", env)
+    checks.append(
+        AutoDoctorCheck(
+            name="ay_bin",
+            ok=ay_bin is not None,
+            required=False,
+            detail=ay_bin or "not found on PATH or ~/.local/bin",
+            remedy=None if ay_bin else "Ensure `ay` is installed in ~/.local/bin or PATH.",
+        )
+    )
+    hermes_bin = resolve_executable("hermes-notify", env)
+    checks.append(
+        AutoDoctorCheck(
+            name="hermes_notify_bin",
+            ok=hermes_bin is not None,
+            required=False,
+            detail=hermes_bin or "not found on PATH or ~/.local/bin",
+            remedy=(
+                None
+                if hermes_bin
+                else "Install `hermes-notify` in ~/.local/bin for Discord escalations."
+            ),
         )
     )
 

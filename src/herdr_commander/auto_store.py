@@ -16,8 +16,12 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .models import (
+    DEFAULT_AUTO_DECIDE_INTERVAL,
+    DEFAULT_AUTO_DECIDE_MODEL,
+    DEFAULT_AUTO_MAX_AUTO_ACCEPT,
     DEFAULT_AUTO_MAX_CONSECUTIVE,
     DEFAULT_AUTO_MAX_PR_SYNC,
+    DEFAULT_AUTO_USER_COOLDOWN,
     EXIT_DOMAIN,
     EXIT_USAGE,
     VALID_DECISION_CATEGORIES,
@@ -340,6 +344,52 @@ class AutoStore:
                 """
         )
         with self._write_tx(conn):
+            self._ensure_column_locked(
+                conn, "auto_config", "auto_decide_enabled", "INTEGER NOT NULL DEFAULT 0"
+            )
+            self._ensure_column_locked(
+                conn,
+                "auto_config",
+                "decide_interval_seconds",
+                f"INTEGER NOT NULL DEFAULT {DEFAULT_AUTO_DECIDE_INTERVAL}",
+            )
+            self._ensure_column_locked(
+                conn,
+                "auto_config",
+                "decide_model",
+                f"TEXT NOT NULL DEFAULT '{DEFAULT_AUTO_DECIDE_MODEL}'",
+            )
+            self._ensure_column_locked(
+                conn,
+                "auto_config",
+                "user_cooldown_seconds",
+                f"INTEGER NOT NULL DEFAULT {DEFAULT_AUTO_USER_COOLDOWN}",
+            )
+            self._ensure_column_locked(
+                conn,
+                "auto_config",
+                "max_consecutive_auto_accept",
+                f"INTEGER NOT NULL DEFAULT {DEFAULT_AUTO_MAX_AUTO_ACCEPT}",
+            )
+            self._ensure_column_locked(
+                conn, "auto_config", "notify_enabled", "INTEGER NOT NULL DEFAULT 1"
+            )
+            self._ensure_column_locked(
+                conn, "space_bindings", "paused", "INTEGER NOT NULL DEFAULT 0"
+            )
+            self._ensure_column_locked(
+                conn, "space_bindings", "excluded", "INTEGER NOT NULL DEFAULT 0"
+            )
+            self._ensure_column_locked(conn, "space_bindings", "pause_reason", "TEXT")
+            self._ensure_column_locked(conn, "space_bindings", "last_user_activity_at", "REAL")
+            self._ensure_column_locked(conn, "space_bindings", "last_handled_hash", "TEXT")
+            self._ensure_column_locked(conn, "space_bindings", "last_handled_revision", "INTEGER")
+            self._ensure_column_locked(conn, "space_bindings", "last_handled_action", "TEXT")
+            self._ensure_column_locked(conn, "space_bindings", "last_auto_sent_at", "REAL")
+            self._ensure_column_locked(
+                conn, "space_bindings", "was_focused", "INTEGER NOT NULL DEFAULT 0"
+            )
+
             migrated = conn.execute(
                 "SELECT value FROM meta WHERE key = 'legacy_migrated'"
             ).fetchone()
@@ -348,6 +398,17 @@ class AutoStore:
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_migrated', '1')"
                 )
+
+    @staticmethod
+    def _ensure_column_locked(
+        conn: sqlite3.Connection,
+        table: str,
+        column: str,
+        ddl: str,
+    ) -> None:
+        cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def _migrate_legacy_files_locked(self, conn: sqlite3.Connection) -> None:
         if self.legacy_state_path and self.legacy_state_path.exists():
@@ -628,6 +689,12 @@ class AutoStore:
             rotate_model=row["rotate_model"],
             rotate_effort=row["rotate_effort"],
             updated_at=float(row["updated_at"]),
+            auto_decide_enabled=bool(row["auto_decide_enabled"]),
+            decide_interval_seconds=int(row["decide_interval_seconds"]),
+            decide_model=str(row["decide_model"] or DEFAULT_AUTO_DECIDE_MODEL),
+            user_cooldown_seconds=int(row["user_cooldown_seconds"]),
+            max_consecutive_auto_accept=int(row["max_consecutive_auto_accept"]),
+            notify_enabled=bool(row["notify_enabled"]),
         )
 
     def update_config(
@@ -639,6 +706,12 @@ class AutoStore:
         auto_config_summary: str | None = None,
         rotate_model: str | None = None,
         rotate_effort: str | None = None,
+        auto_decide_enabled: bool | None = None,
+        decide_interval_seconds: int | None = None,
+        decide_model: str | None = None,
+        user_cooldown_seconds: int | None = None,
+        max_consecutive_auto_accept: int | None = None,
+        notify_enabled: bool | None = None,
         now: float | None = None,
     ) -> AutoModeConfig:
         """Atomically update auto-mode configuration in SQLite WAL."""
@@ -647,6 +720,34 @@ class AutoStore:
                 "INVALID_INTERVAL",
                 f"--interval must be a positive integer, got {report_interval_seconds!r}.",
                 "Pass e.g. `--interval 600`.",
+                exit_code=EXIT_USAGE,
+            )
+        if decide_interval_seconds is not None and decide_interval_seconds <= 0:
+            raise CliError(
+                "INVALID_INTERVAL",
+                f"--interval must be a positive integer, got {decide_interval_seconds!r}.",
+                "Pass e.g. `--interval 600`.",
+                exit_code=EXIT_USAGE,
+            )
+        if user_cooldown_seconds is not None and user_cooldown_seconds < 0:
+            raise CliError(
+                "INVALID_COOLDOWN",
+                f"--cooldown must be >= 0 seconds, got {user_cooldown_seconds!r}.",
+                "Pass e.g. `--cooldown 300`.",
+                exit_code=EXIT_USAGE,
+            )
+        if max_consecutive_auto_accept is not None and max_consecutive_auto_accept <= 0:
+            raise CliError(
+                "INVALID_CAP",
+                f"--max-auto-accept must be >= 1, got {max_consecutive_auto_accept!r}.",
+                "Pass e.g. `--max-auto-accept 5`.",
+                exit_code=EXIT_USAGE,
+            )
+        if decide_model is not None and not decide_model.strip():
+            raise CliError(
+                "INVALID_MODEL",
+                "--decide-model cannot be empty.",
+                f"Pass a model slug such as `{DEFAULT_AUTO_DECIDE_MODEL}`.",
                 exit_code=EXIT_USAGE,
             )
         if wake_policy is not None and wake_policy not in VALID_WAKE_POLICIES:
@@ -688,6 +789,34 @@ class AutoStore:
                     if rotate_effort is None
                     else (rotate_effort.strip() or None)
                 )
+                new_decide_enabled = int(
+                    bool(cur["auto_decide_enabled"])
+                    if auto_decide_enabled is None
+                    else auto_decide_enabled
+                )
+                new_decide_interval = (
+                    int(cur["decide_interval_seconds"])
+                    if decide_interval_seconds is None
+                    else int(decide_interval_seconds)
+                )
+                new_decide_model = (
+                    str(cur["decide_model"] or DEFAULT_AUTO_DECIDE_MODEL)
+                    if decide_model is None
+                    else decide_model.strip()
+                )
+                new_cooldown = (
+                    int(cur["user_cooldown_seconds"])
+                    if user_cooldown_seconds is None
+                    else int(user_cooldown_seconds)
+                )
+                new_max_accept = (
+                    int(cur["max_consecutive_auto_accept"])
+                    if max_consecutive_auto_accept is None
+                    else int(max_consecutive_auto_accept)
+                )
+                new_notify = int(
+                    bool(cur["notify_enabled"]) if notify_enabled is None else notify_enabled
+                )
                 conn.execute(
                     """
                     UPDATE auto_config SET
@@ -697,7 +826,13 @@ class AutoStore:
                         auto_config_summary = ?,
                         rotate_model = ?,
                         rotate_effort = ?,
-                        updated_at = ?
+                        updated_at = ?,
+                        auto_decide_enabled = ?,
+                        decide_interval_seconds = ?,
+                        decide_model = ?,
+                        user_cooldown_seconds = ?,
+                        max_consecutive_auto_accept = ?,
+                        notify_enabled = ?
                     WHERE id = 1
                     """,
                     (
@@ -708,6 +843,12 @@ class AutoStore:
                         new_model,
                         new_effort,
                         ts,
+                        new_decide_enabled,
+                        new_decide_interval,
+                        new_decide_model,
+                        new_cooldown,
+                        new_max_accept,
+                        new_notify,
                     ),
                 )
         return self.get_config()
@@ -756,6 +897,24 @@ class AutoStore:
             subtabs_blocked=bool(row["subtabs_blocked"]),
             last_seen_at=float(row["last_seen_at"]),
             updated_at=float(row["updated_at"]),
+            paused=bool(row["paused"]),
+            excluded=bool(row["excluded"]),
+            pause_reason=row["pause_reason"],
+            last_user_activity_at=(
+                float(row["last_user_activity_at"])
+                if row["last_user_activity_at"] is not None
+                else None
+            ),
+            last_handled_hash=row["last_handled_hash"],
+            last_handled_revision=(
+                int(row["last_handled_revision"])
+                if row["last_handled_revision"] is not None
+                else None
+            ),
+            last_handled_action=row["last_handled_action"],
+            last_auto_sent_at=(
+                float(row["last_auto_sent_at"]) if row["last_auto_sent_at"] is not None else None
+            ),
         )
 
     @staticmethod
@@ -1065,6 +1224,25 @@ class AutoStore:
                     f"SELECT * FROM decisions WHERE id IN ({placeholders}) ORDER BY id ASC",
                     resolved_ids,
                 ).fetchall()
+                affected_bkeys = {str(r["binding_key"]) for r in targets if r["binding_key"]}
+                for bkey in affected_bkeys:
+                    remaining_open = conn.execute(
+                        "SELECT 1 FROM decisions WHERE binding_key = ? AND status = 'open' LIMIT 1",
+                        (bkey,),
+                    ).fetchone()
+                    if remaining_open is None:
+                        conn.execute(
+                            """
+                            UPDATE space_bindings SET
+                                paused = 0,
+                                pause_reason = NULL,
+                                updated_at = ?
+                            WHERE binding_key = ?
+                              AND paused = 1
+                              AND pause_reason LIKE 'auto_escalate:%'
+                            """,
+                            (ts, bkey),
+                        )
         return [self._row_to_decision(r) for r in updated_rows]
 
     def sync_live_spaces(
@@ -1090,24 +1268,51 @@ class AutoStore:
             with self._write_tx(conn):
                 existing_rows = conn.execute("SELECT * FROM space_bindings").fetchall()
                 by_bkey = {str(r["binding_key"]): r for r in existing_rows}
-                by_pr = {
-                    str(r["pr_number"]): r
+                by_ws = {
+                    str(r["workspace_id"]): r
                     for r in existing_rows
-                    if r["pr_number"] and str(r["pr_number"]).strip()
+                    if r["workspace_id"] and str(r["workspace_id"]).strip()
                 }
-                by_ticket = {
-                    str(r["ticket"]): r
-                    for r in existing_rows
-                    if r["ticket"] and str(r["ticket"]).strip()
-                }
-                by_cwd = {
-                    str(r["cwd"]): r for r in existing_rows if r["cwd"] and str(r["cwd"]).strip()
-                }
+                by_pr: dict[str, list[sqlite3.Row]] = {}
+                by_ticket: dict[str, list[sqlite3.Row]] = {}
+                by_cwd: dict[str, list[sqlite3.Row]] = {}
+                for r in existing_rows:
+                    if r["pr_number"] and str(r["pr_number"]).strip():
+                        by_pr.setdefault(str(r["pr_number"]), []).append(r)
+                    if r["ticket"] and str(r["ticket"]).strip():
+                        by_ticket.setdefault(str(r["ticket"]), []).append(r)
+                    if r["cwd"] and str(r["cwd"]).strip():
+                        by_cwd.setdefault(str(r["cwd"]), []).append(r)
 
+                live_ws_ids = {s.workspace_id for s in live_spaces}
+
+                def _order_key(sp: SpaceSnapshot) -> tuple[int, int, int, str]:
+                    existing_owner = by_ws.get(sp.workspace_id)
+                    base_k = binding_key_for_space(sp)
+                    owns_exact = existing_owner is not None and str(
+                        existing_owner["binding_key"]
+                    ) in {base_k, f"{base_k}#ws:{sp.workspace_id}"}
+                    has_agent = 0 if (sp.primary_pane and sp.primary_pane.agent_kind) else 1
+                    return (0 if owns_exact else 1, has_agent, sp.number, sp.workspace_id)
+
+                ordered_spaces = sorted(live_spaces, key=_order_key)
+                claimed_bkeys: set[str] = set()
                 matched_prev_keys: set[str] = set()
 
-                for space in live_spaces:
-                    bkey = binding_key_for_space(space)
+                def _can_reuse_prev(row: sqlite3.Row | None, ws_id: str) -> bool:
+                    if row is None:
+                        return False
+                    row_bkey = str(row["binding_key"])
+                    if row_bkey in claimed_bkeys:
+                        return False
+                    row_ws = row["workspace_id"]
+                    if row_ws is not None and str(row_ws) != ws_id and str(row_ws) in live_ws_ids:
+                        return False
+                    return True
+
+                for space in ordered_spaces:
+                    base_bkey = binding_key_for_space(space)
+                    disambig_bkey = f"{base_bkey}#ws:{space.workspace_id}"
                     cwd = _norm_cwd(space.primary_pane.cwd if space.primary_pane else None)
                     pr_num = extract_pr_hint(space.label, cwd)
                     ticket = space.ticket_key.upper() if space.ticket_key else None
@@ -1120,19 +1325,58 @@ class AutoStore:
                     subtabs_working = space.sub_tabs.any_working
                     subtabs_blocked = space.sub_tabs.any_blocked
 
-                    prev = by_bkey.get(bkey)
-                    if prev is None and pr_num and pr_num in by_pr:
-                        prev = by_pr[pr_num]
-                    elif prev is None and ticket and ticket in by_ticket:
-                        prev = by_ticket[ticket]
-                    elif prev is None and cwd and cwd in by_cwd:
-                        prev = by_cwd[cwd]
+                    candidates: list[sqlite3.Row | None] = [
+                        by_bkey.get(base_bkey),
+                        by_bkey.get(disambig_bkey),
+                        by_ws.get(space.workspace_id),
+                    ]
+                    if pr_num:
+                        candidates.extend(by_pr.get(pr_num, ()))
+                    if ticket:
+                        candidates.extend(by_ticket.get(ticket, ()))
+                    if cwd:
+                        candidates.extend(by_cwd.get(cwd, ()))
 
-                    effective_bkey = str(prev["binding_key"]) if prev is not None else bkey
+                    prev: sqlite3.Row | None = None
+                    for cand in candidates:
+                        if _can_reuse_prev(cand, space.workspace_id):
+                            prev = cand
+                            break
+
+                    if prev is not None:
+                        effective_bkey = str(prev["binding_key"])
+                    else:
+                        base_row = by_bkey.get(base_bkey)
+                        base_owner_live = (
+                            base_row is not None
+                            and base_row["workspace_id"] is not None
+                            and str(base_row["workspace_id"]) in live_ws_ids
+                            and str(base_row["workspace_id"]) != space.workspace_id
+                        )
+                        if base_bkey not in claimed_bkeys and not base_owner_live:
+                            effective_bkey = base_bkey
+                        else:
+                            effective_bkey = disambig_bkey
+                            existing_disambig = by_bkey.get(effective_bkey)
+                            if _can_reuse_prev(existing_disambig, space.workspace_id):
+                                prev = existing_disambig
+
+                    claimed_bkeys.add(effective_bkey)
+
+                    user_activity_ts: float | None = None
                     if prev is not None:
                         matched_prev_keys.add(effective_bkey)
                         prev_ws = prev["workspace_id"]
                         prev_att = prev["attention"]
+                        if not bool(prev["was_focused"]) and space.focused:
+                            user_activity_ts = ts
+                        if (
+                            prev_att in {"done", "idle", "blocked", "shell"}
+                            and space.attention == "working"
+                        ):
+                            last_auto = prev["last_auto_sent_at"]
+                            if last_auto is None or (ts - float(last_auto)) > 30.0:
+                                user_activity_ts = ts
                         if prev_ws != space.workspace_id:
                             rebound_count += 1
                             self._rebind_circuit_breaker_locked(
@@ -1238,8 +1482,9 @@ class AutoStore:
                         INSERT INTO space_bindings (
                             binding_key, workspace_id, pane_id, label, cwd, ticket,
                             pr_number, tracker_id, attention, agent_kind, agent_status,
-                            subtabs_working, subtabs_blocked, last_seen_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            subtabs_working, subtabs_blocked, last_seen_at, updated_at,
+                            was_focused, last_user_activity_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(binding_key) DO UPDATE SET
                             workspace_id = excluded.workspace_id,
                             pane_id = excluded.pane_id,
@@ -1254,7 +1499,12 @@ class AutoStore:
                             subtabs_working = excluded.subtabs_working,
                             subtabs_blocked = excluded.subtabs_blocked,
                             last_seen_at = excluded.last_seen_at,
-                            updated_at = excluded.updated_at
+                            updated_at = excluded.updated_at,
+                            was_focused = excluded.was_focused,
+                            last_user_activity_at = COALESCE(
+                                excluded.last_user_activity_at,
+                                space_bindings.last_user_activity_at
+                            )
                         """,
                         (
                             effective_bkey,
@@ -1272,6 +1522,8 @@ class AutoStore:
                             int(subtabs_blocked),
                             ts,
                             ts,
+                            int(space.focused),
+                            user_activity_ts,
                         ),
                     )
 
@@ -1516,7 +1768,7 @@ class AutoStore:
                 for r in conn.execute(
                     "SELECT key, value FROM meta WHERE key IN "
                     "('daemon_pid', 'daemon_heartbeat_at', "
-                    "'daemon_herdr_connected', 'last_report_at')"
+                    "'daemon_herdr_connected', 'last_report_at', 'last_decide_at')"
                 ).fetchall()
             }
         pid_raw = meta.get("daemon_pid", "").strip()
@@ -1533,6 +1785,7 @@ class AutoStore:
 
         hb = float(meta["daemon_heartbeat_at"]) if meta.get("daemon_heartbeat_at") else None
         last_rep = float(meta["last_report_at"]) if meta.get("last_report_at") else None
+        last_dec = float(meta["last_decide_at"]) if meta.get("last_decide_at") else None
         hc_raw = meta.get("daemon_herdr_connected")
         herdr_conn = None if hc_raw is None else (hc_raw == "1")
         return DaemonHealth(
@@ -1543,6 +1796,7 @@ class AutoStore:
             last_report_at=last_rep,
             db_path=str(self.db_path),
             journal_mode=journal_mode,
+            last_decide_at=last_dec,
         )
 
     def build_report(
@@ -1619,6 +1873,7 @@ class AutoStore:
                 last_report_at=ts,
                 db_path=daemon.db_path,
                 journal_mode=daemon.journal_mode,
+                last_decide_at=daemon.last_decide_at,
             )
         return AutoReportResult(
             generated_at=ts,
@@ -1633,6 +1888,299 @@ class AutoStore:
             counts=counts,
             circuit_breaker=cb_state,
         )
+
+    def list_space_bindings(self, *, live_only: bool = False) -> list[SpaceBindingRecord]:
+        """Return stored Space bindings ordered by recency and binding key."""
+        where = "WHERE workspace_id IS NOT NULL" if live_only else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM space_bindings {where} ORDER BY last_seen_at DESC, binding_key ASC"
+            ).fetchall()
+        return [self._row_to_binding(r) for r in rows]
+
+    def get_space_binding_by_ws(self, workspace_id: str) -> SpaceBindingRecord | None:
+        """Return the Space binding currently mapped to `workspace_id`, if any."""
+        clean = workspace_id.strip()
+        if not clean:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM space_bindings WHERE workspace_id = ? LIMIT 1",
+                (clean,),
+            ).fetchone()
+        return self._row_to_binding(row) if row is not None else None
+
+    def get_space_binding(self, binding_key: str) -> SpaceBindingRecord | None:
+        """Return a Space binding by its primary `binding_key`."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM space_bindings WHERE binding_key = ? LIMIT 1",
+                (binding_key,),
+            ).fetchone()
+        return self._row_to_binding(row) if row is not None else None
+
+    def resolve_space_binding(self, selector: str) -> SpaceBindingRecord:
+        """Resolve a Space binding by workspace ID, binding key, label, or ticket."""
+        clean = selector.strip()
+        if not clean:
+            raise CliError(
+                "INVALID_TARGET",
+                "Workspace selector cannot be empty.",
+                "Pass a workspace ID (e.g. w1), binding key, label, or ticket key.",
+                exit_code=EXIT_USAGE,
+            )
+        bindings = self.list_space_bindings(live_only=False)
+        for matcher, err_label in (
+            (lambda b: b.workspace_id == clean, "workspace ID"),
+            (lambda b: b.binding_key == clean, "binding key"),
+            (lambda b: (b.label or "") == clean, "label"),
+            (lambda b: (b.label or "").lower() == clean.lower(), "label"),
+            (lambda b: (b.ticket or "").upper() == clean.upper(), "ticket"),
+        ):
+            matches = [b for b in bindings if matcher(b)]
+            live_matches = [b for b in matches if b.workspace_id is not None]
+            pool = live_matches or matches
+            if len(pool) == 1:
+                return pool[0]
+            if len(pool) > 1:
+                raise CliError(
+                    "SPACE_AMBIGUOUS",
+                    f"Multiple spaces match {err_label} {selector!r}.",
+                    "Pass an exact workspace ID or binding_key instead.",
+                    details={"candidates": [b.binding_key for b in pool]},
+                )
+        raise CliError(
+            "SPACE_NOT_FOUND",
+            f"No tracked space found matching {selector!r}.",
+            "Run `hcmd auto report` or `hcmd status` to inspect active workspace IDs.",
+        )
+
+    def set_space_paused(
+        self,
+        selector: str,
+        *,
+        paused: bool,
+        reason: str | None = None,
+        now: float | None = None,
+        source: str = "cli",
+    ) -> SpaceBindingRecord:
+        """Pause or resume autonomous auto-decider actions for a Space."""
+        ts = time.time() if now is None else now
+        target = self.resolve_space_binding(selector)
+        clean_reason = (reason or ("manual_pause" if paused else "manual_resume")).strip()
+        action = "space_paused" if paused else "space_resumed"
+        ts_iso = datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    """
+                    UPDATE space_bindings SET
+                        paused = ?,
+                        pause_reason = ?,
+                        updated_at = ?
+                    WHERE binding_key = ?
+                    """,
+                    (
+                        1 if paused else 0,
+                        clean_reason if paused else None,
+                        ts,
+                        target.binding_key,
+                    ),
+                )
+                if not paused:
+                    if target.workspace_id:
+                        conn.execute(
+                            """
+                            UPDATE circuit_breaker_spaces SET
+                                consecutive = 0,
+                                tripped = 0,
+                                last_action = 'space_resumed',
+                                last_reason = ?,
+                                last_outcome = 'reset',
+                                updated_at = ?
+                            WHERE workspace_id = ? OR binding_key = ?
+                            """,
+                            (clean_reason, ts, target.workspace_id, target.binding_key),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE circuit_breaker_spaces SET
+                                consecutive = 0,
+                                tripped = 0,
+                                last_action = 'space_resumed',
+                                last_reason = ?,
+                                last_outcome = 'reset',
+                                updated_at = ?
+                            WHERE binding_key = ?
+                            """,
+                            (clean_reason, ts, target.binding_key),
+                        )
+                row = conn.execute(
+                    "SELECT * FROM space_bindings WHERE binding_key = ?",
+                    (target.binding_key,),
+                ).fetchone()
+
+        audit_entry: dict[str, Any] = {
+            "ts": ts_iso,
+            "workspace_id": target.workspace_id,
+            "binding_key": target.binding_key,
+            "action": action,
+            "reason": clean_reason,
+            "outcome": "paused" if paused else "resumed",
+        }
+        self.record_audit_entry(
+            audit_entry,
+            source=source,
+            binding_key=target.binding_key,
+            label=target.label,
+            now=ts,
+        )
+        assert row is not None
+        return self._row_to_binding(row)
+
+    def mark_space_user_activity(self, binding_key: str, ts: float) -> None:
+        """Record recent human input/interaction timestamp for a Space."""
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    """
+                    UPDATE space_bindings SET
+                        last_user_activity_at = ?,
+                        updated_at = ?
+                    WHERE binding_key = ?
+                    """,
+                    (ts, ts, binding_key),
+                )
+
+    def mark_space_auto_sent(self, binding_key: str, ts: float) -> None:
+        """Record timestamp of an autonomous prompt dispatch so daemon ignores self-induced work."""
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    """
+                    UPDATE space_bindings SET
+                        last_auto_sent_at = ?,
+                        updated_at = ?
+                    WHERE binding_key = ?
+                    """,
+                    (ts, ts, binding_key),
+                )
+
+    def mark_space_handled(
+        self,
+        binding_key: str,
+        *,
+        content_hash: str,
+        revision: int | None,
+        action: str,
+        auto_sent_at: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Persist content hash, revision, and action after handling a Space snapshot."""
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    """
+                    UPDATE space_bindings SET
+                        last_handled_hash = ?,
+                        last_handled_revision = ?,
+                        last_handled_action = ?,
+                        last_auto_sent_at = COALESCE(?, last_auto_sent_at),
+                        updated_at = ?
+                    WHERE binding_key = ?
+                    """,
+                    (content_hash, revision, action, auto_sent_at, ts, binding_key),
+                )
+
+    def set_last_decide_meta(self, ts: float, summary: str) -> None:
+        """Record last auto-decider run timestamp and concise summary in meta."""
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_decide_at', ?)",
+                    (str(ts),),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_decide_summary', ?)",
+                    (summary,),
+                )
+
+    def record_audit_entry(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        source: str = "decider",
+        binding_key: str | None = None,
+        label: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Write an audit entry to SQLite `audit_log`, `activity_events`, and `auto-audit.jsonl`."""
+        ts = time.time() if now is None else now
+        payload = dict(entry)
+        if not payload.get("ts"):
+            payload["ts"] = datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+        raw_line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        ws_id = payload.get("workspace_id")
+        ws_str = ws_id if isinstance(ws_id, str) and ws_id else None
+        action = str(payload.get("action") or "")
+        reason = str(payload.get("reason") or "")
+        outcome = str(payload.get("outcome") or "")
+
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    """
+                    INSERT INTO audit_log (
+                        ts, ts_epoch, workspace_id, pr_number, tracker_id,
+                        action, reason, outcome, consecutive, pr_sync_count,
+                        policy, raw_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(payload["ts"]),
+                        ts,
+                        ws_str,
+                        payload.get("pr"),
+                        payload.get("tracker_id"),
+                        action,
+                        reason,
+                        outcome,
+                        payload.get("consecutive"),
+                        payload.get("pr_sync_count"),
+                        payload.get("policy"),
+                        raw_line,
+                    ),
+                )
+                bkey = binding_key
+                lbl = label
+                if (bkey is None or lbl is None) and ws_str:
+                    row = conn.execute(
+                        "SELECT binding_key, label FROM space_bindings "
+                        "WHERE workspace_id = ? LIMIT 1",
+                        (ws_str,),
+                    ).fetchone()
+                    if row is not None:
+                        bkey = bkey or row["binding_key"]
+                        lbl = lbl or row["label"]
+                self._insert_event_locked(
+                    conn,
+                    ts=ts,
+                    binding_key=bkey,
+                    workspace_id=ws_str,
+                    label=lbl,
+                    event_type=f"auto:{action}" if action else "auto:event",
+                    attention=None,
+                    prev_attention=None,
+                    summary=(
+                        f"{action} ({outcome}): {reason}" if reason else f"{action} ({outcome})"
+                    ),
+                    detail=raw_line,
+                    source=source,
+                )
+        self._append_audit_jsonl(payload)
 
     def quick_check(self) -> tuple[bool, str, str]:
         """Run SQLite WAL pragma & `PRAGMA quick_check` diagnostics."""

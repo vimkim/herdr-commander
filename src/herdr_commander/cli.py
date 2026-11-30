@@ -16,6 +16,7 @@ from .auto_daemon import (
     run_auto_daemon_cycle,
     run_auto_dashboard,
 )
+from .auto_decider import run_auto_decide_cycle
 from .auto_store import (
     AutoStore,
     resolve_auto_daemon_lock_path,
@@ -27,6 +28,7 @@ from .formatters import (
     OutputMode,
     format_auto_check,
     format_auto_config,
+    format_auto_decide,
     format_auto_decision,
     format_auto_decision_list,
     format_auto_doctor,
@@ -47,6 +49,7 @@ from .formatters import (
     format_rotate,
     format_self_context,
     format_send,
+    format_space_pause,
     format_status,
     format_tab_close,
     format_tab_list,
@@ -164,8 +167,8 @@ from .snapshot import (
     resolve_peek_target,
     resolve_tab_target,
     resolve_target,
-    verify_claude_busy,
-    verify_panes_claude_busy,
+    verify_agent_busy,
+    verify_panes_agent_busy,
 )
 
 _EPILOG = """
@@ -1339,8 +1342,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto_enable.add_argument(
         "--interval",
         type=int,
-        default=DEFAULT_AUTO_REPORT_INTERVAL,
-        help=f"Summary report interval in seconds (default: {DEFAULT_AUTO_REPORT_INTERVAL})",
+        default=None,
+        help=(
+            f"Summary report & auto-decide interval in seconds "
+            f"(default: {DEFAULT_AUTO_REPORT_INTERVAL})"
+        ),
     )
     p_auto_enable.add_argument(
         "--wake-policy",
@@ -1364,11 +1370,90 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Preferred Commander rotation effort level",
     )
+    p_auto_enable.add_argument(
+        "--decide",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable the 10-minute 1-shot daemon auto-decider",
+    )
+    p_auto_enable.add_argument(
+        "--cooldown",
+        type=int,
+        default=None,
+        help="User input cooldown in seconds before auto-deciding a Space (default: 300)",
+    )
+    p_auto_enable.add_argument(
+        "--decide-model",
+        default=None,
+        help="Model slug for 1-shot `ay --print` decider (default: gemini-4-hydrogen-medium)",
+    )
+    p_auto_enable.add_argument(
+        "--max-auto-accept",
+        type=int,
+        default=None,
+        help="Maximum consecutive autonomous sends per Space before pausing (default: 5)",
+    )
+    p_auto_enable.add_argument(
+        "--notify",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable `hermes-notify` push alerts on escalations",
+    )
 
-    auto_sub.add_parser(
+    p_auto_disable = auto_sub.add_parser(
         "disable",
         parents=[common],
-        help="Disable autonomous mode flag in WAL SQLite (preserves pending decisions)",
+        help="Disable autonomous mode flags in WAL SQLite (preserves pending decisions)",
+    )
+    p_auto_disable.add_argument(
+        "--decide-only",
+        action="store_true",
+        help="Disable only auto_decide_enabled while leaving watch/report mode enabled",
+    )
+
+    p_auto_decide = auto_sub.add_parser(
+        "decide",
+        parents=[common],
+        help="Run the 1-shot stateless auto-decider once (or preview with --dry-run)",
+    )
+    p_auto_decide.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview 0-token pre-filters, LLM decisions, and hard stops without dispatching",
+    )
+    p_auto_decide.add_argument(
+        "--workspace",
+        default=None,
+        help="Filter triage to a single workspace ID, label, or ticket",
+    )
+    p_auto_decide.add_argument(
+        "--model",
+        default=None,
+        help="Override 1-shot decider model slug",
+    )
+
+    p_auto_pause = auto_sub.add_parser(
+        "pause",
+        parents=[common],
+        help="Pause autonomous auto-decider actions for a Space",
+    )
+    p_auto_pause.add_argument("workspace", help="Workspace ID, binding key, label, or ticket")
+    p_auto_pause.add_argument(
+        "--reason",
+        default="manual_pause",
+        help="Optional reason stored with the pause state (default: manual_pause)",
+    )
+
+    p_auto_resume = auto_sub.add_parser(
+        "resume",
+        parents=[common],
+        help="Resume autonomous auto-decider actions for a paused Space and reset its breaker",
+    )
+    p_auto_resume.add_argument("workspace", help="Workspace ID, binding key, label, or ticket")
+    p_auto_resume.add_argument(
+        "--reason",
+        default="manual_resume",
+        help="Optional audit reason (default: manual_resume)",
     )
 
     p_auto_decision = auto_sub.add_parser(
@@ -1695,7 +1780,7 @@ def _dispatch(
         fields = parse_fields(ns.fields)
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
         if ns.verify_busy:
-            spaces = verify_claude_busy(spaces, client.read_detection)
+            spaces = verify_agent_busy(spaces, client.read_detection)
         warnings: list[str] = []
         if ns.with_tracker:
             items, warn = fetch_work_tracker_items()
@@ -1739,7 +1824,7 @@ def _dispatch(
         if result.matches:
             matched_spaces = [m.space for m in result.matches]
             if ns.verify_busy:
-                matched_spaces = verify_claude_busy(matched_spaces, client.read_detection)
+                matched_spaces = verify_agent_busy(matched_spaces, client.read_detection)
             if ns.with_tracker:
                 items, warn = fetch_work_tracker_items()
                 if warn:
@@ -1848,7 +1933,7 @@ def _dispatch(
 
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
         if ns.verify_busy:
-            spaces = verify_claude_busy(spaces, client.read_detection)
+            spaces = verify_agent_busy(spaces, client.read_detection)
         if ns.with_tracker:
             items, warn = fetch_work_tracker_items()
             if warn:
@@ -1906,8 +1991,12 @@ def _dispatch(
             tab_selector=ns.tab,
             pane_selector=ns.pane,
         )
-        if ns.verify_busy and pane.agent_kind == "claude" and pane.raw_status in {"idle", "done"}:
-            pane = verify_panes_claude_busy([pane], client.read_detection)[0]
+        if (
+            ns.verify_busy
+            and pane.agent_kind in {"claude", "agy"}
+            and pane.raw_status in {"idle", "done"}
+        ):
+            pane = verify_panes_agent_busy([pane], client.read_detection)[0]
         read = client.read_pane(
             pane.pane_id,
             has_agent=pane.agent_kind is not None,
@@ -2183,8 +2272,8 @@ def _dispatch(
         raw_prompt = _read_prompt_arg(ns.prompt, sys.stdin.isatty())
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
         space = resolve_target(spaces, ns.target)
-        if space.primary_pane and space.primary_pane.agent_kind == "claude":
-            verified = verify_claude_busy([space], client.read_detection)
+        if space.primary_pane and space.primary_pane.agent_kind in {"claude", "agy"}:
+            verified = verify_agent_busy([space], client.read_detection)
             space = verified[0]
 
         auto_store = None
@@ -2826,7 +2915,7 @@ def _dispatch_pane(
     if sub == "list":
         panes = list(tab.panes)
         if ns.verify_busy:
-            panes = verify_panes_claude_busy(panes, client.read_detection)
+            panes = verify_panes_agent_busy(panes, client.read_detection)
         return format_pane_list(caller, tab, panes, mode)
 
     if sub == "spawn":
@@ -2928,8 +3017,8 @@ def _dispatch_pane(
             )
         prompt = _read_prompt_arg(ns.prompt, sys.stdin.isatty())
         pane = resolve_pane_target(tab.panes, ns.target)
-        if pane.agent_kind == "claude":
-            pane = verify_panes_claude_busy([pane], client.read_detection)[0]
+        if pane.agent_kind in {"claude", "agy"}:
+            pane = verify_panes_agent_busy([pane], client.read_detection)[0]
         result = execute_pane_send(
             caller=caller,
             pane=pane,
@@ -3113,12 +3202,55 @@ def _dispatch_auto(
             auto_config_summary=ns.auto_config,
             rotate_model=ns.model,
             rotate_effort=ns.effort,
+            auto_decide_enabled=ns.decide,
+            decide_interval_seconds=ns.interval,
+            decide_model=ns.decide_model,
+            user_cooldown_seconds=ns.cooldown,
+            max_consecutive_auto_accept=ns.max_auto_accept,
+            notify_enabled=ns.notify,
         )
         return format_auto_config(cfg, mode), EXIT_OK
 
     if sub == "disable":
-        cfg = store.update_config(enabled=False)
+        if ns.decide_only:
+            cfg = store.update_config(auto_decide_enabled=False)
+        else:
+            cfg = store.update_config(enabled=False, auto_decide_enabled=False)
         return format_auto_config(cfg, mode), EXIT_OK
+
+    if sub == "decide":
+        sock_path = resolve_daemon_socket_path(getattr(ns, "socket", None), env)
+        self_ws = env.get("HERDR_WORKSPACE_ID") if env.get("HERDR_ENV") == "1" else None
+        client = HerdrSocketClient(sock_path)
+        res = run_auto_decide_cycle(
+            store=store,
+            client=client,
+            state_dir=state_dir,
+            env=env,
+            dry_run=bool(ns.dry_run),
+            workspace_filter=ns.workspace,
+            model_override=ns.model,
+            self_workspace_id=self_ws,
+        )
+        return format_auto_decide(res, mode), EXIT_OK
+
+    if sub == "pause":
+        binding = store.set_space_paused(
+            ns.workspace,
+            paused=True,
+            reason=ns.reason,
+            source="cli",
+        )
+        return format_space_pause(binding, mode, action="paused"), EXIT_OK
+
+    if sub == "resume":
+        binding = store.set_space_paused(
+            ns.workspace,
+            paused=False,
+            reason=ns.reason,
+            source="cli",
+        )
+        return format_space_pause(binding, mode, action="resumed"), EXIT_OK
 
     if sub == "decision":
         dsub = ns.decision_command

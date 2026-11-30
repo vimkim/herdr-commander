@@ -533,6 +533,16 @@ def create_workspace_cwd(label: str, cwd: str, *, timeout: float = 15.0) -> dict
         ) from exc
 
 
+def workspace_close(workspace_id: str, *, timeout: float = 15.0) -> None:
+    """Close a Herdr workspace via `herdr workspace close`."""
+    _run_subprocess(
+        ["herdr", "workspace", "close", workspace_id],
+        timeout=timeout,
+        error_code="WORKSPACE_CLOSE_FAILED",
+        fix=f"Verify workspace {workspace_id} exists with `hcmd status`.",
+    )
+
+
 def create_workspace_cubrid_ticket(
     ticket: str,
     *,
@@ -879,6 +889,189 @@ def fetch_work_tracker_items(timeout: float = 5.0) -> tuple[list[dict[str, Any]]
 def workspace_env_overrides() -> dict[str, str]:
     """Return current process environment dictionary."""
     return dict(os.environ)
+
+
+def resolve_executable(
+    name: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: Path | None = None,
+) -> str | None:
+    """Resolve an executable on PATH, falling back to `~/.local/bin/<name>`."""
+    search_path = (env or os.environ).get("PATH")
+    found = shutil.which(name, path=search_path)
+    if found:
+        return found
+    home = home_dir or Path.home()
+    candidate = home / ".local" / "bin" / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _parse_last_json_object(raw_text: str) -> dict[str, Any] | None:
+    stripped = raw_text.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    for line in reversed(stripped.splitlines()):
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            continue
+    return None
+
+
+def invoke_ay_decider(
+    *,
+    prompt: str,
+    schema_path: Path,
+    model: str,
+    cwd: Path,
+    timeout_seconds: int = 120,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Invoke stateless 1-shot `ay --print` with JSON schema enforcement."""
+    ay_bin = resolve_executable("ay", env)
+    if not ay_bin:
+        raise CliError(
+            "DEPENDENCY_MISSING",
+            "Required executable 'ay' was not found on PATH or ~/.local/bin.",
+            "Install `ay` (or ensure ~/.local/bin is in PATH) and retry.",
+            exit_code=EXIT_CONFIG,
+        )
+    args = [
+        ay_bin,
+        "--model",
+        model,
+        "--output-format",
+        "json",
+        "--json-schema",
+        str(schema_path.resolve()),
+        "--disable-slash-commands",
+        "--print-timeout",
+        f"{int(timeout_seconds)}s",
+        f"--print={prompt}",
+    ]
+    run_env = dict(env or os.environ)
+    try:
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            cwd=str(cwd.resolve()),
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_seconds) + 15.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CliError(
+            "DECIDER_LLM_TIMEOUT",
+            f"`ay --print` timed out after {timeout_seconds}s.",
+            "Retry or increase timeout; verify `ay` quota and connectivity.",
+            exit_code=EXIT_TEMP,
+            transient=True,
+        ) from exc
+    except OSError as exc:
+        raise CliError(
+            "DECIDER_LLM_FAILED",
+            f"Failed to execute `ay`: {exc}",
+            "Verify `ay` binary permissions and retry.",
+            exit_code=EXIT_DOMAIN,
+        ) from exc
+
+    parsed = _parse_last_json_object(proc.stdout)
+    if proc.returncode != 0:
+        detail = (
+            (parsed.get("error") if isinstance(parsed, dict) else None)
+            or proc.stderr.strip()
+            or proc.stdout.strip()
+            or f"exit code {proc.returncode}"
+        )
+        raise CliError(
+            "DECIDER_LLM_FAILED",
+            f"`ay --print` failed: {detail}",
+            "Inspect `ay` status/quota and retry.",
+            exit_code=EXIT_TEMP if proc.returncode != 2 else EXIT_DOMAIN,
+            transient=proc.returncode != 2,
+        )
+    if parsed is None:
+        raise CliError(
+            "DECIDER_LLM_INVALID_JSON",
+            "`ay --print --output-format json` returned non-JSON output.",
+            "Inspect `ay` output and retry.",
+            exit_code=EXIT_DOMAIN,
+        )
+    return parsed
+
+
+def notify_hermes(
+    *,
+    dedupe_key: str,
+    kind: str,
+    title: str,
+    summary: str,
+    question: str,
+    pr_number: str | None = None,
+    ticket: str | None = None,
+    timeout: float = 20.0,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Best-effort push notification via `hermes-notify enqueue --flush --json`."""
+    hermes_bin = resolve_executable("hermes-notify", env)
+    if not hermes_bin:
+        return {"ok": False, "status": "missing_binary"}
+
+    args = [
+        hermes_bin,
+        "enqueue",
+        "--dedupe-key",
+        dedupe_key,
+        "--kind",
+        kind,
+        "--title",
+        title,
+        "--summary",
+        summary,
+        "--question",
+        question,
+    ]
+    if pr_number:
+        args.extend(["--pr", str(pr_number)])
+    if ticket:
+        args.extend(["--ticket", str(ticket)])
+    args.extend(["--flush", "--json"])
+
+    try:
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            env=dict(env or os.environ),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "status": "error", "detail": str(exc)}
+
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        return {"ok": False, "status": "error", "detail": detail[:240]}
+
+    parsed = _parse_last_json_object(proc.stdout)
+    return {"ok": True, "status": "sent", "response": parsed}
 
 
 def _canonical_trust_paths(cwd: str) -> list[str]:

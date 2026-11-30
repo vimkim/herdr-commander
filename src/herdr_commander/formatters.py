@@ -13,6 +13,7 @@ from .models import (
     EXIT_USAGE,
     SCHEMA_VERSION,
     AutoCheckResult,
+    AutoDecideResult,
     AutoDoctorResult,
     AutoModeConfig,
     AutoRecordResult,
@@ -34,6 +35,7 @@ from .models import (
     RotateResult,
     SelfContextResult,
     SendResult,
+    SpaceBindingRecord,
     SpaceSnapshot,
     TabCloseResult,
     TabSpawnResult,
@@ -1024,7 +1026,11 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
     if result.config is not None:
         cfg = result.config
         lines.append(
-            f"Auto mode: enabled={cfg.enabled}, interval={cfg.report_interval_seconds}s, "
+            f"Auto mode: enabled={cfg.enabled}, decide={cfg.auto_decide_enabled}, "
+            f"interval={cfg.report_interval_seconds}s, "
+            f"decide_interval={cfg.decide_interval_seconds}s, "
+            f"decide_model={cfg.decide_model}, cooldown={cfg.user_cooldown_seconds}s, "
+            f"max_auto_accept={cfg.max_consecutive_auto_accept}, notify={cfg.notify_enabled}, "
             f"wake_policy={cfg.wake_policy}"
             + (f", rotate_model={cfg.rotate_model}" if cfg.rotate_model else "")
             + (f", rotate_effort={cfg.rotate_effort}" if cfg.rotate_effort else "")
@@ -1036,7 +1042,8 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
             f"Daemon: {'running' if d.running else 'stopped'}"
             + (f" (pid={d.pid})" if d.pid else "")
             + f", wal={d.journal_mode}, herdr={herdr_str}, "
-            + f"last_report={format_epoch_hm(d.last_report_at)}"
+            + f"last_report={format_epoch_hm(d.last_report_at)}, "
+            + f"last_decide={format_epoch_hm(d.last_decide_at)}"
         )
     lines.append(f"Open decisions ({len(result.open_decisions)}):")
     if result.open_decisions:
@@ -1155,7 +1162,13 @@ def format_auto_config(config: AutoModeConfig, mode: OutputMode) -> str:
         return "\t".join(
             (
                 "enabled" if config.enabled else "disabled",
+                "decide:on" if config.auto_decide_enabled else "decide:off",
                 str(config.report_interval_seconds),
+                str(config.decide_interval_seconds),
+                config.decide_model,
+                str(config.user_cooldown_seconds),
+                str(config.max_consecutive_auto_accept),
+                "notify:on" if config.notify_enabled else "notify:off",
                 config.wake_policy,
                 config.rotate_model or "-",
                 config.rotate_effort or "-",
@@ -1163,7 +1176,13 @@ def format_auto_config(config: AutoModeConfig, mode: OutputMode) -> str:
         )
     parts = [
         f"Auto mode {'enabled' if config.enabled else 'disabled'}",
+        f"decide={'on' if config.auto_decide_enabled else 'off'}",
         f"interval={config.report_interval_seconds}s",
+        f"decide_interval={config.decide_interval_seconds}s",
+        f"decide_model={config.decide_model}",
+        f"cooldown={config.user_cooldown_seconds}s",
+        f"max_auto_accept={config.max_consecutive_auto_accept}",
+        f"notify={'on' if config.notify_enabled else 'off'}",
         f"wake_policy={config.wake_policy}",
     ]
     if config.rotate_model:
@@ -1344,6 +1363,8 @@ def format_auto_report(result: AutoReportResult, mode: OutputMode) -> str:
                 tags.append("subtabs:working")
             if sp.subtabs_blocked:
                 tags.append("subtabs:blocked")
+            if sp.paused:
+                tags.append(f"paused:{sp.pause_reason or 'yes'}")
             tag_str = f" ({', '.join(tags)})" if tags else ""
             lines.append(
                 f"- {sp.workspace_id} [{sp.attention or 'unknown'}] {sp.label or '-'}{tag_str}"
@@ -1370,6 +1391,95 @@ def format_auto_report(result: AutoReportResult, mode: OutputMode) -> str:
             ]
         )
     return "\n".join(lines)
+
+
+def format_auto_decide(result: AutoDecideResult, mode: OutputMode) -> str:
+    """Render `hcmd auto decide` result in json, plain, or human format."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        rows = [
+            "\t".join(
+                (
+                    "decision",
+                    d.workspace_id,
+                    d.action,
+                    d.outcome,
+                    d.enforced_override or "-",
+                    d.summary,
+                )
+            )
+            for d in result.decisions
+        ]
+        for s in result.skipped:
+            rows.append(
+                "\t".join(
+                    (
+                        "skip",
+                        s.workspace_id,
+                        s.reason,
+                        s.detail or "-",
+                        "-",
+                        s.label,
+                    )
+                )
+            )
+        return "\n".join(rows)
+
+    prefix = "[dry-run] " if result.dry_run else ""
+    lines = [
+        f"{prefix}Auto-Decider @ {format_epoch_hm(result.triggered_at)} "
+        f"(model={result.model}, live={result.total_live_spaces}, "
+        f"candidates={result.candidate_count}, llm_called={result.llm_called})"
+    ]
+    if result.batch_path:
+        lines.append(f"Batch: {result.batch_path}")
+    if result.decisions:
+        lines.append(f"Decisions ({len(result.decisions)}):")
+        for d in result.decisions:
+            ov = f" [override={d.enforced_override}]" if d.enforced_override else ""
+            lines.append(
+                f"  {d.workspace_id} ({d.label}): {d.action} [{d.outcome}]{ov} — {d.summary}"
+            )
+            if d.reply_prompt:
+                lines.append(f"    reply: {d.reply_prompt}")
+            if d.question:
+                lines.append(f"    question: {d.question}")
+    else:
+        lines.append("Decisions (0): no eligible candidates (0 LLM calls).")
+    if result.skipped:
+        lines.append(f"Skipped ({len(result.skipped)}):")
+        for s in result.skipped:
+            det = f" ({s.detail})" if s.detail else ""
+            lines.append(f"  {s.workspace_id} ({s.label}): {s.reason}{det}")
+    return "\n".join(lines)
+
+
+def format_space_pause(
+    binding: SpaceBindingRecord,
+    mode: OutputMode,
+    *,
+    action: str,
+) -> str:
+    """Render `hcmd auto pause` / `hcmd auto resume` result."""
+    if mode.fmt == "json":
+        return format_json_success({"action": action, "space": binding.to_dict()})
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                action,
+                binding.workspace_id or "-",
+                binding.binding_key,
+                "paused" if binding.paused else "active",
+                binding.pause_reason or "-",
+                binding.label or "-",
+            )
+        )
+    state_label = f"paused ({binding.pause_reason})" if binding.paused else "active"
+    return (
+        f"Space {binding.workspace_id or binding.binding_key} "
+        f"({binding.label or '-'}) -> {state_label}"
+    )
 
 
 def format_auto_doctor(result: AutoDoctorResult, mode: OutputMode) -> str:

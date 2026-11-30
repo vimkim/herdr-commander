@@ -137,3 +137,22 @@ When `data.self_context.should_rotate == true` (or `data.should_rotate == true` 
   - Persist human choices: `hcmd auto decision add "<summary>" --workspace <ws> --recommendation "..."`
   - Inspect / resolve choices: `hcmd auto decision list` / `hcmd auto decision resolve <id> --note "..."`
 - **Zero fluff between cycles**: On routine allowlisted cycles or silent `timeout` re-arms, issue the next tool call directly without verbose status prose; emit full Korean summaries only when surfacing human decisions or on `no_active_work`.
+
+## 7. Daemon-First 10-Minute 1-Shot Auto-Decider (`hcmd auto decide`)
+
+For unattended monitoring without keeping a live Commander session open, `hcmd auto daemon` can optionally run a stateless 1-shot `ay --print` decider every 10 minutes (`auto_decide_enabled = 1`):
+
+- **Enable / Disable**:
+  - `hcmd auto enable --decide --interval 600 --cooldown 300 --decide-model gemini-4-hydrogen-medium --max-auto-accept 5 --notify`
+  - `hcmd auto disable --decide-only` (turns off autonomous LLM triage while keeping 0-token reporting)
+  - `hcmd auto pause <ws>` / `hcmd auto resume <ws>` (pauses or resumes a Space and resets its breaker)
+  - `hcmd auto decide --dry-run [--workspace <ws>] --json` (read-only preview of pre-filters, LLM decisions, and hard stops)
+- **0-Token Pre-Filters (before any LLM call)**:
+  - `verify_agent_busy` (`verify_claude_busy` + `verify_agy_busy`) skips active background commands (`busy_bg`).
+  - **5-minute (300s) User Input Cooldown & Prompt Buffer Guard**: skips Spaces with unsent draft text (`❯ ...` / `> ...`) or recent manual user focus/input within `--cooldown` seconds.
+  - **Content-Hash Dedupe**: normalizes the trailing ~40 pane lines (stripping ANSI/statuslines) and skips unchanged hashes (`0` LLM tokens when 0 candidates qualify).
+- **Policy (A-Option + `/close-gate` + Deterministic Python Hard Stops)**:
+  - **Hard Stop 1 — `cubrid pr merge`**: NEVER autonomously approve or send `gh pr merge`, `/cubrid-pr-merge`, or PR merge approvals (`escalate_merge`).
+  - **Hard Stop 2 — `/close-gate` before workspace close**: NEVER close a workspace unless `/close-gate` passed with zero `HOLD` items (`request_close_gate` -> `/close-gate` first; `close_workspace` only after verified pass).
+  - **All other clear recommendations**: `accept_recommended` (PR body updates, ready-for-review, reviewers, JIRA updates, tests, local edits), re-verifying live pane state and circuit breaker immediately before dispatch.
+  - **Push Alerts (`hermes-notify`)**: `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist a sticky decision in `auto.db`, pause the Space, and best-effort enqueue a Discord alert via `hermes-notify enqueue --flush --json`.

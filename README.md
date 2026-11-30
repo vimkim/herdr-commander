@@ -268,8 +268,9 @@ Business logic stays pure and testable in the Python ≥3.11 standard library, w
 | --- | --- |
 | [`src/herdr_commander/models.py`](src/herdr_commander/models.py) | Domain dataclasses, attention order, exit codes, and `CliError` |
 | [`src/herdr_commander/herdr_client.py`](src/herdr_commander/herdr_client.py) | Unix socket RPC/event client and subprocess adapters (`herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`) |
-| [`src/herdr_commander/auto_store.py`](src/herdr_commander/auto_store.py) | Zero-dependency WAL-mode SQLite store (`auto.db`), natural-key reboot rebinding, sticky pending decisions, audit log, and circuit breaker |
-| [`src/herdr_commander/auto_daemon.py`](src/herdr_commander/auto_daemon.py) | Zero-token event watcher daemon, 10-minute summary reporter, `--launcher shell` dashboard, and prerequisite doctor |
+| [`src/herdr_commander/auto_store.py`](src/herdr_commander/auto_store.py) | Zero-dependency WAL-mode SQLite store (`auto.db`), natural-key reboot rebinding, pause/cooldown tracking, sticky pending decisions, audit log, and circuit breaker |
+| [`src/herdr_commander/auto_decider.py`](src/herdr_commander/auto_decider.py) | Stateless 1-shot 10-minute `ay --print` auto-decider, 0-token pre-filters, deterministic Python hard stops (`cubrid pr merge` & `/close-gate`), and `hermes-notify` escalations |
+| [`src/herdr_commander/auto_daemon.py`](src/herdr_commander/auto_daemon.py) | Zero-token event watcher daemon, 10-minute summary reporter, scheduled 1-shot auto-decider trigger, `--launcher shell` dashboard, and prerequisite doctor |
 | [`src/herdr_commander/snapshot.py`](src/herdr_commander/snapshot.py) | Pure snapshot parsing, `tabs[0]` / `panes[0]` resolution, role checks, sub-tab rollup, Claude `busy_bg` classification, `work-tracker` correlation |
 | [`src/herdr_commander/orchestrate.py`](src/herdr_commander/orchestrate.py) | Pure planning and execution for `ensure`, `send`, `wait`, `tab`, and `pane` |
 | [`src/herdr_commander/formatters.py`](src/herdr_commander/formatters.py) | Output mode detection and `human`, `plain`, and `json` renderers |
@@ -303,7 +304,16 @@ hcmd auto decision add "Approve PR #1234 rebase?" --workspace w1 --recommendatio
 hcmd auto decision list
 hcmd auto decision resolve 1 --note "approved"
 hcmd tab spawn --launcher shell --cmd "hcmd auto dashboard --interval 600"
+
+# Opt-in 10-minute 1-shot daemon auto-decider (A-policy + /close-gate + hermes-notify)
+hcmd auto decide --dry-run --json
+hcmd auto enable --decide --interval 600 --cooldown 300 --decide-model gemini-4-hydrogen-medium --max-auto-accept 5 --notify
+hcmd auto pause w1
+hcmd auto resume w1
+hcmd auto disable --decide-only
 ```
+
+When `auto_decide_enabled` is enabled (`hcmd auto enable --decide`), `hcmd auto daemon` runs 0-token pre-filters (`verify_agent_busy` for Claude and `agy`, 300s user input cooldown + non-empty prompt box guard, paused/excluded/circuit-breaker checks, and normalized 40-line content-hash dedupe) every 10 minutes and invokes stateless 1-shot `ay --print --output-format json --json-schema ...` only when >= 1 candidate Space qualifies. Post-LLM Python hard stops deterministically block `cubrid pr merge` (`escalate_merge`) and enforce `/close-gate` zero-`HOLD` verification before closing any workspace, while `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist sticky decisions in `auto.db`, pause the Space, and enqueue best-effort `hermes-notify` alerts.
 
 Reboot autostart requires user lingering (`loginctl enable-linger "$USER"`, checked by `just daemon::doctor`) and Herdr running on its user socket (daemon reconnects automatically with backoff if Herdr starts later).
 

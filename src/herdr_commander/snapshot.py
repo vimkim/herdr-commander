@@ -47,6 +47,33 @@ _LIVE_ACTIVITY = re.compile(
 )
 _FOOTER_CONTROL = re.compile(r"^\s*(?:⏵⏵|▶▶|⏸|⏵|▶)\s+")
 
+# Antigravity (`agy`) detection-buffer classifier & prompt box patterns.
+_AGY_PROMPT = re.compile(r"^\s*>")
+_AGY_BG_RUNNING = re.compile(
+    r"^\s*[●•]\s*\[\d{1,2}:\d{2}(?::\d{2})?\].*\brunning\b",
+    re.IGNORECASE,
+)
+_AGY_BG_BADGE = re.compile(r"\b[1-9]\d*bg\b", re.IGNORECASE)
+_AGY_RUNNING_CMD = re.compile(
+    r"^\s*[●•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✻✽✶✳✢✣]?\s*Running\s+command(?:\.\.\.|…)?\b",
+    re.IGNORECASE,
+)
+_AGY_BG_TASKS = re.compile(
+    r"\b[1-9]\d*\s+background\s+(?:commands?|tasks?|shells?|agents?)\b",
+    re.IGNORECASE,
+)
+_AGY_SPINNER = re.compile(r"^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S+")
+
+_PROMPT_PLACEHOLDERS = frozenset(
+    {
+        "",
+        "type a message...",
+        "type your message...",
+        "ask anything...",
+    }
+)
+_MENU_OPTION_LINE_RE = re.compile(r"^\s*❯\s+\d+\.\s+")
+
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CTX_PERCENT_RE = re.compile(
     r"\b(?:ctx|context(?:\s+window)?)(?:\s*[:=]|\s+(?:[^\d\s%a-zA-Z]+\s*)?)\s*(\d{1,3})\s*%",
@@ -392,6 +419,150 @@ def verify_claude_busy(
                 continue
         updated.append(space)
     return updated
+
+
+def classify_agy_detection(text: str) -> str:
+    """Classify an `agy` detection snapshot as agy_busy, eligible, or unverified."""
+    lines = strip_ansi(text).splitlines()
+    box: tuple[int, int] | None = None
+    for end in range(len(lines) - 1, -1, -1):
+        if _RULE.match(lines[end]):
+            for start in range(end - 1, -1, -1):
+                if _RULE.match(lines[start]):
+                    if any(_AGY_PROMPT.match(line) for line in lines[start + 1 : end]):
+                        box = (start, end)
+                    break
+            break
+
+    if box is not None:
+        start, end = box
+        recent_above = [line for line in lines[:start] if line.strip()][-12:]
+        footer = lines[end + 1 :]
+    else:
+        recent_above = [line for line in lines if line.strip()][-20:]
+        footer = []
+
+    search_window = [*recent_above, *footer]
+    for line in search_window:
+        if (
+            _AGY_BG_RUNNING.search(line)
+            or _AGY_RUNNING_CMD.search(line)
+            or _AGY_BG_BADGE.search(line)
+            or _AGY_BG_TASKS.search(line)
+        ):
+            return "agy_busy"
+    for line in [*recent_above[-3:], *footer]:
+        if _AGY_SPINNER.match(line):
+            return "agy_busy"
+    return "eligible" if box is not None else "unverified"
+
+
+def verify_agy_busy(
+    spaces: Sequence[SpaceSnapshot],
+    read_detection: Callable[[str], str],
+) -> list[SpaceSnapshot]:
+    """Promote idle/done `agy` primary panes with active background commands to busy_bg."""
+    updated: list[SpaceSnapshot] = []
+    for space in spaces:
+        pane = space.primary_pane
+        if (
+            pane is not None
+            and pane.agent_kind == "agy"
+            and pane.raw_status in {"idle", "done"}
+            and pane.effective_status != "busy_bg"
+        ):
+            try:
+                text = read_detection(pane.pane_id)
+                verdict = classify_agy_detection(text)
+            except (CliError, ValueError, KeyError, TypeError):
+                verdict = "unverified"
+            if verdict == "agy_busy":
+                new_pane = replace(pane, effective_status="busy_bg")
+                updated.append(
+                    replace(
+                        space,
+                        primary_pane=new_pane,
+                        attention=_compute_attention(new_pane, space.deleted_hint),
+                    )
+                )
+                continue
+        updated.append(space)
+    return updated
+
+
+def verify_agent_busy(
+    spaces: Sequence[SpaceSnapshot],
+    read_detection: Callable[[str], str],
+) -> list[SpaceSnapshot]:
+    """Promote idle/done Claude and `agy` primary panes with background tasks to busy_bg."""
+    return verify_agy_busy(verify_claude_busy(spaces, read_detection), read_detection)
+
+
+def has_non_empty_prompt_buffer(
+    text: str,
+    agent_kind: str | None = None,
+) -> tuple[bool, str]:
+    """Detect unsent user draft text in Claude (`❯ ...`) or `agy` (`> ...`) prompt boxes.
+
+    Inspects ONLY inside the bottom-most `───` rule box when present so Claude's
+    statusline footer (which repeats the previous prompt) and `AskUserQuestion`
+    menus above the box never trigger false positives.
+    """
+    lines = strip_ansi(text).splitlines()
+    if agent_kind == "claude":
+        prompt_re = _PROMPT
+        strip_re = re.compile(r"^\s*❯\s*")
+    elif agent_kind == "agy":
+        prompt_re = _AGY_PROMPT
+        strip_re = re.compile(r"^\s*>\s*")
+    else:
+        prompt_re = re.compile(r"^\s*[❯>]")
+        strip_re = re.compile(r"^\s*[❯>]\s*")
+
+    box: tuple[int, int] | None = None
+    for end in range(len(lines) - 1, -1, -1):
+        if _RULE.match(lines[end]):
+            for start in range(end - 1, -1, -1):
+                if _RULE.match(lines[start]):
+                    if any(prompt_re.match(line) for line in lines[start + 1 : end]):
+                        box = (start, end)
+                    break
+            break
+
+    def _clean_draft(raw: str) -> str:
+        return " ".join(raw.replace("\xa0", " ").replace("\u200b", "").split()).strip()
+
+    if box is not None:
+        start, end = box
+        inner = lines[start + 1 : end]
+        parts: list[str] = []
+        seen_prompt = False
+        for line in inner:
+            if not seen_prompt and prompt_re.match(line):
+                seen_prompt = True
+                rest = strip_re.sub("", line, count=1)
+                cleaned = _clean_draft(rest)
+                if cleaned:
+                    parts.append(cleaned)
+            elif seen_prompt:
+                cleaned = _clean_draft(line)
+                if cleaned:
+                    parts.append(cleaned)
+        draft = _clean_draft(" ".join(parts))
+        if draft and draft.lower() not in _PROMPT_PLACEHOLDERS:
+            return True, draft[:120]
+        return False, ""
+
+    # Fallback when no `───` box exists (short/synthetic test buffers):
+    non_empty = [line for line in lines if line.strip()][-3:]
+    for line in reversed(non_empty):
+        if "│" in line or _FOOTER_CONTROL.match(line) or _MENU_OPTION_LINE_RE.match(line):
+            continue
+        if prompt_re.match(line):
+            draft = _clean_draft(strip_re.sub("", line, count=1))
+            if draft and draft.lower() not in _PROMPT_PLACEHOLDERS:
+                return True, draft[:120]
+    return False, ""
 
 
 def correlate_work_tracker(
@@ -792,6 +963,37 @@ def verify_panes_claude_busy(
                 continue
         updated.append(pane)
     return updated
+
+
+def verify_panes_agy_busy(
+    panes: Sequence[PaneInfo],
+    read_detection: Callable[[str], str],
+) -> list[PaneInfo]:
+    """Promote idle/done `agy` panes with active background commands to busy_bg."""
+    updated: list[PaneInfo] = []
+    for pane in panes:
+        if (
+            pane.agent_kind == "agy"
+            and pane.raw_status in {"idle", "done"}
+            and pane.effective_status != "busy_bg"
+        ):
+            try:
+                verdict = classify_agy_detection(read_detection(pane.pane_id))
+            except (CliError, ValueError, KeyError, TypeError):
+                verdict = "unverified"
+            if verdict == "agy_busy":
+                updated.append(replace(pane, effective_status="busy_bg"))
+                continue
+        updated.append(pane)
+    return updated
+
+
+def verify_panes_agent_busy(
+    panes: Sequence[PaneInfo],
+    read_detection: Callable[[str], str],
+) -> list[PaneInfo]:
+    """Promote idle/done Claude and `agy` panes with background activity to busy_bg."""
+    return verify_panes_agy_busy(verify_panes_claude_busy(panes, read_detection), read_detection)
 
 
 def resolve_tab_target(tabs: Sequence[WorkspaceTabInfo], selector: str) -> WorkspaceTabInfo:
@@ -1317,6 +1519,54 @@ def verify_subtabs_claude_busy(
     read_detection: Callable[[str], str],
 ) -> list[SpaceSnapshot]:
     """Promote idle/done non-primary Claude panes with background tasks to working in rollups."""
+    return _verify_subtabs_kind_busy(
+        raw_snap,
+        spaces,
+        read_detection,
+        agent_kind="claude",
+        classifier=classify_claude_detection,
+        busy_verdict="claude_busy",
+    )
+
+
+def verify_subtabs_agy_busy(
+    raw_snap: dict[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    read_detection: Callable[[str], str],
+) -> list[SpaceSnapshot]:
+    """Promote idle/done non-primary `agy` panes with background commands to working in rollups."""
+    return _verify_subtabs_kind_busy(
+        raw_snap,
+        spaces,
+        read_detection,
+        agent_kind="agy",
+        classifier=classify_agy_detection,
+        busy_verdict="agy_busy",
+    )
+
+
+def verify_subtabs_agent_busy(
+    raw_snap: dict[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    read_detection: Callable[[str], str],
+) -> list[SpaceSnapshot]:
+    """Promote idle/done non-primary Claude and `agy` panes with background work in rollups."""
+    return verify_subtabs_agy_busy(
+        raw_snap,
+        verify_subtabs_claude_busy(raw_snap, spaces, read_detection),
+        read_detection,
+    )
+
+
+def _verify_subtabs_kind_busy(
+    raw_snap: dict[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    read_detection: Callable[[str], str],
+    *,
+    agent_kind: str,
+    classifier: Callable[[str], str],
+    busy_verdict: str,
+) -> list[SpaceSnapshot]:
     updated: list[SpaceSnapshot] = []
     for space in spaces:
         if space.sub_tabs.any_working or space.sub_tabs.extra_pane_count == 0:
@@ -1330,13 +1580,13 @@ def verify_subtabs_claude_busy(
             for pane in tab.panes:
                 if pane.pane_id == primary_pane_id:
                     continue
-                if pane.agent_kind != "claude" or pane.raw_status not in {"idle", "done"}:
+                if pane.agent_kind != agent_kind or pane.raw_status not in {"idle", "done"}:
                     continue
                 try:
-                    verdict = classify_claude_detection(read_detection(pane.pane_id))
+                    verdict = classifier(read_detection(pane.pane_id))
                 except (CliError, ValueError, KeyError, TypeError):
                     verdict = "unverified"
-                if verdict == "claude_busy":
+                if verdict == busy_verdict:
                     prev_count = status_counts.get(pane.raw_status, 0)
                     if prev_count > 1:
                         status_counts[pane.raw_status] = prev_count - 1

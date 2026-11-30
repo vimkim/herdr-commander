@@ -1,10 +1,11 @@
 [Unit]
-Description=Herdr Commander Auto Mode Watcher & 10-Minute Reporter (0-token SQLite WAL)
+Description=Herdr Commander Auto Mode Watcher, 10-Minute Reporter & 1-Shot Decider (SQLite WAL)
 After=default.target
 
 [Service]
 Type=simple
 Environment=PYTHONUNBUFFERED=1
+Environment=PATH=@PATH_ENV@
 Environment=XDG_STATE_HOME=@XDG_STATE_HOME@
 ExecStart=@HCMD_BIN@ auto daemon --socket @HERDR_SOCKET@
 Restart=on-failure

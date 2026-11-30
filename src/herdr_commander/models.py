@@ -40,8 +40,20 @@ DEFAULT_ROTATE_COOLDOWN = 300.0
 DEFAULT_AUTO_MAX_CONSECUTIVE = 3
 DEFAULT_AUTO_MAX_PR_SYNC = 2
 DEFAULT_AUTO_REPORT_INTERVAL = 600
+DEFAULT_AUTO_DECIDE_INTERVAL = 600
+DEFAULT_AUTO_DECIDE_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_AUTO_USER_COOLDOWN = 300
+DEFAULT_AUTO_MAX_AUTO_ACCEPT = 5
 AUTO_SEND_ACTIONS = ("dispatch_followup", "dispatch_pr_sync", "dispatch_ci_rerun")
 AUTO_DISPATCH_ACTIONS = frozenset(AUTO_SEND_ACTIONS)
+VALID_DECIDER_ACTIONS = (
+    "accept_recommended",
+    "wait_external",
+    "escalate_merge",
+    "escalate_human",
+    "request_close_gate",
+    "close_workspace",
+)
 AUTO_MAX_FIELD_CHARS = 240
 VALID_DECISION_STATUSES = frozenset({"open", "resolved", "dismissed"})
 VALID_DECISION_CATEGORIES = frozenset({"decision", "approval", "blocked", "escalation"})
@@ -1156,7 +1168,7 @@ class AutoResetResult:
 
 @dataclass(frozen=True)
 class AutoModeConfig:
-    """Persisted configuration for autonomous watch/report mode."""
+    """Persisted configuration for autonomous watch/report/decide mode."""
 
     enabled: bool = False
     report_interval_seconds: int = DEFAULT_AUTO_REPORT_INTERVAL
@@ -1165,6 +1177,12 @@ class AutoModeConfig:
     rotate_model: str | None = None
     rotate_effort: str | None = None
     updated_at: float = 0.0
+    auto_decide_enabled: bool = False
+    decide_interval_seconds: int = DEFAULT_AUTO_DECIDE_INTERVAL
+    decide_model: str = DEFAULT_AUTO_DECIDE_MODEL
+    user_cooldown_seconds: int = DEFAULT_AUTO_USER_COOLDOWN
+    max_consecutive_auto_accept: int = DEFAULT_AUTO_MAX_AUTO_ACCEPT
+    notify_enabled: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1175,6 +1193,12 @@ class AutoModeConfig:
             "rotate_model": self.rotate_model,
             "rotate_effort": self.rotate_effort,
             "updated_at": round(self.updated_at, 3),
+            "auto_decide_enabled": self.auto_decide_enabled,
+            "decide_interval_seconds": self.decide_interval_seconds,
+            "decide_model": self.decide_model,
+            "user_cooldown_seconds": self.user_cooldown_seconds,
+            "max_consecutive_auto_accept": self.max_consecutive_auto_accept,
+            "notify_enabled": self.notify_enabled,
         }
 
 
@@ -1279,6 +1303,14 @@ class SpaceBindingRecord:
     subtabs_blocked: bool
     last_seen_at: float
     updated_at: float
+    paused: bool = False
+    excluded: bool = False
+    pause_reason: str | None = None
+    last_user_activity_at: float | None = None
+    last_handled_hash: str | None = None
+    last_handled_revision: int | None = None
+    last_handled_action: str | None = None
+    last_auto_sent_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1297,6 +1329,20 @@ class SpaceBindingRecord:
             "subtabs_blocked": self.subtabs_blocked,
             "last_seen_at": round(self.last_seen_at, 3),
             "updated_at": round(self.updated_at, 3),
+            "paused": self.paused,
+            "excluded": self.excluded,
+            "pause_reason": self.pause_reason,
+            "last_user_activity_at": (
+                round(self.last_user_activity_at, 3)
+                if self.last_user_activity_at is not None
+                else None
+            ),
+            "last_handled_hash": self.last_handled_hash,
+            "last_handled_revision": self.last_handled_revision,
+            "last_handled_action": self.last_handled_action,
+            "last_auto_sent_at": (
+                round(self.last_auto_sent_at, 3) if self.last_auto_sent_at is not None else None
+            ),
         }
 
 
@@ -1325,6 +1371,7 @@ class DaemonHealth:
     last_report_at: float | None
     db_path: str
     journal_mode: str
+    last_decide_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1337,8 +1384,86 @@ class DaemonHealth:
             "last_report_at": (
                 round(self.last_report_at, 3) if self.last_report_at is not None else None
             ),
+            "last_decide_at": (
+                round(self.last_decide_at, 3) if self.last_decide_at is not None else None
+            ),
             "db_path": self.db_path,
             "journal_mode": self.journal_mode,
+        }
+
+
+@dataclass(frozen=True)
+class DecideSkipRecord:
+    """Space skipped by 0-token pre-filters before calling the 1-shot decider LLM."""
+
+    workspace_id: str
+    binding_key: str | None
+    label: str
+    reason: str
+    detail: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class DecideActionRecord:
+    """Single Space decision produced by the 1-shot decider and post-LLM hard stops."""
+
+    workspace_id: str
+    binding_key: str
+    label: str
+    action: str
+    raw_action: str
+    enforced_override: str | None
+    summary: str
+    reason: str
+    reply_prompt: str
+    question: str
+    recommended_option: str
+    close_gate_verified: bool
+    content_hash: str
+    executed: bool
+    outcome: str
+    notify_status: str | None = None
+    decision_id: int | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AutoDecideResult:
+    """Result of one 1-shot `hcmd auto decide` / daemon auto-decide cycle."""
+
+    dry_run: bool
+    model: str
+    triggered_at: float
+    llm_called: bool
+    total_live_spaces: int
+    candidate_count: int
+    batch_path: str | None
+    skipped: tuple[DecideSkipRecord, ...]
+    decisions: tuple[DecideActionRecord, ...]
+    llm_usage: dict[str, Any] | None = None
+    conversation_id: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "model": self.model,
+            "triggered_at": round(self.triggered_at, 3),
+            "llm_called": self.llm_called,
+            "total_live_spaces": self.total_live_spaces,
+            "candidate_count": self.candidate_count,
+            "batch_path": self.batch_path,
+            "skipped": [s.to_dict() for s in self.skipped],
+            "decisions": [d.to_dict() for d in self.decisions],
+            "llm_usage": self.llm_usage,
+            "conversation_id": self.conversation_id,
+            "error": self.error,
         }
 
 

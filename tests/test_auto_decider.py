@@ -1,0 +1,1151 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from herdr_commander.auto_daemon import run_auto_daemon
+from herdr_commander.auto_decider import (
+    DecideCandidate,
+    enforce_hard_stops,
+    has_verified_close_gate_pass,
+    parse_ay_decider_response,
+    run_auto_decide_cycle,
+)
+from herdr_commander.auto_store import AutoStore, resolve_auto_db_path
+from herdr_commander.cli import main as cli_main
+from herdr_commander.herdr_client import (
+    HerdrSocketClient,
+    invoke_ay_decider,
+    notify_hermes,
+    resolve_auto_audit_path,
+    resolve_auto_state_path,
+)
+from herdr_commander.snapshot import (
+    classify_agy_detection,
+    has_non_empty_prompt_buffer,
+    parse_snapshot,
+    verify_agy_busy,
+    verify_subtabs_agy_busy,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _make_snap(
+    tmp_dir: Path,
+    *,
+    workspaces: list[dict],
+    tabs: list[dict],
+    panes: list[dict],
+) -> dict:
+    return {
+        "protocol": 22,
+        "version": "0.9.5",
+        "focused_workspace_id": "w_self",
+        "focused_tab_id": "w_self:t1",
+        "focused_pane_id": "w_self:p1",
+        "workspaces": [
+            *workspaces,
+            {
+                "workspace_id": "w_self",
+                "number": 99,
+                "label": "herdr-commander",
+                "focused": False,
+                "active_tab_id": "w_self:t1",
+                "tab_count": 1,
+                "pane_count": 1,
+                "agent_status": "working",
+            },
+        ],
+        "tabs": [
+            *tabs,
+            {
+                "tab_id": "w_self:t1",
+                "workspace_id": "w_self",
+                "number": 1,
+                "label": "1 [t1]",
+                "focused": False,
+                "pane_count": 1,
+                "agent_status": "working",
+            },
+        ],
+        "panes": [
+            *panes,
+            {
+                "pane_id": "w_self:p1",
+                "tab_id": "w_self:t1",
+                "workspace_id": "w_self",
+                "cwd": str(tmp_dir / "commander"),
+                "foreground_cwd": str(tmp_dir / "commander"),
+                "focused": False,
+                "agent": "agy",
+                "agent_status": "working",
+                "interactive_ready": True,
+                "revision": 1,
+            },
+        ],
+        "layouts": [],
+        "agents": [],
+    }
+
+
+def _single_worker_snap(
+    tmp_dir: Path,
+    *,
+    ws_id: str = "w1",
+    label: str = "CBRD-28378",
+    agent: str = "agy",
+    status: str = "done",
+    focused: bool = False,
+    revision: int = 10,
+) -> dict:
+    work = tmp_dir / label
+    work.mkdir(parents=True, exist_ok=True)
+    cmd_dir = tmp_dir / "commander"
+    cmd_dir.mkdir(parents=True, exist_ok=True)
+    return _make_snap(
+        tmp_dir,
+        workspaces=[
+            {
+                "workspace_id": ws_id,
+                "number": 1,
+                "label": label,
+                "focused": focused,
+                "active_tab_id": f"{ws_id}:t1",
+                "tab_count": 1,
+                "pane_count": 1,
+                "agent_status": status,
+            }
+        ],
+        tabs=[
+            {
+                "tab_id": f"{ws_id}:t1",
+                "workspace_id": ws_id,
+                "number": 1,
+                "label": "1 [t1]",
+                "focused": focused,
+                "pane_count": 1,
+                "agent_status": status,
+            }
+        ],
+        panes=[
+            {
+                "pane_id": f"{ws_id}:p1",
+                "tab_id": f"{ws_id}:t1",
+                "workspace_id": ws_id,
+                "cwd": str(work),
+                "foreground_cwd": str(work),
+                "focused": focused,
+                "agent": agent,
+                "agent_status": status,
+                "interactive_ready": True,
+                "revision": revision,
+            }
+        ],
+    )
+
+
+class _FakeClient(HerdrSocketClient):
+    def __init__(
+        self,
+        snap_fn,
+        *,
+        detections: dict[str, str] | None = None,
+        recents: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__("/tmp/unused.sock")
+        self._snap_fn = snap_fn
+        self.detections = detections or {}
+        self.recents = recents or {}
+
+    def snapshot(self, *, timeout: float = 5.0) -> dict:
+        return self._snap_fn()
+
+    def read_detection(self, pane_id: str, *, lines: int = 60, timeout: float = 3.0) -> str:
+        return self.detections.get(pane_id, "")
+
+    def read_pane(
+        self,
+        pane_id: str,
+        *,
+        has_agent: bool,
+        source: str = "recent-unwrapped",
+        lines: int = 40,
+        timeout: float = 5.0,
+    ) -> dict:
+        if source == "detection":
+            return {"pane_id": pane_id, "text": self.detections.get(pane_id, "")}
+        return {"pane_id": pane_id, "text": self.recents.get(pane_id, "")}
+
+
+class AgyBusyAndPromptBoxTests(unittest.TestCase):
+    def test_classify_agy_detection_and_verify_agy_busy(self) -> None:
+        bg_running = (
+            "● [18:42:10] Ran command (just ctest) running\n"
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "Orchestrator (Neon) │ ~/repo │ 2bg"
+        )
+        self.assertEqual(classify_agy_detection(bg_running), "agy_busy")
+
+        running_cmd = (
+            "⠋ Running command...\n"
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "Orchestrator (Neon) │ ctx 12%"
+        )
+        self.assertEqual(classify_agy_detection(running_cmd), "agy_busy")
+
+        done_clean = (
+            "● Ran 2 commands (just check)\n"
+            "모든 테스트 통과했습니다.\n"
+            "────────────────────────\n"
+            ">\n"
+            "────────────────────────\n"
+            "Orchestrator (Neon) │ ~/repo │ ctx 13%"
+        )
+        self.assertEqual(classify_agy_detection(done_clean), "eligible")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = _single_worker_snap(Path(tmp), agent="agy", status="done")
+            spaces = parse_snapshot(snap, self_workspace_id="w_self")
+            verified = verify_agy_busy(spaces, lambda pid: bg_running if pid == "w1:p1" else "")
+            w1 = next(s for s in verified if s.workspace_id == "w1")
+            self.assertEqual(w1.attention, "working")
+            assert w1.primary_pane is not None
+            self.assertEqual(w1.primary_pane.effective_status, "busy_bg")
+
+    def test_verify_subtabs_agy_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work = tmp_path / "repo"
+            work.mkdir(parents=True, exist_ok=True)
+            (tmp_path / "commander").mkdir(parents=True, exist_ok=True)
+            snap = _make_snap(
+                tmp_path,
+                workspaces=[
+                    {
+                        "workspace_id": "w1",
+                        "number": 1,
+                        "label": "CBRD-100",
+                        "focused": False,
+                        "active_tab_id": "w1:t1",
+                        "tab_count": 2,
+                        "pane_count": 2,
+                        "agent_status": "done",
+                    }
+                ],
+                tabs=[
+                    {
+                        "tab_id": "w1:t1",
+                        "workspace_id": "w1",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "pane_count": 1,
+                        "agent_status": "done",
+                    },
+                    {
+                        "tab_id": "w1:t2",
+                        "workspace_id": "w1",
+                        "number": 2,
+                        "label": "bench [t2]",
+                        "pane_count": 1,
+                        "agent_status": "idle",
+                    },
+                ],
+                panes=[
+                    {
+                        "pane_id": "w1:p1",
+                        "tab_id": "w1:t1",
+                        "workspace_id": "w1",
+                        "cwd": str(work),
+                        "foreground_cwd": str(work),
+                        "agent": "claude",
+                        "agent_status": "done",
+                        "revision": 1,
+                    },
+                    {
+                        "pane_id": "w1:p2",
+                        "tab_id": "w1:t2",
+                        "workspace_id": "w1",
+                        "cwd": str(work),
+                        "foreground_cwd": str(work),
+                        "agent": "agy",
+                        "agent_status": "idle",
+                        "revision": 2,
+                    },
+                ],
+            )
+            spaces = parse_snapshot(snap, self_workspace_id="w_self")
+            w1_before = next(s for s in spaces if s.workspace_id == "w1")
+            self.assertFalse(w1_before.sub_tabs.any_working)
+            promoted = verify_subtabs_agy_busy(
+                snap,
+                spaces,
+                lambda pid: "Running command...\n───\n>\n───\n1bg" if pid == "w1:p2" else "",
+            )
+            w1_after = next(s for s in promoted if s.workspace_id == "w1")
+            self.assertTrue(w1_after.sub_tabs.any_working)
+
+    def test_has_non_empty_prompt_buffer_box_aware(self) -> None:
+        # Real Claude footer repeats previous prompt below the box: must NOT false-positive.
+        claude_empty_with_footer_and_menu = (
+            "❯ 1. #8632 머지 후 별도 PR (Recommended)\n"
+            "  2. 그래도 #8632에 합치기\n"
+            "────────────────────────────────────────\n"
+            "❯\n"
+            "────────────────────────────────────────\n"
+            "  Opus 5.5 │ ~/gh/cb/CBRD-28378 │ ctx 0%\n"
+            "  ❯ record 진행하자. 1. 1.\n"
+            "  ⏵⏵ bypass permissions on\n"
+        )
+        self.assertEqual(
+            has_non_empty_prompt_buffer(claude_empty_with_footer_and_menu, "claude"),
+            (False, ""),
+        )
+
+        # Unsent user draft inside Claude prompt box MUST trigger.
+        claude_draft = (
+            "────────────────────────────────────────\n"
+            "❯ 잠시만요 PR 리뷰 먼저\n"
+            "────────────────────────────────────────\n"
+            "  Opus 5.5 │ ctx 10%\n"
+        )
+        has_draft, preview = has_non_empty_prompt_buffer(claude_draft, "claude")
+        self.assertTrue(has_draft)
+        self.assertIn("잠시만요", preview)
+
+        # Unsent user draft inside agy prompt box MUST trigger; empty must NOT.
+        agy_empty = "───\n>\n───\nOrchestrator (Neon) │ ctx 13%\n"
+        self.assertEqual(has_non_empty_prompt_buffer(agy_empty, "agy"), (False, ""))
+        agy_draft = "───\n> wait hold on\n───\nOrchestrator (Neon) │ ctx 13%\n"
+        has_agy, agy_prev = has_non_empty_prompt_buffer(agy_draft, "agy")
+        self.assertTrue(has_agy)
+        self.assertEqual(agy_prev, "wait hold on")
+
+
+class StoreMigrationAndRebindTests(unittest.TestCase):
+    def test_schema_migration_preserves_existing_db_and_adds_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "auto.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE auto_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    report_interval_seconds INTEGER NOT NULL DEFAULT 600,
+                    wake_policy TEXT NOT NULL DEFAULT 'all',
+                    auto_config_summary TEXT,
+                    rotate_model TEXT,
+                    rotate_effort TEXT,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+                INSERT INTO auto_config (
+                    id, enabled, report_interval_seconds, wake_policy, updated_at
+                )
+                VALUES (1, 1, 900, 'urgent-only', 123.0);
+                CREATE TABLE space_bindings (
+                    binding_key TEXT PRIMARY KEY,
+                    workspace_id TEXT,
+                    pane_id TEXT,
+                    label TEXT,
+                    cwd TEXT,
+                    ticket TEXT,
+                    pr_number TEXT,
+                    tracker_id INTEGER,
+                    attention TEXT,
+                    agent_kind TEXT,
+                    agent_status TEXT,
+                    subtabs_working INTEGER NOT NULL DEFAULT 0,
+                    subtabs_blocked INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                INSERT INTO space_bindings (
+                    binding_key, workspace_id, label, last_seen_at, updated_at
+                ) VALUES ('ticket:CBRD-1', 'w1', 'CBRD-1', 100.0, 100.0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            cfg = store.get_config()
+            self.assertTrue(cfg.enabled)
+            self.assertEqual(cfg.report_interval_seconds, 900)
+            self.assertEqual(cfg.wake_policy, "urgent-only")
+            self.assertFalse(cfg.auto_decide_enabled)
+            self.assertEqual(cfg.decide_interval_seconds, 600)
+            self.assertEqual(cfg.decide_model, "gemini-4-hydrogen-medium")
+            self.assertEqual(cfg.user_cooldown_seconds, 300)
+            self.assertEqual(cfg.max_consecutive_auto_accept, 5)
+            self.assertTrue(cfg.notify_enabled)
+
+            binding = store.get_space_binding("ticket:CBRD-1")
+            assert binding is not None
+            self.assertEqual(binding.workspace_id, "w1")
+            self.assertFalse(binding.paused)
+            self.assertFalse(binding.excluded)
+
+    def test_same_snapshot_shared_cwd_never_thrashes_rebind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shared_dir = tmp_path / "herdr-commander"
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            (tmp_path / "commander").mkdir(parents=True, exist_ok=True)
+            snap = _make_snap(
+                tmp_path,
+                workspaces=[
+                    {
+                        "workspace_id": "w2P2",
+                        "number": 1,
+                        "label": "herdr-commander",
+                        "focused": False,
+                        "active_tab_id": "w2P2:t1",
+                        "tab_count": 1,
+                        "pane_count": 1,
+                        "agent_status": "working",
+                    },
+                    {
+                        "workspace_id": "w2TE",
+                        "number": 2,
+                        "label": "herdr-commander-shell",
+                        "focused": False,
+                        "active_tab_id": "w2TE:t1",
+                        "tab_count": 1,
+                        "pane_count": 1,
+                        "agent_status": "unknown",
+                    },
+                ],
+                tabs=[
+                    {
+                        "tab_id": "w2P2:t1",
+                        "workspace_id": "w2P2",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "pane_count": 1,
+                        "agent_status": "working",
+                    },
+                    {
+                        "tab_id": "w2TE:t1",
+                        "workspace_id": "w2TE",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "pane_count": 1,
+                        "agent_status": "unknown",
+                    },
+                ],
+                panes=[
+                    {
+                        "pane_id": "w2P2:p1",
+                        "tab_id": "w2P2:t1",
+                        "workspace_id": "w2P2",
+                        "cwd": str(shared_dir),
+                        "foreground_cwd": str(shared_dir),
+                        "agent": "agy",
+                        "agent_status": "working",
+                        "revision": 5,
+                    },
+                    {
+                        "pane_id": "w2TE:p1",
+                        "tab_id": "w2TE:t1",
+                        "workspace_id": "w2TE",
+                        "cwd": str(shared_dir),
+                        "foreground_cwd": str(shared_dir),
+                        "agent": None,
+                        "agent_status": "unknown",
+                        "revision": 1,
+                    },
+                ],
+            )
+            store = AutoStore(resolve_auto_db_path(tmp_path / "state"))
+            store.ensure_schema()
+            spaces = parse_snapshot(snap, self_workspace_id="w_self")
+
+            r1 = store.sync_live_spaces(spaces, now=1000.0)
+            self.assertEqual(r1.rebound_spaces, 0)
+            r2 = store.sync_live_spaces(spaces, now=1001.0)
+            self.assertEqual(r2.rebound_spaces, 0)
+            r3 = store.sync_live_spaces(list(reversed(spaces)), now=1002.0)
+            self.assertEqual(r3.rebound_spaces, 0)
+
+            bindings = store.list_space_bindings(live_only=True)
+            self.assertEqual(len(bindings), 2)
+            by_ws = {b.workspace_id: b for b in bindings}
+            self.assertEqual(by_ws["w2P2"].binding_key, f"cwd:{shared_dir}")
+            self.assertEqual(by_ws["w2TE"].binding_key, f"cwd:{shared_dir}#ws:w2TE")
+
+
+class HardStopAndDeciderCycleTests(unittest.TestCase):
+    def _candidate(
+        self,
+        *,
+        pane_text: str,
+        attention: str = "done",
+        pr: str | None = "8754",
+    ) -> DecideCandidate:
+        return DecideCandidate(
+            workspace_id="w1",
+            binding_key="ticket:CBRD-28378",
+            label="CBRD-28378",
+            pane_id="w1:p1",
+            cwd="/tmp/CBRD-28378",
+            ticket="CBRD-28378",
+            pr_number=pr,
+            tracker_id=1086,
+            attention=attention,
+            agent_kind="agy",
+            revision=10,
+            content_hash="abc12345" * 8,
+            pane_text=pane_text,
+            detection_text=pane_text,
+        )
+
+    def test_hard_stop_1_blocks_cubrid_pr_merge_and_allows_branch_sync(self) -> None:
+        cand = self._candidate(
+            pane_text="PR #8754 준비 완료. `/cubrid-pr-merge 8754`를 실행할까요?"
+        )
+        # Simulated LLM hallucinating accept_recommended with gh pr merge / cubrid pr merge
+        for bad_prompt in (
+            "gh pr merge 8754 --squash",
+            "/cubrid-pr-merge 8754",
+            "네, 머지 진행해 주세요.",
+        ):
+            res = enforce_hard_stops(
+                {
+                    "workspace_id": "w1",
+                    "action": "accept_recommended",
+                    "summary": "PR 머지 승인",
+                    "reason": "ready",
+                    "reply_prompt": bad_prompt,
+                },
+                cand,
+            )
+            self.assertEqual(res["action"], "escalate_merge")
+            self.assertEqual(res["reply_prompt"], "")
+            self.assertEqual(res["enforced_override"], "hard_stop_cubrid_pr_merge")
+
+        # Benign git merge origin/develop branch sync is NOT blocked.
+        sync_cand = self._candidate(
+            pane_text=(
+                "PR #8754 충돌 해소 위해 `git merge origin/develop` 실행할까요?\n"
+                "1. 진행 (Recommended)"
+            )
+        )
+        sync_res = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "accept_recommended",
+                "summary": "origin/develop 머지 진행",
+                "reason": "branch sync recommended",
+                "reply_prompt": "1. git merge origin/develop 진행해 주세요.",
+            },
+            sync_cand,
+        )
+        self.assertEqual(sync_res["action"], "accept_recommended")
+        self.assertIsNone(sync_res["enforced_override"])
+
+    def test_hard_stop_2_enforces_close_gate_before_workspace_close(self) -> None:
+        no_gate = self._candidate(pane_text="작업 모두 완료했습니다. 워크스페이스를 닫을까요?")
+        res1 = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "close_workspace",
+                "summary": "작업 완료로 워크스페이스 종료",
+                "reason": "done",
+            },
+            no_gate,
+        )
+        self.assertEqual(res1["action"], "request_close_gate")
+        self.assertEqual(res1["reply_prompt"], "/close-gate")
+        self.assertEqual(res1["enforced_override"], "hard_stop_close_gate_required")
+
+        # Even if LLM says accept_recommended with close intent without close-gate pass:
+        res_accept_close = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "accept_recommended",
+                "summary": "워크스페이스 닫기",
+                "reason": "done",
+                "reply_prompt": "워크스페이스를 닫아주세요.",
+            },
+            no_gate,
+        )
+        self.assertEqual(res_accept_close["action"], "request_close_gate")
+        self.assertEqual(res_accept_close["reply_prompt"], "/close-gate")
+
+        # With HOLD items remaining, close MUST still be blocked:
+        hold_gate = self._candidate(pane_text="/close-gate 결과: HOLD: 1 (미커밋 파일 존재)")
+        self.assertFalse(has_verified_close_gate_pass(hold_gate.pane_text))
+        res_hold = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "close_workspace",
+                "summary": "close",
+                "reason": "close",
+            },
+            hold_gate,
+        )
+        self.assertEqual(res_hold["action"], "request_close_gate")
+
+        # With verified close-gate pass (0 HOLD), close_workspace is allowed:
+        pass_gate = self._candidate(
+            pane_text="/close-gate 실행 완료: close-gate pass, HOLD 항목 남지 않았습니다."
+        )
+        self.assertTrue(has_verified_close_gate_pass(pass_gate.pane_text))
+        res_ok = enforce_hard_stops(
+            {
+                "workspace_id": "w1",
+                "action": "close_workspace",
+                "summary": "close-gate 통과 후 종료",
+                "reason": "verified",
+            },
+            pass_gate,
+        )
+        self.assertEqual(res_ok["action"], "close_workspace")
+        self.assertTrue(res_ok["close_gate_verified"])
+
+    def test_parse_ay_decider_response_variants(self) -> None:
+        # Variant 1: real agy --output-format json structured_output wrapper
+        real_wrapper = {
+            "conversation_id": "conv-1",
+            "status": "SUCCESS",
+            "structured_output": {
+                "decisions": [
+                    {
+                        "workspace_id": "w1",
+                        "action": "wait_external",
+                        "summary": "CI 대기",
+                        "reason": "waiting",
+                    }
+                ]
+            },
+            "usage": {"total_tokens": 1200},
+        }
+        by_ws, usage, conv = parse_ay_decider_response(real_wrapper)
+        self.assertEqual(by_ws["w1"]["action"], "wait_external")
+        self.assertEqual(usage, {"total_tokens": 1200})
+        self.assertEqual(conv, "conv-1")
+
+        # Variant 2: fenced JSON in response
+        fenced_json = json.dumps(
+            {
+                "decisions": [
+                    {
+                        "workspace_id": "w2",
+                        "action": "accept_recommended",
+                        "summary": "ok",
+                        "reason": "rec",
+                        "reply_prompt": "1. 진행",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+        fenced_wrapper = {
+            "status": "SUCCESS",
+            "response": f"```json\n{fenced_json}\n```",
+        }
+        by_ws2, _, _ = parse_ay_decider_response(fenced_wrapper)
+        self.assertEqual(by_ws2["w2"]["action"], "accept_recommended")
+
+    def test_zero_candidate_costs_zero_llm_calls_and_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            store = AutoStore(
+                resolve_auto_db_path(state_dir),
+                legacy_state_path=resolve_auto_state_path(state_dir),
+                audit_jsonl_path=resolve_auto_audit_path(state_dir),
+            )
+            store.ensure_schema()
+
+            llm_calls: list[str] = []
+
+            def _fail_if_called(**_kwargs):
+                llm_calls.append("called")
+                raise AssertionError("LLM should not be called when 0 candidates qualify")
+
+            # 1. Non-empty prompt buffer skips candidate & updates last_user_activity_at (0 LLM).
+            snap = _single_worker_snap(tmp_path, status="done")
+            client = _FakeClient(
+                lambda: snap,
+                detections={"w1:p1": "───\n> unsent draft\n───\nOrchestrator │ ctx 10%"},
+                recents={"w1:p1": "PR body 수정할까요?\n1. 진행 (Recommended)"},
+            )
+            t0 = 1000.0
+            res1 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=_fail_if_called,
+                now_fn=lambda: t0,
+            )
+            self.assertFalse(res1.llm_called)
+            self.assertEqual(res1.skipped[0].reason, "non_empty_prompt_buffer")
+            b1 = store.get_space_binding_by_ws("w1")
+            assert b1 is not None
+            self.assertEqual(b1.last_user_activity_at, t0)
+
+            # 2. Within 300s user cooldown -> skipped even after clearing prompt box, 0 LLM calls.
+            client.detections["w1:p1"] = "───\n>\n───\nOrchestrator │ ctx 12%"
+            res2 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=_fail_if_called,
+                now_fn=lambda: t0 + 120.0,
+            )
+            self.assertFalse(res2.llm_called)
+            self.assertEqual(res2.skipped[0].reason, "user_cooldown")
+
+            # 3. After 300s cooldown -> LLM called, wait_external marks content_hash handled.
+            seen_prompts: list[str] = []
+
+            def _ay_wait(**kwargs):
+                seen_prompts.append(kwargs["prompt"])
+                return {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "wait_external",
+                                "summary": "CI 대기",
+                                "reason": "waiting_ci",
+                            }
+                        ]
+                    },
+                }
+
+            res3 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=_ay_wait,
+                now_fn=lambda: t0 + 400.0,
+            )
+            self.assertTrue(res3.llm_called)
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertEqual(res3.decisions[0].action, "wait_external")
+
+            # 4. Next tick with only statusline ctx% jitter -> same content_hash -> 0 LLM calls!
+            client.recents["w1:p1"] = (
+                "PR body 수정할까요?\n1. 진행 (Recommended)\n"
+                "Orchestrator (Neon) │ ~/repo │ ctx 88% │ 5h 90% ·3h10m"
+            )
+            res4 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=_fail_if_called,
+                now_fn=lambda: t0 + 1000.0,
+            )
+            self.assertFalse(res4.llm_called)
+            self.assertEqual(res4.skipped[0].reason, "unchanged_hash")
+
+    def test_end_to_end_accept_escalate_hermes_close_and_circuit_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            store = AutoStore(
+                resolve_auto_db_path(state_dir),
+                legacy_state_path=resolve_auto_state_path(state_dir),
+                audit_jsonl_path=resolve_auto_audit_path(state_dir),
+            )
+            store.ensure_schema()
+            store.update_config(auto_decide_enabled=True, max_consecutive_auto_accept=2)
+
+            snap = _single_worker_snap(tmp_path, label="CBRD-28378-PR-8754", status="done")
+            client = _FakeClient(
+                lambda: snap,
+                detections={"w1:p1": "───\n>\n───\nOrchestrator │ ctx 10%"},
+                recents={"w1:p1": "PR #8754 본문을 업데이트할까요?\n1. 업데이트 (Recommended)"},
+            )
+            sent_prompts: list[tuple[str, str]] = []
+            notified: list[dict] = []
+            closed_ws: list[str] = []
+
+            def _prompt_fn(pane_id: str, prompt: str, **_kw) -> dict:
+                sent_prompts.append((pane_id, prompt))
+                return {"agent_status": "working"}
+
+            def _notify_fn(**kwargs) -> dict:
+                notified.append(kwargs)
+                return {"ok": True, "status": "sent"}
+
+            # Tick 1: accept_recommended executes send and increments breaker to 1.
+            res1 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=lambda **_kw: {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "accept_recommended",
+                                "summary": "PR 본문 업데이트 승인",
+                                "reason": "recommended",
+                                "reply_prompt": "1. 업데이트 진행해 주세요.",
+                            }
+                        ]
+                    },
+                },
+                notify_fn=_notify_fn,
+                prompt_fn=_prompt_fn,
+                close_workspace_fn=closed_ws.append,
+                now_fn=lambda: 2000.0,
+            )
+            self.assertEqual(res1.decisions[0].outcome, "sent")
+            self.assertEqual(len(sent_prompts), 1)
+            self.assertEqual(store.load_auto_state().spaces_map()["w1"].consecutive, 1)
+
+            # Tick 2: LLM tries `/cubrid-pr-merge 8754` -> Hard Stop 1 -> escalate_merge!
+            client.recents["w1:p1"] = "체크 모두 통과했습니다. `/cubrid-pr-merge 8754` 실행할까요?"
+            res2 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=lambda **_kw: {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "accept_recommended",
+                                "summary": "PR 머지 진행",
+                                "reason": "all passed",
+                                "reply_prompt": "/cubrid-pr-merge 8754",
+                            }
+                        ]
+                    },
+                },
+                notify_fn=_notify_fn,
+                prompt_fn=_prompt_fn,
+                close_workspace_fn=closed_ws.append,
+                now_fn=lambda: 2600.0,
+            )
+            self.assertEqual(res2.decisions[0].action, "escalate_merge")
+            self.assertEqual(res2.decisions[0].enforced_override, "hard_stop_cubrid_pr_merge")
+            self.assertEqual(len(sent_prompts), 1)  # NOT sent!
+            self.assertEqual(len(notified), 1)
+            self.assertEqual(notified[0]["kind"], "ask_merge_pr")
+            self.assertTrue(store.get_space_binding_by_ws("w1").paused)
+
+            # Resolving the sticky decision auto-unpauses the Space!
+            store.resolve_decisions(
+                decision_id=res2.decisions[0].decision_id, note="merged by human"
+            )
+            self.assertFalse(store.get_space_binding_by_ws("w1").paused)
+
+            # Tick 3: Verified close-gate pass -> close_workspace executes cleanly.
+            client.recents["w1:p1"] = (
+                "/close-gate 통과: HOLD 항목 없음. 워크스페이스를 닫아도 됩니다."
+            )
+            res3 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=lambda **_kw: {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "close_workspace",
+                                "summary": "close-gate 통과 후 종료",
+                                "reason": "verified",
+                            }
+                        ]
+                    },
+                },
+                notify_fn=_notify_fn,
+                prompt_fn=_prompt_fn,
+                close_workspace_fn=closed_ws.append,
+                now_fn=lambda: 3200.0,
+            )
+            self.assertEqual(res3.decisions[0].outcome, "closed")
+            self.assertEqual(closed_ws, ["w1"])
+
+            # Tick 4 & 5: Hit max_consecutive_auto_accept=2 -> circuit_breaker_tripped!
+            client.recents["w1:p1"] = "후속 작업 2 진행할까요?\n1. 진행"
+            res4 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=lambda **_kw: {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "accept_recommended",
+                                "summary": "2차 승인",
+                                "reason": "rec",
+                                "reply_prompt": "1. 진행",
+                            }
+                        ]
+                    },
+                },
+                notify_fn=_notify_fn,
+                prompt_fn=_prompt_fn,
+                now_fn=lambda: 3800.0,
+            )
+            self.assertEqual(res4.decisions[0].outcome, "sent")
+
+            client.recents["w1:p1"] = "후속 작업 3 진행할까요?\n1. 진행"
+            res5 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=lambda **_kw: {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "accept_recommended",
+                                "summary": "3차 승인",
+                                "reason": "rec",
+                                "reply_prompt": "1. 진행",
+                            }
+                        ]
+                    },
+                },
+                notify_fn=_notify_fn,
+                prompt_fn=_prompt_fn,
+                now_fn=lambda: 4400.0,
+            )
+            self.assertFalse(res5.llm_called)
+            self.assertEqual(res5.skipped[0].reason, "circuit_breaker_tripped")
+            self.assertTrue(store.get_space_binding_by_ws("w1").paused)
+            self.assertEqual(notified[-1]["kind"], "review_needs_decision")
+            self.assertEqual(len(store.list_decisions(status="open", workspace_id="w1")), 1)
+
+    def test_pre_dispatch_reverify_aborts_if_output_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            store = AutoStore(resolve_auto_db_path(state_dir))
+            store.ensure_schema()
+
+            snap = _single_worker_snap(tmp_path, status="done")
+            client = _FakeClient(
+                lambda: snap,
+                detections={"w1:p1": "───\n>\n───\nOrchestrator │ ctx 10%"},
+                recents={"w1:p1": "초기 출력: 1. 진행할까요?"},
+            )
+            sent: list[str] = []
+
+            def _mutate_during_llm(**_kw):
+                client.recents["w1:p1"] = "변경된 출력: 새 메시지 도착"
+                return {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "accept_recommended",
+                                "summary": "진행",
+                                "reason": "rec",
+                                "reply_prompt": "1. 진행",
+                            }
+                        ]
+                    },
+                }
+
+            res = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                ay_runner=_mutate_during_llm,
+                prompt_fn=lambda _pid, p, **_kw: sent.append(p) or {},
+                now_fn=lambda: 5000.0,
+            )
+            self.assertEqual(res.decisions[0].outcome, "aborted:stale_output")
+            self.assertEqual(sent, [])
+
+
+class SubprocessWrappersAndCliTests(unittest.TestCase):
+    def test_invoke_ay_decider_uses_equals_print_flag_and_notify_hermes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            schema_path = tmp_path / "schema.json"
+            schema_path.write_text("{}", encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+
+            def _fake_run(args, **_kwargs):
+                seen_cmds.append(list(args))
+                if "ay" in args[0]:
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        stdout=json.dumps(
+                            {"status": "SUCCESS", "structured_output": {"decisions": []}}
+                        ),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    args, 0, stdout='{"ok":true,"status":"sent"}', stderr=""
+                )
+
+            with (
+                mock.patch(
+                    "herdr_commander.herdr_client.resolve_executable",
+                    side_effect=lambda name, _env=None: f"/usr/local/bin/{name}",
+                ),
+                mock.patch("herdr_commander.herdr_client.subprocess.run", side_effect=_fake_run),
+            ):
+                ay_res = invoke_ay_decider(
+                    prompt="triage prompt",
+                    schema_path=schema_path,
+                    model="gemini-4-hydrogen-medium",
+                    cwd=tmp_path,
+                    timeout_seconds=120,
+                    env={"PATH": "/usr/local/bin"},
+                )
+                self.assertEqual(ay_res["status"], "SUCCESS")
+                self.assertIn("--print=triage prompt", seen_cmds[0])
+                self.assertIn("--disable-slash-commands", seen_cmds[0])
+
+                hn_res = notify_hermes(
+                    dedupe_key="hcmd-auto:ticket:CBRD-1:deadbeef",
+                    kind="ask_merge_pr",
+                    title="Merge PR?",
+                    summary="Ready to merge",
+                    question="Approve merge?",
+                    pr_number="8754",
+                    ticket="CBRD-1",
+                )
+                self.assertTrue(hn_res["ok"])
+                self.assertIn("--flush", seen_cmds[1])
+                self.assertIn("--kind", seen_cmds[1])
+                self.assertIn("ask_merge_pr", seen_cmds[1])
+
+    def test_cli_enable_disable_pause_resume_and_daemon_decider_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_home = tmp_path / "state"
+            cfg_home = tmp_path / "cfg"
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "XDG_STATE_HOME": str(state_home),
+                "XDG_CONFIG_HOME": str(cfg_home),
+            }
+
+            def _call(argv: list[str]) -> tuple[int, dict]:
+                buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=False),
+                    mock.patch("herdr_commander.cli.sys.stdout", buf),
+                ):
+                    rc = cli_main(argv)
+                return rc, json.loads(buf.getvalue())
+
+            rc, data = _call(
+                [
+                    "auto",
+                    "enable",
+                    "--decide",
+                    "--interval",
+                    "600",
+                    "--cooldown",
+                    "300",
+                    "--decide-model",
+                    "gemini-4-hydrogen-medium",
+                    "--max-auto-accept",
+                    "5",
+                    "--no-notify",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            cfg = data["data"]
+            self.assertTrue(cfg["auto_decide_enabled"])
+            self.assertEqual(cfg["decide_interval_seconds"], 600)
+            self.assertEqual(cfg["user_cooldown_seconds"], 300)
+            self.assertEqual(cfg["max_consecutive_auto_accept"], 5)
+            self.assertFalse(cfg["notify_enabled"])
+
+            # Disable decide-only keeps enabled=True.
+            rc2, data2 = _call(["auto", "disable", "--decide-only", "--json"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(data2["data"]["enabled"])
+            self.assertFalse(data2["data"]["auto_decide_enabled"])
+
+            # Seed one Space binding then test pause / resume CLI.
+            store = AutoStore(resolve_auto_db_path(state_home / "herdr-commander"))
+            snap = _single_worker_snap(tmp_path, ws_id="w1", label="CBRD-28378", status="done")
+            store.sync_live_spaces(parse_snapshot(snap, self_workspace_id="w_self"), now=100.0)
+
+            rc_p, data_p = _call(["auto", "pause", "w1", "--reason", "user_busy", "--json"])
+            self.assertEqual(rc_p, 0)
+            self.assertTrue(data_p["data"]["space"]["paused"])
+            self.assertEqual(data_p["data"]["space"]["pause_reason"], "user_busy")
+
+            rc_r, data_r = _call(["auto", "resume", "w1", "--json"])
+            self.assertEqual(rc_r, 0)
+            self.assertFalse(data_r["data"]["space"]["paused"])
+
+            # Daemon --once invokes run_auto_decide_cycle when auto_decide_enabled=True.
+            store.update_config(auto_decide_enabled=True)
+            fake_client = _FakeClient(
+                lambda: snap,
+                detections={"w1:p1": "───\n>\n───\n"},
+                recents={"w1:p1": "done"},
+            )
+            with mock.patch("herdr_commander.auto_daemon.run_auto_decide_cycle") as spy_decide:
+                spy_decide.return_value = mock.Mock(
+                    candidate_count=0,
+                    llm_called=False,
+                    decisions=(),
+                )
+                rc_d = run_auto_daemon(
+                    state_dir=state_home / "herdr-commander",
+                    socket_path=str(tmp_path / "herdr.sock"),
+                    once=True,
+                    output_stream=io.StringIO(),
+                    env=env,
+                    client_factory=lambda _s: fake_client,
+                    install_signals=False,
+                )
+            self.assertEqual(rc_d, 0)
+            spy_decide.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
