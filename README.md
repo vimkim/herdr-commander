@@ -278,7 +278,7 @@ Business logic stays pure and testable in the Python ≥3.11 standard library, w
 | [`skills/herdr-commander/SKILL.md`](skills/herdr-commander/SKILL.md) | Compatibility wrapper delegating across Commander skills |
 | [`skills/herdr-commander-init/SKILL.md`](skills/herdr-commander-init/SKILL.md) | Canonical bootstrap, dispatch, and `--handoff` resume skill (`hcmd-init` alias) |
 | [`skills/hcmd-check/SKILL.md`](skills/hcmd-check/SKILL.md) | Lean delta harvest and decision-first Korean brief skill |
-| [`skills/hcmd-auto/SKILL.md`](skills/hcmd-auto/SKILL.md) | Event-driven autonomous watch loop, fail-closed & conditional standing safety allowlist, and self-rotation skill |
+| [`skills/hcmd-auto/SKILL.md`](skills/hcmd-auto/SKILL.md) | Daemon-first 10-minute 1-shot auto-decider default, fail-closed & conditional standing safety allowlist, and opt-in foreground `hcmd wait` fallback |
 | [`hcmd.just`](hcmd.just) | Parameterless `hcmd` CLI lifecycle and query presets (`just --list hcmd` / `just hcmd <recipe>`) |
 | [`daemon.just`](daemon.just) | Reproducible `systemd --user` lifecycle for the zero-token watcher & 10-minute reporter (`just --list daemon`) |
 | [`assets/systemd/herdr-commander-auto.service.in`](assets/systemd/herdr-commander-auto.service.in) | Portable `systemd --user` service template rendered to `~/.config/systemd/user/herdr-commander-auto.service` |

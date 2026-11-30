@@ -1,13 +1,58 @@
 ---
 name: hcmd-auto
-description: Opt-in autonomous event-driven Commander watch loop using hcmd wait --since-last with strict fail-closed safety allowlist, JSONL audit log, per-Space circuit breaker, and automatic same-tab pane rotation via hcmd self-context and hcmd rotate.
+description: Daemon-first 10-minute 1-shot autonomous Commander monitoring and triage via hcmd auto daemon (auto_decide_enabled=1) with 0-token pre-filters, A-option cubrid pr merge hard stop, /close-gate enforcement, hermes-notify alerts, and explicit opt-in foreground hcmd wait fallback.
 ---
 
 # Herdr Auto (`hcmd-auto`)
 
-Opt-in autonomous event-driven Commander watch, triage, and self-rotation loop. Never start `hcmd-auto` silently on ordinary dispatch — activate only when the user explicitly requests autonomous monitoring/watch mode (e.g., `/hcmd-auto`, "지켜봐줘", "자동으로 돌리면서 체크해줘").
+Daemon-first 10-minute 1-shot autonomous Commander monitoring (`hcmd auto daemon` + `auto_decide_enabled=1`) with an explicit opt-in foreground `hcmd wait` fallback. Never start `hcmd-auto` silently on ordinary dispatch — activate only when the user explicitly requests autonomous monitoring/watch mode (e.g., `/hcmd-auto`, "지켜봐줘", "자동으로 돌리면서 체크해줘").
 
-## 1. Core Loop (Event-Driven + Fallback Timeout)
+## 1. Daemon-First 10-Minute 1-Shot Auto-Decider (Default)
+
+When `/hcmd-auto` is invoked **without** an explicit request for a foreground/interactive `hcmd wait` loop, configure and verify the background `systemd --user` daemon (`hcmd auto daemon` + `auto_decide_enabled=1`), summarize status in Korean, and **return control immediately (0 ongoing Commander tokens)**:
+
+1. **Check daemon health & configuration**:
+   ```bash
+   hcmd auto status --json
+   ```
+   If the daemon is not running, verify prerequisites and start it:
+   ```bash
+   hcmd auto doctor --require-systemd --json
+   # If service is not active: just daemon::setup && just daemon::enable && just daemon::up
+   ```
+2. **Ensure `auto_decide_enabled=true`**:
+   If `auto_decide_enabled` is not already `true` in `hcmd auto status --json`, enable the 10-minute 1-shot decider:
+   ```bash
+   hcmd auto enable --decide --interval 600 --cooldown 300 --decide-model gemini-4-hydrogen-medium --max-auto-accept 5 --notify --json
+   ```
+3. **Report concise Korean summary & return control immediately**:
+   Read `hcmd auto status --json` and `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/latest-report.md`, present a concise Korean summary (daemon PID, active config, last/next 10-minute tick, Space counts, and any open sticky decisions), and **return control immediately (0 ongoing Commander tokens)**.
+4. **No duplicate foreground loop**:
+   **NEVER** start a duplicate foreground `hcmd wait` loop while `auto_decide_enabled == true` unless the user explicitly asks for foreground/interactive `hcmd wait` mode.
+
+### Active Daemon Policy & Controls
+- **0-Token Pre-Filters (before any LLM call)**:
+  - `verify_agent_busy` (`verify_claude_busy` + `verify_agy_busy`) skips active background commands (`busy_bg`).
+  - **5-minute (`300s`) User Input Cooldown & Prompt Buffer Guard**: skips Spaces with unsent draft text (`❯ ...` / `> ...`) or recent manual user focus/input within `--cooldown 300` seconds.
+  - **Content-Hash Dedupe**: normalizes the trailing ~40 pane lines (stripping ANSI/statuslines) and skips unchanged hashes (`0` LLM tokens when 0 candidates qualify).
+- **A-Option Policy + Deterministic Python Hard Stops**:
+  - **Hard Stop 1 — `cubrid pr merge`**: NEVER autonomously approve or send `gh pr merge`, `/cubrid-pr-merge`, or PR merge approvals (`escalate_merge`, enforced deterministically in Python).
+  - **Hard Stop 2 — `/close-gate` before workspace close**: NEVER close a workspace unless `/close-gate` passed with zero `HOLD` items (`request_close_gate` -> `/close-gate` first; `close_workspace` only after verified pass).
+  - **All other clear recommendations**: `accept_recommended` (PR body updates, ready-for-review, reviewers, JIRA updates, tests, local edits), re-verifying live pane state and circuit breaker immediately before dispatch.
+- **Push Alerts (`hermes-notify`)**:
+  - `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist a sticky decision in `auto.db`, pause the Space, and best-effort enqueue a Discord alert via `hermes-notify enqueue --flush --json`.
+- **Control Commands**:
+  - `hcmd auto decide --dry-run [--workspace <ws>] --json` (read-only preview of pre-filters, LLM decisions, and hard stops)
+  - `hcmd auto decide [--workspace <ws>] --json` (run one immediate 1-shot decider pass)
+  - `hcmd auto pause <ws>` / `hcmd auto resume <ws>` (pause or resume a Space and reset its breaker)
+  - `hcmd auto disable --decide-only` (turn off autonomous LLM triage while keeping 0-token reporting)
+  - `hcmd tab spawn --launcher shell --cmd "hcmd auto dashboard --interval 600"` (0-token live shell dashboard)
+
+---
+
+## 2. Explicit Opt-In Fallback: Foreground `hcmd wait` Core Loop
+
+Use this foreground loop **only** when the user explicitly requests foreground/interactive `hcmd wait` monitoring (and never as a duplicate alongside `auto_decide_enabled == true` unless explicitly requested).
 
 Run one blocking event wait per cycle (0 LLM tokens while workers run, <1s wakeup on `blocked`, `done`, `working -> idle`, or blocked sub-tabs) using **2-phase cursor staging** (`--stage-cursor`), noise suppression (`--transitions-only`), sub-tab gating (`--wait-subtabs-done`), completion batching (`--settle-window 15`), and embedded context telemetry (`--rotate-ctx 20`) so unread deltas are never lost and routine cycles stay ultra-lean:
 
@@ -28,16 +73,16 @@ On each wakeup:
    - All watched primary and sub-tab agents have settled and no unread deltas remain.
    - Commit the staged cursor (`hcmd digest --commit-cursor [--cursor <name>] --json`), report final summary via `hcmd-check` format, and **auto-stop** (do not re-arm).
 2. **`reason == "changed"`**:
-   - Inspect `data.digest` (`entries`, `still_blocked`, `closed_workspaces`) and `data.self_context` (Section 5).
-   - Apply the Fail-Closed Policy (Section 2) and CLI-enforced Circuit Breaker (Section 3).
-   - Dispatch allowed follow-ups via `hcmd send <ws> --auto-action ...` and log non-send events via `hcmd auto record ...` (Section 4).
+   - Inspect `data.digest` (`entries`, `still_blocked`, `closed_workspaces`) and `data.self_context` (Section 6).
+   - Apply the Fail-Closed Policy (Section 3) and CLI-enforced Circuit Breaker (Section 4).
+   - Dispatch allowed follow-ups via `hcmd send <ws> --auto-action ...` and log non-send events via `hcmd auto record ...` (Section 5).
    - If any item requires human approval/decision, persist it cleanly in WAL SQLite (`hcmd auto decision add "<summary>" --workspace <ws> --category <decision|approval|blocked|escalation> [--recommendation "..."] --json`) so it remains sticky across 10-minute reports and rotations, commit the staged cursor (`hcmd digest --commit-cursor [--cursor <name>] --json`), surface the decision immediately, and pause autonomous action on that Space.
    - If all actions were routine/allowlisted and `data.self_context.should_rotate != true`, re-arm immediately with `--commit-pending` in the next `hcmd wait` call (no separate `--commit-cursor` turn needed).
 3. **`reason == "timeout"`** (workers still running with zero deltas):
    - Optionally check `cubrid-tcr` reverse join if open `wait-for:` items exist.
-   - Check `data.self_context` (Section 5); if not rotating, re-arm `hcmd wait` with `--commit-pending` if `has_active_work == true` (or commit via `hcmd digest --commit-cursor` and exit cleanly if idle).
+   - Check `data.self_context` (Section 6); if not rotating, re-arm `hcmd wait` with `--commit-pending` if `has_active_work == true` (or commit via `hcmd digest --commit-cursor` and exit cleanly if idle).
 
-## 2. Fail-Closed Safety Policy (Allowlist vs Hard Blocklist)
+## 3. Fail-Closed Safety Policy (Allowlist vs Hard Blocklist)
 
 Autonomous action is permitted **only** when the action unambiguously falls inside the **Allowlist** and touches **zero** items in the **Hard Blocklist**. When in doubt, fail closed and ask the user.
 
@@ -66,10 +111,10 @@ Pre-approved autonomous CUBRID PR sync and CI recovery is permitted **only** whe
    - Prefer `/run rerun <run-id>` over `/run all` when an eligible same-head run exists.
 4. **Verified unblock trigger & runaway cap**:
    - Trigger autonomous unblock recovery **only** when `cubrid-tcr blockers` reports `READY` or the blocking fix PR is verified merged into `origin/develop` via `gh`/`git`.
-   - Cap autonomous `sync + /run all` at **max 2 per PR per session**, integrated with the per-Space circuit breaker (Section 3).
-   - Log every action (triggers, gate results, dispatches, skips, and cap trips) in `auto-audit.jsonl` (Section 4).
+   - Cap autonomous `sync + /run all` at **max 2 per PR per session**, integrated with the per-Space circuit breaker (Section 4).
+   - Log every action (triggers, gate results, dispatches, skips, and cap trips) in `auto-audit.jsonl` (Section 5).
 5. **Runtime handoff & Space Lead prompt tag**:
-   - Propagate the standing allowlist summary across pane rotations via `hcmd rotate --auto-config "<summary>"` (Section 5).
+   - Propagate the standing allowlist summary across pane rotations via `hcmd rotate --auto-config "<summary>"` (Section 6).
    - When dispatching an allowed sync/CI action to a Space Lead via `hcmd send`, include `[AUTO-POLICY: standing-approved]` plus the mandatory gate checklist (`conflict==0`, `just build`, `cubrid-pr-tc-base-check --pr <N>`, no in-flight `/run`, prefer `/run rerun <run-id>`, merge-only if human-reviewed/approved, push scope `vk/*` + `tc/pr-<N>`) so Space Lead executes without re-asking.
 
 ### Hard Blocklist (NEVER Autonomous — Always Escalate)
@@ -80,7 +125,7 @@ Pre-approved autonomous CUBRID PR sync and CI recovery is permitted **only** whe
 - **NO** answering `AGENT_BLOCKED` prompts that involve design choices, destructive commands, external side effects, or ambiguous user intent.
 - **NO** overriding circuit-breaker limits or quota exhaustion (`NO_ELIGIBLE_BACKEND` -> never fall back to `codex`).
 
-## 3. Per-Space Circuit Breaker (CLI-Enforced via `auto-state.json`)
+## 4. Per-Space Circuit Breaker (CLI-Enforced via `auto-state.json`)
 
 - Enforce the per-Space consecutive autonomous dispatch counter (`<= 3` max, configurable down to `2` via `--max-consecutive 2` if requested) without human check-in, and enforce the Conditional Standing Allowlist cap of **max 2** autonomous `sync + /run all` cycles per PR per session (`--max-pr-sync 2`).
 - Counters are persisted atomically in `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/auto-state.json` and enforced by `hcmd send --auto-action` and `hcmd auto`:
@@ -91,7 +136,7 @@ Pre-approved autonomous CUBRID PR sync and CI recovery is permitted **only** whe
   - **Pause** autonomous dispatches to that Space/PR.
   - Escalate to the user with a 1-line summary and recommendation.
 
-## 4. Persistent Audit Log (`auto-audit.jsonl`)
+## 5. Persistent Audit Log (`auto-audit.jsonl`)
 
 Every autonomous dispatch via `hcmd send --auto-action` automatically appends one compact JSON line to `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/auto-audit.jsonl` under an advisory file lock. For non-send events (blocklist skips, `cubrid-tcr` checks, tracker updates, or manual escalations), record explicitly via `hcmd auto record`:
 
@@ -106,7 +151,7 @@ Required fields per JSONL line:
 
 For Conditional Standing Allowlist actions, also include PR, policy, and cap fields when applicable (e.g., `"pr":1234,"pr_sync_count":1,"policy":"standing-approved"`). Never log secrets, tokens, or full terminal dumps in `auto-audit.jsonl`.
 
-## 5. Self-Context Check & Safe Same-Tab Rotation
+## 6. Self-Context Check & Safe Same-Tab Rotation
 
 Prefer reading `data.self_context` embedded directly in `hcmd wait --rotate-ctx 20 --json` instead of spending an extra turn on `hcmd self-context` every cycle. Use standalone `hcmd self-context` only for ad-hoc checks:
 
@@ -127,7 +172,7 @@ When `data.self_context.should_rotate == true` (or `data.should_rotate == true` 
 4. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then **stop issuing commands and yield** — do NOT close yourself or call `--ack` from the old pane. The successor pane runs `/herdr-commander-init` (`/hcmd-init`), verifies state, runs `hcmd rotate --ack <old_pane_id> --json`, and resumes `/hcmd-auto`.
 5. If `ROTATE_COOLDOWN_ACTIVE` is returned (within 300s of prior rotation), report the remaining cooldown to the user and stop autonomous looping instead of thrashing.
 
-## 6. Token Economy Rules
+## 7. Token Economy Rules
 
 - **Lightweight Commander**: Pin Commander rotations to a fast/cheap model (`--model gemini-4-hydrogen-medium` or `--launcher ai-round --model sonnet --effort low`, or `HCMD_ROTATE_MODEL` / `HCMD_ROTATE_EFFORT`), since Commander only triages JSON deltas and routes prompts.
 - **1–2 turns per wakeup**: Combine `--commit-pending`, `--stage-cursor`, and `--rotate-ctx 20` in `hcmd wait` so routine cycles never waste extra turns on separate `commit-cursor` or `self-context` calls.
@@ -137,22 +182,3 @@ When `data.self_context.should_rotate == true` (or `data.should_rotate == true` 
   - Persist human choices: `hcmd auto decision add "<summary>" --workspace <ws> --recommendation "..."`
   - Inspect / resolve choices: `hcmd auto decision list` / `hcmd auto decision resolve <id> --note "..."`
 - **Zero fluff between cycles**: On routine allowlisted cycles or silent `timeout` re-arms, issue the next tool call directly without verbose status prose; emit full Korean summaries only when surfacing human decisions or on `no_active_work`.
-
-## 7. Daemon-First 10-Minute 1-Shot Auto-Decider (`hcmd auto decide`)
-
-For unattended monitoring without keeping a live Commander session open, `hcmd auto daemon` can optionally run a stateless 1-shot `ay --print` decider every 10 minutes (`auto_decide_enabled = 1`):
-
-- **Enable / Disable**:
-  - `hcmd auto enable --decide --interval 600 --cooldown 300 --decide-model gemini-4-hydrogen-medium --max-auto-accept 5 --notify`
-  - `hcmd auto disable --decide-only` (turns off autonomous LLM triage while keeping 0-token reporting)
-  - `hcmd auto pause <ws>` / `hcmd auto resume <ws>` (pauses or resumes a Space and resets its breaker)
-  - `hcmd auto decide --dry-run [--workspace <ws>] --json` (read-only preview of pre-filters, LLM decisions, and hard stops)
-- **0-Token Pre-Filters (before any LLM call)**:
-  - `verify_agent_busy` (`verify_claude_busy` + `verify_agy_busy`) skips active background commands (`busy_bg`).
-  - **5-minute (300s) User Input Cooldown & Prompt Buffer Guard**: skips Spaces with unsent draft text (`❯ ...` / `> ...`) or recent manual user focus/input within `--cooldown` seconds.
-  - **Content-Hash Dedupe**: normalizes the trailing ~40 pane lines (stripping ANSI/statuslines) and skips unchanged hashes (`0` LLM tokens when 0 candidates qualify).
-- **Policy (A-Option + `/close-gate` + Deterministic Python Hard Stops)**:
-  - **Hard Stop 1 — `cubrid pr merge`**: NEVER autonomously approve or send `gh pr merge`, `/cubrid-pr-merge`, or PR merge approvals (`escalate_merge`).
-  - **Hard Stop 2 — `/close-gate` before workspace close**: NEVER close a workspace unless `/close-gate` passed with zero `HOLD` items (`request_close_gate` -> `/close-gate` first; `close_workspace` only after verified pass).
-  - **All other clear recommendations**: `accept_recommended` (PR body updates, ready-for-review, reviewers, JIRA updates, tests, local edits), re-verifying live pane state and circuit breaker immediately before dispatch.
-  - **Push Alerts (`hermes-notify`)**: `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist a sticky decision in `auto.db`, pause the Space, and best-effort enqueue a Discord alert via `hermes-notify enqueue --flush --json`.

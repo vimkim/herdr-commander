@@ -89,6 +89,40 @@ class SkillPackagingTests(unittest.TestCase):
         for marker in required_markers:
             self.assertIn(marker, text)
 
+    def test_hcmd_auto_leads_with_daemon_first_default_and_prevents_duplicate_wait(self) -> None:
+        text = (SKILL_ROOT / "hcmd-auto" / "SKILL.md").read_text(encoding="utf-8")
+        meta, body = _split_frontmatter(text)
+        self.assertIn("daemon-first", meta["description"].lower())
+        self.assertIn("auto_decide_enabled=1", meta["description"])
+
+        section_1_idx = body.find("## 1.")
+        section_2_idx = body.find("## 2.")
+        self.assertGreaterEqual(section_1_idx, 0)
+        self.assertGreater(section_2_idx, section_1_idx)
+        section_1 = body[section_1_idx:section_2_idx]
+
+        daemon_markers = (
+            "auto_decide_enabled",
+            "--decide",
+            "--cooldown 300",
+            "cubrid pr merge",
+            "/close-gate",
+            "hermes-notify",
+            "hcmd auto decide --dry-run",
+            "hcmd auto status --json",
+            "hcmd auto doctor --require-systemd",
+            "hcmd auto enable --decide",
+            "auto_decide_enabled == true",
+            "hcmd wait",
+        )
+        for marker in daemon_markers:
+            self.assertIn(marker, section_1)
+
+        self.assertRegex(
+            section_1,
+            r"(?i)never.*duplicate.*foreground.*hcmd wait",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

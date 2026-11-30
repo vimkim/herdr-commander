@@ -18,7 +18,7 @@ Backward-compatible umbrella skill for Commander coordination via `hcmd` (`hss` 
 
 - **Session bootstrap, dispatch, pre-launch dedup, & rotation handoff resume**: Read and follow `herdr-commander-init` (identical alias: `hcmd-init`).
 - **On-demand delta check-in, harvesting, & `cubrid-tcr` wakeup join**: Read and follow `hcmd-check` (`hcmd digest --since-last --compact --json`).
-- **Opt-in autonomous event-driven watch & context rotation**: Read and follow `hcmd-auto` (`hcmd wait --since-last ...`, `hcmd self-context`, `hcmd rotate`).
+- **Opt-in autonomous monitoring & context rotation**: Read and follow `hcmd-auto` (daemon-first `hcmd auto daemon` + `auto_decide_enabled=1` by default; explicit opt-in `hcmd wait --since-last ...`, `hcmd self-context`, `hcmd rotate`).
 
 ## Sibling Skills
 
