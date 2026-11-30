@@ -33,6 +33,7 @@
 ### 2.4 `ay` Startup Overlay Prompt-Drop Fix
 - `_dismiss_startup_overlay_if_present` detects overlays such as `Introducing Gemini 4 Neon / esc to dismiss` on `agy` panes and sends `esc` via `herdr agent send-keys`.
 - `_send_kickoff_prompt_verified` checks transition out of `idle` (or revision advance without overlay) after prompt submission, dismissing and retrying once if swallowed, or raising `PROMPT_NOT_ACCEPTED`.
+- For non-`agy` agents (Claude, Codex), a paste bumps the revision even when Enter is dropped, so `_confirm_prompt_submitted` accepts only `working`/`blocked` (or a fresh `done`). It presses `enter` (at most twice, only while the pane is `idle`/`done`) instead of pasting the prompt again.
 
 ### 2.5 Safe 2-Phase Same-Tab Rotation (`hcmd rotate`)
 - Splits the caller's tab (`t1`, `herdr pane split`) without `HERDR_PANE_ROLE=worker`, preserving `tabs[0]` and all existing sub-tabs.

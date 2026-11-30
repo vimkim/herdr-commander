@@ -602,25 +602,33 @@ class CliWiringRegressionTests(unittest.TestCase):
             calls.append(argv)
             if argv[0] == "cubrid-worktree":
                 return json.dumps(
-                    {
-                        "data": {
-                            "herdr": {"workspace_id": "w7", "tab_id": "w7:t1", "pane_id": "w7:p1"},
-                            "path": "/tmp/pr-8539",
-                        }
-                    }
+                    {"data": {"herdr": {"status": "skipped"}, "path": "/tmp/pr-8539"}}
                 )
             if argv[:3] == ["herdr", "agent", "start"]:
                 return json.dumps({"result": {"agent": "codex"}})
             raise AssertionError(f"Unexpected subprocess call: {argv}")
 
-        ns = build_parser().parse_args(["ensure", "--pr", "8539", "--launcher", "codex", "--json"])
-        with patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run):
-            raw_out = _dispatch(ns, FakeClient([snap0, snap1, snap2]), {}, "w4", self._JSON_MODE)
+        created_spaces: list[tuple[str, str]] = []
 
+        def fake_create_cwd(label: str, cwd: str) -> dict:
+            created_spaces.append((label, cwd))
+            return {"workspace_id": "w7", "tab_id": "w7:t1", "pane_id": "w7:p1", "cwd": cwd}
+
+        ns = build_parser().parse_args(["ensure", "--pr", "8539", "--launcher", "codex", "--json"])
+        with (
+            patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run),
+            patch("herdr_commander.cli.create_workspace_cwd", side_effect=fake_create_cwd),
+        ):
+            raw_out = _dispatch(
+                ns, FakeClient([snap0, snap0, snap1, snap2]), {}, "w4", self._JSON_MODE
+            )
+
+        # hcmd owns placement: an isolated PR-<N> Space at the review worktree cwd.
+        self.assertEqual(created_spaces, [("PR-8539", "/tmp/pr-8539")])
         self.assertEqual(
             calls,
             [
-                ["cubrid-worktree", "review", "8539", "--no-focus", "--json"],
+                ["cubrid-worktree", "review", "8539", "--reuse", "--no-herdr", "--json"],
                 [
                     "herdr",
                     "agent",
@@ -1964,19 +1972,27 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertTrue(compacted.startswith("- Status: blocked"))
         self.assertNotIn("Old noise", compacted)
 
+        raw_working = copy.deepcopy(raw)
+        for entry in (*raw_working["panes"], *raw_working["agents"]):
+            if entry.get("pane_id") == "w2:p4":
+                entry["agent_status"] = "working"
+        sent_prompts: list[str] = []
+        turn = {"started": False}
+
         class SnapClient:
             def snapshot(self) -> dict:
-                return raw
+                # The multiline kickoff prompt is verified: the pane must leave `idle`.
+                return raw_working if turn["started"] else raw
 
             def read_detection(self, _pane_id: str) -> str:
                 return ""
 
         parser = build_parser()
         mode = OutputMode("json", False, False, False)
-        sent_prompts: list[str] = []
 
         def fake_agent_prompt(_pid: str, prompt: str, *, wait: bool = False, timeout_ms=None):
             sent_prompts.append(prompt)
+            turn["started"] = True
             return {}
 
         ns_plain = parser.parse_args(["send", "w2", "--prompt", "1. yes", "--json"])
@@ -2001,8 +2017,13 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
                 "--json",
             ]
         )
-        with patch("herdr_commander.cli.agent_prompt", side_effect=fake_agent_prompt):
+        turn["started"] = False
+        with (
+            patch("herdr_commander.cli.agent_prompt", side_effect=fake_agent_prompt),
+            patch("herdr_commander.cli.agent_send_keys") as kick_keys,
+        ):
             kick_out = json.loads(_dispatch(ns_kickoff, SnapClient(), {}, "w4", mode))
+        kick_keys.assert_not_called()
         self.assertTrue(kick_out["data"]["kickoff"])
         self.assertIn("Herdr Commander (w4)", sent_prompts[-1])
         self.assertIn("w2 (demo-skills)", sent_prompts[-1])

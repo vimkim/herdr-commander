@@ -537,9 +537,15 @@ def create_workspace_cubrid_ticket(
 
 
 def create_workspace_cubrid_pr(pr_number: str, *, timeout: float = 180.0) -> dict[str, Any]:
-    """Create or reuse a CUBRID PR review worktree and its Herdr workspace."""
+    """Create or reuse a CUBRID PR review worktree without placing it in Herdr.
+
+    `--reuse` makes a retry after a timed-out first attempt converge on the existing
+    review worktree instead of failing `ALREADY_EXISTS`. `--no-herdr` stops
+    `cubrid-worktree` from adding the review as a tab of the ticket's implementation
+    Space; `hcmd ensure --pr` places the worktree in its own isolated `PR-<N>` Space.
+    """
     raw = _run_subprocess(
-        ["cubrid-worktree", "review", pr_number, "--no-focus", "--json"],
+        ["cubrid-worktree", "review", pr_number, "--reuse", "--no-herdr", "--json"],
         timeout=timeout,
         error_code="CUBRID_WORKTREE_FAILED",
         fix="Verify `cubrid-worktree` and `gh` authentication, then retry.",

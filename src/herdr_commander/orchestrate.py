@@ -99,6 +99,14 @@ _OVERLAY_PATTERNS = (
 )
 
 
+_PR_REVIEW_SPACE_REASONS = frozenset({"pr_label_match", "pr_cwd_match"})
+
+_SUBMIT_NUDGE_KEY = "enter"
+_SUBMIT_WINDOW_CAP = 3.0
+_SUBMIT_MAX_NUDGES = 2
+_SUBMIT_LONG_PROMPT_CHARS = 500
+
+
 class SnapshotClient(Protocol):
     """Minimal Herdr client interface for snapshot-driven orchestration."""
 
@@ -590,7 +598,14 @@ def plan_ensure(
                 home_dir=home_dir,
                 realpath_fn=realpath_fn,
             )
-            first_exact = next((m for m in find_result.matches if is_primary_exact_match(m)), None)
+            candidates = find_result.matches
+            if norm_pr:
+                # Reuse only a Space identified as this PR's review Space, never a ticket's
+                # implementation Space matched by other reasons.
+                candidates = tuple(
+                    m for m in candidates if _PR_REVIEW_SPACE_REASONS.intersection(m.match_reasons)
+                )
+            first_exact = next((m for m in candidates if is_primary_exact_match(m)), None)
             existing = first_exact.space if first_exact is not None else None
 
     if existing is not None:
@@ -724,7 +739,13 @@ def execute_ensure(
         created_meta = create_ticket(plan.ticket, base=plan.base_ref)
     elif plan.workspace_action == "create_cubrid_pr":
         assert plan.pr_number is not None
-        created_meta = create_pr(plan.pr_number)
+        created_meta = _ensure_isolated_pr_space(
+            plan,
+            client=client,
+            create_pr=create_pr,
+            create_cwd=create_cwd,
+            self_workspace_id=self_workspace_id,
+        )
 
     raw_snap = client.snapshot()
     spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
@@ -734,6 +755,20 @@ def execute_ensure(
             "ENSURE_SPACE_MISSING",
             f"Could not locate ensured workspace {plan.label!r} in Herdr snapshot.",
             "Run `hcmd status` to inspect created workspaces.",
+        )
+    if plan.pr_number is not None and target_space.is_self:
+        raise CliError(
+            "ENSURE_TARGETS_CALLER",
+            (
+                f"`ensure --pr {plan.pr_number}` resolved to the caller's own Space "
+                f"{target_space.workspace_id} ({target_space.label}); refusing to return the "
+                "caller's pane as the review agent."
+            ),
+            "Run `hcmd status` and remove or rename the conflicting Space, then retry.",
+            details={
+                "workspace_id": target_space.workspace_id,
+                "pane_id": target_space.primary_pane.pane_id,
+            },
         )
 
     pane = target_space.primary_pane
@@ -794,6 +829,44 @@ def execute_ensure(
     return _build_ensure_result(plan, settled, agent_action="launch")
 
 
+def _ensure_isolated_pr_space(
+    plan: EnsurePlan,
+    *,
+    client: SnapshotClient,
+    create_pr: CreatePrFn,
+    create_cwd: CreateCwdFn,
+    self_workspace_id: str | None,
+) -> dict[str, Any]:
+    """Create or reuse the PR review worktree and bind it to its own review Space.
+
+    The review Space is one whose primary pane (`tabs[0]`/`panes[0]`) runs in the
+    review worktree. A ticket's implementation Space and the caller's own Space are
+    never reused, so a review prompt can never reach an implementation lead pane.
+    """
+    assert plan.pr_number is not None
+    review = create_pr(plan.pr_number)
+    review_cwd = review.get("cwd")
+    if not isinstance(review_cwd, str) or not review_cwd:
+        raise CliError(
+            "CUBRID_WORKTREE_FAILED",
+            f"`cubrid-worktree review {plan.pr_number}` did not report the review worktree path.",
+            "Run `cubrid-worktree list --json` to locate the review worktree, then retry.",
+            details={"pr_number": plan.pr_number},
+        )
+    norm_cwd = os.path.normpath(os.path.abspath(review_cwd))
+    for space in parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id):
+        if space.is_self or space.deleted_hint:
+            continue
+        pane = space.primary_pane
+        if pane is None or not pane.cwd:
+            continue
+        if os.path.normpath(os.path.abspath(pane.cwd)) == norm_cwd:
+            return {"workspace_id": space.workspace_id, "cwd": norm_cwd}
+    created = dict(create_cwd(plan.label, norm_cwd))
+    created.setdefault("cwd", norm_cwd)
+    return created
+
+
 def _locate_ensured_space(
     spaces: Sequence[SpaceSnapshot],
     plan: EnsurePlan,
@@ -808,13 +881,16 @@ def _locate_ensured_space(
     norm_cwd = os.path.normpath(os.path.abspath(cwd)) if isinstance(cwd, str) and cwd else None
     ticket = created_meta.get("ticket") or plan.ticket
     norm_ticket = ticket.upper() if isinstance(ticket, str) and ticket else None
+    is_pr = plan.pr_number is not None
     found = find_matching_spaces(
         spaces,
         label=plan.label or None,
         cwd=norm_cwd,
-        ticket=norm_ticket,
+        # A PR's ticket names its implementation Space; never fall back onto it or onto
+        # the caller's own Space for a review.
+        ticket=None if is_pr else norm_ticket,
         pr_number=plan.pr_number,
-        include_self=True,
+        include_self=not is_pr,
         include_deleted=True,
     )
     return found.matches[0].space if found.matches else None
@@ -1050,6 +1126,52 @@ def compose_send_prompt(
     return f"{envelope}\n\n{prompt}"
 
 
+def _verify_send_submission(
+    *,
+    workspace_id: str,
+    pane: PaneInfo,
+    prompt: str,
+    client: SnapshotClient | None,
+    send_keys: SendKeysFn | None,
+    submit_window: float,
+    poll_interval: float,
+    sleep_fn: Callable[[float], None],
+) -> None:
+    """Confirm a no-wait paste-prone prompt left the input box of an idle agent pane."""
+    if (
+        client is None
+        or send_keys is None
+        or pane.agent_kind in {None, "agy"}
+        or pane.raw_status not in {"idle", "done"}
+        or not prompt_needs_submit_check(prompt)
+    ):
+        return
+    after, accepted = _confirm_prompt_submitted(
+        client=client,
+        workspace_id=workspace_id,
+        pane_id=pane.pane_id,
+        pre_status=pane.raw_status,
+        send_keys=send_keys,
+        window=submit_window,
+        poll_interval=poll_interval,
+        sleep_fn=sleep_fn,
+    )
+    # A pane that was already `done` cannot be told apart from a fast finished turn, so
+    # only an `idle` pane that stays `idle` is reported as an unsubmitted prompt.
+    if (
+        not accepted
+        and pane.raw_status == "idle"
+        and after is not None
+        and after.raw_status == "idle"
+    ):
+        raise _prompt_not_submitted_error(
+            workspace_id=workspace_id,
+            pane_id=pane.pane_id,
+            agent_kind=pane.agent_kind,
+            detail="pane stayed idle after the paste and Enter retries",
+        )
+
+
 def execute_send(
     space: SpaceSnapshot,
     *,
@@ -1060,8 +1182,17 @@ def execute_send(
     dry_run: bool,
     prompt_fn: PromptAgentFn,
     kickoff: bool = False,
+    client: SnapshotClient | None = None,
+    send_keys: SendKeysFn | None = None,
+    submit_window: float = _SUBMIT_WINDOW_CAP,
+    poll_interval: float = 0.4,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SendResult:
-    """Validate and send a prompt to a workspace's first-tab agent."""
+    """Validate and send a prompt to a workspace's first-tab agent.
+
+    With `client` and `send_keys`, a no-wait multiline prompt is verified to have
+    started a turn, pressing Enter if the bracketed paste swallowed it.
+    """
     validate_send(space, prompt=prompt, force=force)
     assert space.primary_pane is not None
     assert space.primary_pane.agent_kind is not None
@@ -1083,6 +1214,17 @@ def execute_send(
 
     timeout_ms = int(timeout * 1000) if wait else None
     result = prompt_fn(pane.pane_id, prompt, wait=wait, timeout_ms=timeout_ms)
+    if not wait:
+        _verify_send_submission(
+            workspace_id=space.workspace_id,
+            pane=pane,
+            prompt=prompt,
+            client=client,
+            send_keys=send_keys,
+            submit_window=submit_window,
+            poll_interval=poll_interval,
+            sleep_fn=sleep_fn,
+        )
     settled = result.get("agent_status") or result.get("status")
     return SendResult(
         dry_run=False,
@@ -1725,6 +1867,96 @@ def _launch_agent_in_pane(
     )
 
 
+def prompt_needs_submit_check(prompt: str) -> bool:
+    """Return True when a prompt is delivered as a bracketed paste that may swallow Enter.
+
+    Multiline or long prompts reach TUIs such as Claude Code as a bracketed paste; an
+    Enter written while the paste is still settling can be dropped, leaving the text
+    sitting unsubmitted in the input box while the pane stays idle.
+    """
+    return "\n" in prompt or len(prompt) > _SUBMIT_LONG_PROMPT_CHARS
+
+
+def _confirm_prompt_submitted(
+    *,
+    client: SnapshotClient,
+    workspace_id: str,
+    pane_id: str,
+    pre_status: str,
+    send_keys: SendKeysFn | None,
+    window: float,
+    poll_interval: float,
+    sleep_fn: Callable[[float], None],
+    max_nudges: int = _SUBMIT_MAX_NUDGES,
+    self_tab_id: str | None = None,
+    self_pane_id: str | None = None,
+) -> tuple[PaneInfo | None, bool]:
+    """Verify a delivered prompt started a turn, pressing Enter if the paste stalled.
+
+    A pasted prompt bumps the pane revision even when Enter is dropped, so only a
+    transition to `working`/`blocked` (or a fresh `done` from a non-`done` pane) counts
+    as accepted. Enter is pressed only while the pane is still `idle`/`done`, never
+    while it is `working`, so an already-submitted prompt is not submitted twice; an
+    Enter on an empty input box is a no-op for supported agent TUIs.
+    """
+
+    def is_accepted(pane: PaneInfo) -> bool:
+        if pane.raw_status in {"working", "blocked"}:
+            return True
+        return pane.raw_status == "done" and pre_status != "done"
+
+    def poll() -> tuple[PaneInfo | None, bool]:
+        deadline = time.monotonic() + window
+        last: PaneInfo | None = None
+        while True:
+            pane = _find_pane_in_workspace(
+                client.snapshot(),
+                workspace_id,
+                pane_id,
+                self_tab_id=self_tab_id,
+                self_pane_id=self_pane_id,
+            )
+            if pane is not None:
+                last = pane
+                if is_accepted(pane):
+                    return pane, True
+            if time.monotonic() >= deadline:
+                return last, False
+            sleep_fn(poll_interval)
+
+    pane, accepted = poll()
+    nudges = 0
+    while not accepted and send_keys is not None and nudges < max_nudges:
+        if pane is None or pane.raw_status not in {"idle", "done"}:
+            break
+        send_keys(pane_id, (_SUBMIT_NUDGE_KEY,))
+        nudges += 1
+        pane, accepted = poll()
+    return pane, accepted
+
+
+def _prompt_not_submitted_error(
+    *,
+    workspace_id: str,
+    pane_id: str,
+    agent_kind: str | None,
+    detail: str,
+) -> CliError:
+    return CliError(
+        "PROMPT_NOT_ACCEPTED",
+        f"Prompt was not accepted by {agent_kind or 'agent'} in {pane_id} ({detail}).",
+        (
+            f"Inspect pane {pane_id} with `hcmd peek`; if the prompt sits unsubmitted in the "
+            f"input box, press Enter with `herdr agent send-keys {pane_id} enter`."
+        ),
+        details={
+            "workspace_id": workspace_id,
+            "pane_id": pane_id,
+            "agent_kind": agent_kind,
+        },
+    )
+
+
 def _send_kickoff_prompt_verified(
     *,
     workspace_id: str,
@@ -1788,6 +2020,32 @@ def _send_kickoff_prompt_verified(
             sleep_fn(poll_interval)
 
     prompt_fn(pane_id, prompt, wait=False)
+    if agent_kind != "agy" and (
+        verify_started or (send_keys is not None and prompt_needs_submit_check(prompt))
+    ):
+        # Non-`agy` TUIs (Claude, Codex) have no startup overlay to dismiss; the failure
+        # mode is a pasted prompt whose Enter was swallowed. Resending the whole prompt
+        # would paste it twice, so nudge Enter instead.
+        pane_after, accepted = _confirm_prompt_submitted(
+            client=client,
+            workspace_id=workspace_id,
+            pane_id=pane_id,
+            pre_status="idle",
+            send_keys=send_keys,
+            window=min(verify_timeout, _SUBMIT_WINDOW_CAP),
+            poll_interval=poll_interval,
+            sleep_fn=sleep_fn,
+            self_tab_id=self_tab_id,
+            self_pane_id=self_pane_id,
+        )
+        if accepted or pane_after is None or pane_after.raw_status != "idle":
+            return pane_after
+        raise _prompt_not_submitted_error(
+            workspace_id=workspace_id,
+            pane_id=pane_id,
+            agent_kind=agent_kind,
+            detail="pane remained idle after Enter retries",
+        )
     if not verify_started:
         return _find_pane_in_workspace(
             client.snapshot(),
@@ -1846,6 +2104,11 @@ def _send_to_pane(
     no_agent_message: str,
     no_agent_fix: str,
     peek_fix: str,
+    client: SnapshotClient | None = None,
+    send_keys: SendKeysFn | None = None,
+    submit_window: float = _SUBMIT_WINDOW_CAP,
+    poll_interval: float = 0.4,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SendResult:
     if not prompt.strip():
         raise CliError(
@@ -1892,6 +2155,17 @@ def _send_to_pane(
 
     timeout_ms = int(timeout * 1000) if wait else None
     result = prompt_fn(pane.pane_id, prompt, wait=wait, timeout_ms=timeout_ms)
+    if not wait:
+        _verify_send_submission(
+            workspace_id=workspace_id,
+            pane=pane,
+            prompt=prompt,
+            client=client,
+            send_keys=send_keys,
+            submit_window=submit_window,
+            poll_interval=poll_interval,
+            sleep_fn=sleep_fn,
+        )
     settled = result.get("agent_status") or result.get("status")
     return SendResult(
         dry_run=False,
@@ -2156,6 +2430,10 @@ def execute_tab_send(
     force: bool,
     dry_run: bool,
     prompt_fn: PromptAgentFn,
+    client: SnapshotClient | None = None,
+    send_keys: SendKeysFn | None = None,
+    submit_window: float = _SUBMIT_WINDOW_CAP,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SendResult:
     """Validate Space Lead authority and send a prompt to a sub-tab's primary pane."""
     if caller.role != "space_lead":
@@ -2179,6 +2457,10 @@ def execute_tab_send(
         no_agent_message=f"Tab {tab.tab_id} ({tab.base_label}) has no agent in its primary pane.",
         no_agent_fix="Spawn an agent tab or run commands via `herdr pane run`.",
         peek_fix=f"Inspect tab {tab.tab_id} with `hcmd tab peek {tab.tab_id}` first.",
+        client=client,
+        send_keys=send_keys,
+        submit_window=submit_window,
+        sleep_fn=sleep_fn,
     )
 
 
@@ -2555,6 +2837,10 @@ def execute_pane_send(
     force: bool,
     dry_run: bool,
     prompt_fn: PromptAgentFn,
+    client: SnapshotClient | None = None,
+    send_keys: SendKeysFn | None = None,
+    submit_window: float = _SUBMIT_WINDOW_CAP,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SendResult:
     """Validate Tab Lead authority and send a prompt to a worker pane inside the same tab."""
     if caller.role == "pane_worker":
@@ -2578,6 +2864,10 @@ def execute_pane_send(
         no_agent_message=f"Pane {pane.pane_id} has no running agent.",
         no_agent_fix=f"Use `herdr pane run {pane.pane_id} ...` for shell panes.",
         peek_fix=f"Inspect pane {pane.pane_id} with `hcmd pane peek {pane.pane_id}` first.",
+        client=client,
+        send_keys=send_keys,
+        submit_window=submit_window,
+        sleep_fn=sleep_fn,
     )
 
 

@@ -1929,6 +1929,8 @@ def _dispatch(
             dry_run=bool(ns.dry_run),
             prompt_fn=agent_prompt,
             kickoff=bool(ns.kickoff),
+            client=client,
+            send_keys=agent_send_keys,
         )
         if ns.auto_action is not None and not ns.dry_run:
             assert auto_state_path is not None and auto_audit_path is not None
@@ -2397,6 +2399,8 @@ def _dispatch_tab(
             force=bool(ns.force),
             dry_run=bool(ns.dry_run),
             prompt_fn=agent_prompt,
+            client=client,
+            send_keys=agent_send_keys,
         )
         return format_send(result, mode)
 
@@ -2568,6 +2572,8 @@ def _dispatch_pane(
             force=bool(ns.force),
             dry_run=bool(ns.dry_run),
             prompt_fn=agent_prompt,
+            client=client,
+            send_keys=agent_send_keys,
         )
         return format_send(result, mode)
 

@@ -178,6 +178,7 @@ hcmd ensure --cwd ~/gh/my-repo --pwd ~/gh/my-repo --label my-repo --on-existing 
   - `new` (or shorthand `--new`): creates a fresh `--cwd`/`--pwd` workspace even when a matching workspace exists.
 - `--reuse <target>` explicitly targets an existing workspace ID, label, or ticket to ensure/launch its first-tab agent.
 - Delegates `--ticket` and `--pr` (with optional `--base`) workspace creation to `cubrid-worktree` and `--cwd` creation to `herdr-next-to-current` or `herdr workspace create --no-focus`, waiting up to `--ready-timeout` seconds (default `45`).
+- `--pr <N>` runs `cubrid-worktree review <N> --reuse --no-herdr`, so a retry reuses an existing review worktree instead of failing `ALREADY_EXISTS`. hcmd then binds the review worktree to its own Space (an existing Space whose primary pane runs in that worktree, or a new `PR-<N>` Space). It never reuses the ticket's implementation Space or the caller's Space (`ENSURE_TARGETS_CALLER`), so a review prompt cannot reach a Space Lead pane.
 - Automatically pre-trusts the target directory in Claude (`~/.claude.json`), Codex (`~/.codex/local.config.toml`), and Antigravity (`~/.gemini/antigravity-cli/settings.json`) configs before launching an AI agent (`--no-trust` to skip; also enabled on `hcmd tab spawn` and `hcmd pane spawn`).
 - Refuses to overwrite a first-tab pane already occupied by a different agent kind (`OCCUPIED_BY_OTHER_AGENT`).
 
@@ -194,6 +195,7 @@ hcmd send w1 --prompt "1. Proceed." --json
 
 - `--kickoff` (with optional `--tracker <ID>` and repeatable `--context <TEXT>`) prepends the Minimal Commander Context Envelope (Space Lead role, human-in-the-loop Tab 1 note, `hcmd tab` hygiene, external-write boundaries, and `Status / Summary / Evidence / Decision / Next` reporting rule) for initial task dispatch. Omit `--kickoff` on follow-ups to keep prompts raw.
 - Refuses `blocked` agents (`AGENT_BLOCKED`), `working`/`busy_bg` agents without `--force` (`AGENT_BUSY`), and the caller's own workspace without `--force` (`CANNOT_SEND_TO_SELF`).
+- Submit verification: without `--wait`, a multiline or long (>500 chars) prompt sent to an idle non-`agy` agent (Claude, Codex) must move the pane to `working`/`blocked`. If the bracketed paste swallowed Enter, hcmd presses `enter` up to twice. It never presses Enter on a `working` pane and never pastes the prompt again. If the pane stays idle, hcmd raises `PROMPT_NOT_ACCEPTED`. The same check applies to `tab send`, `pane send`, and `tab`/`pane spawn --prompt`.
 
 ## Hierarchy and Guardrails
 
