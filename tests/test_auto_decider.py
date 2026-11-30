@@ -1133,6 +1133,9 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
         self.assertIn("--force-with-lease", prompt)
         self.assertIn("tc/pr-", prompt)
         self.assertIn("cubrid-pr-flow start", prompt)
+        self.assertIn("hornetmj", prompt)
+        self.assertIn("cubrid-testcases", prompt)
+        self.assertIn("headRefOid", prompt)
 
     def test_hard_stop_1_allows_branch_sync_and_pr_flow_cases_24_25_26_29(self) -> None:
         allowed_cases = [
