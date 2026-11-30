@@ -268,6 +268,8 @@ Business logic stays pure and testable in the Python ≥3.11 standard library, w
 | --- | --- |
 | [`src/herdr_commander/models.py`](src/herdr_commander/models.py) | Domain dataclasses, attention order, exit codes, and `CliError` |
 | [`src/herdr_commander/herdr_client.py`](src/herdr_commander/herdr_client.py) | Unix socket RPC/event client and subprocess adapters (`herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`) |
+| [`src/herdr_commander/auto_store.py`](src/herdr_commander/auto_store.py) | Zero-dependency WAL-mode SQLite store (`auto.db`), natural-key reboot rebinding, sticky pending decisions, audit log, and circuit breaker |
+| [`src/herdr_commander/auto_daemon.py`](src/herdr_commander/auto_daemon.py) | Zero-token event watcher daemon, 10-minute summary reporter, `--launcher shell` dashboard, and prerequisite doctor |
 | [`src/herdr_commander/snapshot.py`](src/herdr_commander/snapshot.py) | Pure snapshot parsing, `tabs[0]` / `panes[0]` resolution, role checks, sub-tab rollup, Claude `busy_bg` classification, `work-tracker` correlation |
 | [`src/herdr_commander/orchestrate.py`](src/herdr_commander/orchestrate.py) | Pure planning and execution for `ensure`, `send`, `wait`, `tab`, and `pane` |
 | [`src/herdr_commander/formatters.py`](src/herdr_commander/formatters.py) | Output mode detection and `human`, `plain`, and `json` renderers |
@@ -277,6 +279,33 @@ Business logic stays pure and testable in the Python ≥3.11 standard library, w
 | [`skills/hcmd-check/SKILL.md`](skills/hcmd-check/SKILL.md) | Lean delta harvest and decision-first Korean brief skill |
 | [`skills/hcmd-auto/SKILL.md`](skills/hcmd-auto/SKILL.md) | Event-driven autonomous watch loop, fail-closed & conditional standing safety allowlist, and self-rotation skill |
 | [`hcmd.just`](hcmd.just) | Parameterless `hcmd` CLI lifecycle and query presets (`just --list hcmd` / `just hcmd <recipe>`) |
+| [`daemon.just`](daemon.just) | Reproducible `systemd --user` lifecycle for the zero-token watcher & 10-minute reporter (`just --list daemon`) |
+| [`assets/systemd/herdr-commander-auto.service.in`](assets/systemd/herdr-commander-auto.service.in) | Portable `systemd --user` service template rendered to `~/.config/systemd/user/herdr-commander-auto.service` |
+
+## Zero-Token Auto Daemon, WAL SQLite & 10-Minute Reporter
+
+Instead of spending LLM tokens on periodic summaries or spawning an extra `ay` agent tab, `hcmd auto daemon` subscribes to Herdr Unix socket events in pure Python, persists state atomically in `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/auto.db` (`PRAGMA journal_mode=WAL`), tracks spaces across Herdr/host restarts by natural keys (`pr`, `ticket`, `cwd`, `label`), keeps open human decisions pinned at the top of every report until resolved, and emits a summary every 10 minutes (`latest-report.md` and `reports.log`).
+
+```bash
+# New-host setup & verification (systemd --user)
+just sync
+just daemon::setup
+just daemon::doctor
+
+# Explicit activation & lifecycle
+just daemon::enable
+just daemon::up
+just daemon::status
+just daemon::logs
+
+# Sticky human decisions & 0-token 10-minute shell dashboard
+hcmd auto decision add "Approve PR #1234 rebase?" --workspace w1 --recommendation "merge origin/develop"
+hcmd auto decision list
+hcmd auto decision resolve 1 --note "approved"
+hcmd tab spawn --launcher shell --cmd "hcmd auto dashboard --interval 600"
+```
+
+Reboot autostart requires user lingering (`loginctl enable-linger "$USER"`, checked by `just daemon::doctor`) and Herdr running on its user socket (daemon reconnects automatically with backoff if Herdr starts later).
 
 ## Development
 

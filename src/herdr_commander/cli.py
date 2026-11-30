@@ -9,11 +9,29 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from . import __version__
+from .auto_daemon import (
+    evaluate_auto_doctor,
+    resolve_daemon_socket_path,
+    run_auto_daemon,
+    run_auto_daemon_cycle,
+    run_auto_dashboard,
+)
+from .auto_store import (
+    AutoStore,
+    resolve_auto_daemon_lock_path,
+    resolve_auto_db_path,
+    resolve_latest_report_path,
+)
 from .formatters import (
     STATUS_FIELDS,
     OutputMode,
     format_auto_check,
+    format_auto_config,
+    format_auto_decision,
+    format_auto_decision_list,
+    format_auto_doctor,
     format_auto_record,
+    format_auto_report,
     format_auto_reset,
     format_auto_status,
     format_digest,
@@ -52,14 +70,11 @@ from .herdr_client import (
     ensure_trusted_workspace,
     fetch_work_tracker_items,
     has_pending_cursor,
-    load_auto_state,
     load_digest_cursor,
     load_handoff_state,
-    mutate_auto_state,
     pane_close,
     pane_run,
     pane_split,
-    read_recent_audit_lines,
     resolve_auto_audit_path,
     resolve_auto_state_path,
     resolve_cursor_path,
@@ -79,6 +94,7 @@ from .models import (
     AUTO_SEND_ACTIONS,
     DEFAULT_AUTO_MAX_CONSECUTIVE,
     DEFAULT_AUTO_MAX_PR_SYNC,
+    DEFAULT_AUTO_REPORT_INTERVAL,
     DEFAULT_MAX_SESSION_AGENTS,
     DEFAULT_MAX_SPACE_AGENTS,
     DEFAULT_MAX_SUB_TABS,
@@ -90,6 +106,8 @@ from .models import (
     EXIT_OK,
     EXIT_SIGINT,
     EXIT_USAGE,
+    VALID_DECISION_CATEGORIES,
+    VALID_DECISION_STATUSES,
     VALID_EFFORT_LEVELS,
     VALID_ON_EXISTING_POLICIES,
     VALID_SORT_MODES,
@@ -1313,7 +1331,225 @@ def build_parser() -> argparse.ArgumentParser:
         help="Audit reason for reset (default: human_checkin)",
     )
 
-    parser._subcommand_help_map = {"tab": p_tab, "pane": p_pane, "auto": p_auto}  # type: ignore[attr-defined]
+    p_auto_enable = auto_sub.add_parser(
+        "enable",
+        parents=[common],
+        help="Enable persistent auto-mode settings in WAL SQLite",
+    )
+    p_auto_enable.add_argument(
+        "--interval",
+        type=int,
+        default=DEFAULT_AUTO_REPORT_INTERVAL,
+        help=f"Summary report interval in seconds (default: {DEFAULT_AUTO_REPORT_INTERVAL})",
+    )
+    p_auto_enable.add_argument(
+        "--wake-policy",
+        choices=VALID_WAKE_POLICIES,
+        default="all",
+        help="Default wakeup policy for `hcmd wait` (default: all)",
+    )
+    p_auto_enable.add_argument(
+        "--auto-config",
+        default=None,
+        help="Standing allowlist policy summary persisted for handoff/reports",
+    )
+    p_auto_enable.add_argument(
+        "--model",
+        default=None,
+        help="Preferred lightweight Commander rotation model",
+    )
+    p_auto_enable.add_argument(
+        "--effort",
+        choices=VALID_EFFORT_LEVELS,
+        default=None,
+        help="Preferred Commander rotation effort level",
+    )
+
+    auto_sub.add_parser(
+        "disable",
+        parents=[common],
+        help="Disable autonomous mode flag in WAL SQLite (preserves pending decisions)",
+    )
+
+    p_auto_decision = auto_sub.add_parser(
+        "decision",
+        parents=[common],
+        help="Manage sticky pending human decisions in WAL SQLite",
+    )
+    decision_sub = p_auto_decision.add_subparsers(dest="decision_command", metavar="ACTION")
+
+    p_dec_add = decision_sub.add_parser(
+        "add",
+        parents=[common],
+        help="Record or update a pending human decision",
+    )
+    p_dec_add.add_argument("summary", help="Concise decision or escalation prompt for the human")
+    p_dec_add.add_argument("--workspace", default=None, help="Associated workspace ID (e.g. w1)")
+    p_dec_add.add_argument("--label", default=None, help="Associated workspace label")
+    p_dec_add.add_argument("--cwd", default=None, help="Associated working directory")
+    p_dec_add.add_argument("--ticket", default=None, help="Associated JIRA key (e.g. CBRD-12345)")
+    p_dec_add.add_argument("--pr", default=None, help="Associated PR number")
+    p_dec_add.add_argument("--tracker", type=int, default=None, help="Associated work-tracker ID")
+    p_dec_add.add_argument(
+        "--category",
+        choices=sorted(VALID_DECISION_CATEGORIES),
+        default="decision",
+        help="Decision category (default: decision)",
+    )
+    p_dec_add.add_argument(
+        "--recommendation",
+        default=None,
+        help="Optional recommended option for the human",
+    )
+    p_dec_add.add_argument("--detail", default=None, help="Optional brief context snippet")
+    p_dec_add.add_argument(
+        "--dedupe-key",
+        default=None,
+        help="Optional stable key to deduplicate open decisions",
+    )
+
+    p_dec_list = decision_sub.add_parser(
+        "list",
+        parents=[common],
+        help="List pending or historical human decisions",
+    )
+    p_dec_list.add_argument(
+        "--status",
+        choices=[*sorted(VALID_DECISION_STATUSES), "all"],
+        default="open",
+        help="Filter by decision status (default: open)",
+    )
+    p_dec_list.add_argument("--workspace", default=None, help="Filter by workspace ID")
+    p_dec_list.add_argument("--pr", default=None, help="Filter by PR number")
+    p_dec_list.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum rows to return (default: 50)",
+    )
+
+    p_dec_resolve = decision_sub.add_parser(
+        "resolve",
+        parents=[common],
+        help="Mark open decisions as resolved or dismissed",
+    )
+    p_dec_resolve.add_argument(
+        "decision_id",
+        nargs="?",
+        type=int,
+        default=None,
+        help="Decision ID to resolve",
+    )
+    p_dec_resolve.add_argument("--workspace", default=None, help="Resolve all open in workspace")
+    p_dec_resolve.add_argument("--dedupe-key", default=None, help="Resolve by dedupe key")
+    p_dec_resolve.add_argument("--all", action="store_true", help="Resolve all open decisions")
+    p_dec_resolve.add_argument(
+        "--dismiss",
+        action="store_true",
+        help="Mark matched decisions as dismissed instead of resolved",
+    )
+    p_dec_resolve.add_argument("--note", default=None, help="Resolution note")
+
+    p_auto_report = auto_sub.add_parser(
+        "report",
+        parents=[common],
+        help="Print a 0-token periodic summary report with sticky pending decisions",
+    )
+    p_auto_report.add_argument(
+        "--since-minutes",
+        type=float,
+        default=None,
+        help="Lookback window in minutes (defaults to time since last report or interval)",
+    )
+    p_auto_report.add_argument(
+        "--mark-reported",
+        action="store_true",
+        help="Advance last_report_at watermark after generating report",
+    )
+    p_auto_report.add_argument(
+        "--no-live",
+        action="store_true",
+        help="Read only from WAL SQLite without querying live Herdr snapshot",
+    )
+
+    p_auto_dash = auto_sub.add_parser(
+        "dashboard",
+        parents=[common],
+        help="Zero-token periodic terminal dashboard for `--launcher shell` tabs",
+    )
+    p_auto_dash.add_argument(
+        "--interval",
+        type=int,
+        default=DEFAULT_AUTO_REPORT_INTERVAL,
+        help=f"Refresh interval in seconds (default: {DEFAULT_AUTO_REPORT_INTERVAL})",
+    )
+    p_auto_dash.add_argument(
+        "--no-live",
+        action="store_true",
+        help="Do not query Herdr snapshot directly on each refresh",
+    )
+    p_auto_dash.add_argument(
+        "--no-clear",
+        action="store_true",
+        help="Append refreshes instead of clearing TTY screen",
+    )
+    p_auto_dash.add_argument(
+        "--once",
+        action="store_true",
+        help="Render one dashboard frame and exit",
+    )
+
+    p_auto_daemon = auto_sub.add_parser(
+        "daemon",
+        parents=[common],
+        help="Run the zero-token Herdr event watcher and 10-minute WAL SQLite reporter",
+    )
+    p_auto_daemon.add_argument(
+        "--interval",
+        type=int,
+        default=None,
+        help="Override report interval in seconds (default: DB config or 600)",
+    )
+    p_auto_daemon.add_argument(
+        "--no-verify-busy",
+        dest="verify_busy",
+        action="store_false",
+        default=True,
+        help="Skip Claude detection verification during event sync",
+    )
+    p_auto_daemon.add_argument(
+        "--once",
+        action="store_true",
+        help="Sync one snapshot, emit one report, and exit",
+    )
+    p_auto_daemon.add_argument(
+        "--report-file",
+        default=None,
+        help="Override latest Markdown report output file path",
+    )
+
+    p_auto_doctor = auto_sub.add_parser(
+        "doctor",
+        parents=[common],
+        help="Verify SQLite WAL health, paths, Herdr socket, and systemd user unit",
+    )
+    p_auto_doctor.add_argument(
+        "--require-systemd",
+        action="store_true",
+        help="Fail required checks if systemd user unit is missing",
+    )
+    p_auto_doctor.add_argument(
+        "--require-herdr",
+        action="store_true",
+        help="Fail required checks if Herdr socket is not currently reachable",
+    )
+
+    parser._subcommand_help_map = {  # type: ignore[attr-defined]
+        "tab": p_tab,
+        "pane": p_pane,
+        "auto": p_auto,
+        "decision": p_auto_decision,
+    }
     return parser
 
 
@@ -1392,11 +1628,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parser.print_help(sys.stdout)
             return EXIT_OK
 
+    if ns.command == "auto" and getattr(ns, "auto_command", None) == "decision":
+        if not getattr(ns, "decision_command", None):
+            help_map = getattr(parser, "_subcommand_help_map", {})
+            if "decision" in help_map:
+                help_map["decision"].print_help(sys.stdout)
+            return EXIT_OK
+
     self_workspace_id = env.get("HERDR_WORKSPACE_ID") or None
 
+    exit_code = EXIT_OK
     try:
         if ns.command == "auto":
-            output = _dispatch_auto(ns, env, mode)
+            output, exit_code = _dispatch_auto(ns, env, mode)
         else:
             socket_path = resolve_socket_path(getattr(ns, "socket", None), env)
             client = HerdrSocketClient(socket_path)
@@ -1425,7 +1669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if output:
         sys.stdout.write(output + "\n")
-    return EXIT_OK
+    return exit_code
 
 
 def resolve_fallback_mode(args_list: Sequence[str]) -> OutputMode:
@@ -1943,15 +2187,12 @@ def _dispatch(
             verified = verify_claude_busy([space], client.read_detection)
             space = verified[0]
 
+        auto_store = None
         auto_state_path = None
         auto_audit_path = None
         if ns.auto_action is not None:
-            state_dir = resolve_state_dir(env)
-            auto_state_path = resolve_auto_state_path(state_dir)
-            auto_audit_path = resolve_auto_audit_path(state_dir)
-            cur_auto, auto_warn = load_auto_state(auto_state_path)
-            if auto_warn and mode.fmt != "json":
-                sys.stderr.write(f"Warning: {auto_warn}\n")
+            auto_store, auto_state_path, auto_audit_path, _db = _open_auto_store(env)
+            cur_auto = auto_store.load_auto_state()
             budget = evaluate_auto_budget(
                 cur_auto,
                 workspace_id=space.workspace_id,
@@ -1979,9 +2220,7 @@ def _dispatch(
                     )
                     assert trip_err is not None
                     raise trip_err
-                trip_err = mutate_auto_state(
-                    auto_state_path,
-                    auto_audit_path,
+                trip_err = auto_store.mutate_auto_state(
                     lambda s: (lambda next_s, audit, _rec, err: (next_s, audit, err))(
                         *apply_auto_record(
                             s,
@@ -2024,10 +2263,9 @@ def _dispatch(
             send_keys=agent_send_keys,
         )
         if ns.auto_action is not None and not ns.dry_run:
+            assert auto_store is not None
             assert auto_state_path is not None and auto_audit_path is not None
-            rec, err = mutate_auto_state(
-                auto_state_path,
-                auto_audit_path,
+            rec, err = auto_store.mutate_auto_state(
                 lambda s: (lambda next_s, audit, rec, err: (next_s, audit, (rec, err)))(
                     *apply_auto_record(
                         s,
@@ -2189,6 +2427,20 @@ def _dispatch(
             if isinstance(raw_rotate_effort, str) and raw_rotate_effort.strip()
             else None
         )
+        auto_store, _st_path, _au_path, _db_path = _open_auto_store(env)
+        recent_audit = auto_store.read_recent_audit(limit=10)
+        auto_state = auto_store.load_auto_state()
+        open_decisions = auto_store.list_decisions(status="open", limit=50)
+        merged_decisions: list[str] = []
+        for dec in open_decisions:
+            loc = dec.workspace_id or dec.label or dec.ticket
+            label_text = f"[#{dec.id} {loc}] {dec.summary}" if loc else f"[#{dec.id}] {dec.summary}"
+            if label_text not in merged_decisions:
+                merged_decisions.append(label_text)
+        for item in ns.decision or ():
+            if item not in merged_decisions:
+                merged_decisions.append(item)
+
         plan = plan_rotate(
             caller=caller,
             tabs=tabs,
@@ -2199,14 +2451,12 @@ def _dispatch(
             prev_handoff=prev_handoff,
             cursor_name=ns.cursor,
             auto_config=ns.auto_config,
-            pending_decisions=ns.decision,
+            pending_decisions=merged_decisions,
             note=ns.note,
             force=bool(ns.force),
             model=rotate_model,
             effort=rotate_effort,
         )
-        recent_audit = read_recent_audit_lines(state_dir, limit=10)
-        auto_state, _ = load_auto_state(resolve_auto_state_path(state_dir))
         rotate_cursor_scope = resolve_cursor_scope(
             client.socket_path, caller.workspace_id, plan.cursor_name
         )
@@ -2731,15 +2981,29 @@ def _dispatch_pane(
     )
 
 
+def _open_auto_store(env: Mapping[str, str]):
+    state_dir = resolve_state_dir(env)
+    state_path = resolve_auto_state_path(state_dir)
+    audit_path = resolve_auto_audit_path(state_dir)
+    db_path = resolve_auto_db_path(state_dir)
+    store = AutoStore(
+        db_path,
+        legacy_state_path=state_path,
+        audit_jsonl_path=audit_path,
+    )
+    store.ensure_schema()
+    return store, state_path, audit_path, db_path
+
+
 def _dispatch_auto(
     ns: argparse.Namespace,
     env: dict[str, str],
     mode: OutputMode,
-) -> str:
+) -> tuple[str, int]:
     sub = ns.auto_command
     state_dir = resolve_state_dir(env)
-    state_path = resolve_auto_state_path(state_dir)
-    audit_path = resolve_auto_audit_path(state_dir)
+    store, state_path, audit_path, db_path = _open_auto_store(env)
+    lock_path = resolve_auto_daemon_lock_path(state_dir)
 
     if sub == "status":
         if ns.tail < 0:
@@ -2749,9 +3013,7 @@ def _dispatch_auto(
                 "Pass e.g. `--tail 10` or `--tail 0`.",
                 exit_code=EXIT_USAGE,
             )
-        state, warn = load_auto_state(state_path)
-        if warn and mode.fmt != "json":
-            sys.stderr.write(f"Warning: {warn}\n")
+        state = store.load_auto_state()
         if ns.workspace:
             ws = ns.workspace.strip()
             spaces_filtered = {k: v for k, v in state.spaces_map().items() if k == ws}
@@ -2768,21 +3030,31 @@ def _dispatch_auto(
             pr_norm = str(int(pr_clean))
             prs_filtered = {k: v for k, v in state.prs_map().items() if k == pr_norm}
             state = replace(state, prs=prs_filtered)
-        recent = tuple(read_recent_audit_lines(state_dir, limit=ns.tail))
-        return format_auto_status(
-            AutoStatusResult(
-                state=state,
-                state_path=str(state_path),
-                audit_path=str(audit_path),
-                recent_audit=recent,
+        recent = tuple(store.read_recent_audit(limit=ns.tail))
+        open_decisions = tuple(
+            store.list_decisions(
+                status="open", workspace_id=ns.workspace, pr_number=ns.pr, limit=50
+            )
+        )
+        return (
+            format_auto_status(
+                AutoStatusResult(
+                    state=state,
+                    state_path=str(state_path),
+                    audit_path=str(audit_path),
+                    recent_audit=recent,
+                    db_path=str(db_path),
+                    config=store.get_config(),
+                    open_decisions=open_decisions,
+                    daemon=store.get_daemon_health(lock_path=lock_path),
+                ),
+                mode,
             ),
-            mode,
+            EXIT_OK,
         )
 
     if sub == "check":
-        state, warn = load_auto_state(state_path)
-        if warn and mode.fmt != "json":
-            sys.stderr.write(f"Warning: {warn}\n")
+        state = store.load_auto_state()
         check_res = evaluate_auto_budget(
             state,
             workspace_id=ns.workspace,
@@ -2791,12 +3063,10 @@ def _dispatch_auto(
             max_consecutive=ns.max_consecutive,
             max_pr_sync=ns.max_pr_sync,
         )
-        return format_auto_check(check_res, mode)
+        return format_auto_check(check_res, mode), EXIT_OK
 
     if sub == "record":
-        rec, err = mutate_auto_state(
-            state_path,
-            audit_path,
+        rec, err = store.mutate_auto_state(
             lambda s: (lambda next_s, audit, rec, err: (next_s, audit, (rec, err)))(
                 *apply_auto_record(
                     s,
@@ -2820,12 +3090,10 @@ def _dispatch_auto(
         if err is not None:
             raise err
         assert rec is not None
-        return format_auto_record(rec, mode)
+        return format_auto_record(rec, mode), EXIT_OK
 
     if sub == "reset":
-        reset_res = mutate_auto_state(
-            state_path,
-            audit_path,
+        reset_res = store.mutate_auto_state(
             lambda s: apply_auto_reset(
                 s,
                 workspace_id=ns.workspace,
@@ -2835,7 +3103,147 @@ def _dispatch_auto(
                 state_path=str(state_path),
             ),
         )
-        return format_auto_reset(reset_res, mode)
+        return format_auto_reset(reset_res, mode), EXIT_OK
+
+    if sub == "enable":
+        cfg = store.update_config(
+            enabled=True,
+            report_interval_seconds=ns.interval,
+            wake_policy=ns.wake_policy,
+            auto_config_summary=ns.auto_config,
+            rotate_model=ns.model,
+            rotate_effort=ns.effort,
+        )
+        return format_auto_config(cfg, mode), EXIT_OK
+
+    if sub == "disable":
+        cfg = store.update_config(enabled=False)
+        return format_auto_config(cfg, mode), EXIT_OK
+
+    if sub == "decision":
+        dsub = ns.decision_command
+        if dsub == "add":
+            rec = store.add_decision(
+                summary=ns.summary,
+                category=ns.category,
+                workspace_id=ns.workspace,
+                label=ns.label,
+                cwd=ns.cwd,
+                ticket=ns.ticket,
+                pr_number=ns.pr,
+                tracker_id=ns.tracker,
+                recommendation=ns.recommendation,
+                detail=ns.detail,
+                dedupe_key=ns.dedupe_key,
+            )
+            return format_auto_decision([rec], mode, action="added"), EXIT_OK
+        if dsub == "list":
+            items = store.list_decisions(
+                status=ns.status,
+                workspace_id=ns.workspace,
+                pr_number=ns.pr,
+                limit=int(ns.limit),
+            )
+            return format_auto_decision_list(items, mode), EXIT_OK
+        if dsub == "resolve":
+            status_val = "dismissed" if ns.dismiss else "resolved"
+            items = store.resolve_decisions(
+                decision_id=ns.decision_id,
+                dedupe_key=ns.dedupe_key,
+                workspace_id=ns.workspace,
+                resolve_all=bool(ns.all),
+                status=status_val,
+                note=ns.note,
+            )
+            return format_auto_decision(items, mode, action=status_val), EXIT_OK
+        raise CliError(
+            "UNKNOWN_COMMAND",
+            f"Unsupported auto decision command {dsub!r}.",
+            "Run `hcmd auto decision --help`.",
+            exit_code=EXIT_USAGE,
+        )
+
+    if sub == "report":
+        since_ts = None
+        if ns.since_minutes is not None:
+            if ns.since_minutes <= 0:
+                raise CliError(
+                    "INVALID_SINCE",
+                    "--since-minutes must be positive.",
+                    "Pass e.g. `--since-minutes 10`.",
+                    exit_code=EXIT_USAGE,
+                )
+            import time as _time
+
+            since_ts = _time.time() - float(ns.since_minutes) * 60.0
+        live_refreshed = False
+        if not ns.no_live:
+            sock_path = resolve_daemon_socket_path(getattr(ns, "socket", None), env)
+            self_ws = env.get("HERDR_WORKSPACE_ID") if env.get("HERDR_ENV") == "1" else None
+            try:
+                client = HerdrSocketClient(sock_path)
+                run_auto_daemon_cycle(
+                    store,
+                    client,
+                    self_workspace_id=self_ws,
+                    verify_busy=True,
+                )
+                live_refreshed = True
+            except (CliError, OSError):
+                live_refreshed = False
+        report = store.build_report(
+            since_ts=since_ts,
+            mark_reported=bool(ns.mark_reported),
+            live_refreshed=live_refreshed,
+            lock_path=lock_path,
+        )
+        return format_auto_report(report, mode), EXIT_OK
+
+    if sub == "dashboard":
+        sock_path = (
+            None if ns.no_live else resolve_daemon_socket_path(getattr(ns, "socket", None), env)
+        )
+        rc = run_auto_dashboard(
+            state_dir=state_dir,
+            socket_path=sock_path,
+            interval=int(ns.interval),
+            live=not bool(ns.no_live),
+            clear_screen=not bool(ns.no_clear),
+            once=bool(ns.once),
+            output_stream=sys.stdout,
+            env=env,
+        )
+        return "", rc
+
+    if sub == "daemon":
+        from pathlib import Path as _Path
+
+        sock_path = resolve_daemon_socket_path(getattr(ns, "socket", None), env)
+        report_file = (
+            _Path(ns.report_file).expanduser()
+            if ns.report_file
+            else resolve_latest_report_path(state_dir)
+        )
+        rc = run_auto_daemon(
+            state_dir=state_dir,
+            socket_path=sock_path,
+            interval_override=ns.interval,
+            verify_busy=bool(ns.verify_busy),
+            once=bool(ns.once),
+            report_path=report_file,
+            output_stream=sys.stdout,
+            env=env,
+        )
+        return "", rc
+
+    if sub == "doctor":
+        doc_res = evaluate_auto_doctor(
+            env=env,
+            explicit_socket=getattr(ns, "socket", None),
+            require_systemd=bool(ns.require_systemd),
+            require_herdr=bool(ns.require_herdr),
+        )
+        return format_auto_doctor(doc_res, mode), (EXIT_OK if doc_res.ok else EXIT_DOMAIN)
 
     raise CliError(
         "UNKNOWN_COMMAND",

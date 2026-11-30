@@ -1,4 +1,5 @@
 mod hcmd
+mod daemon
 
 # Show available recipes.
 default:

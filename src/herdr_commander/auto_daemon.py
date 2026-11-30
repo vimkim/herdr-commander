@@ -1,0 +1,608 @@
+"""Zero-token `/hcmd-auto` watcher daemon, periodic reporter, dashboard, and doctor."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import IO, Any
+
+from .auto_store import (
+    AutoStore,
+    acquire_daemon_lock,
+    format_epoch_hm,
+    install_stop_signal_handlers,
+    resolve_auto_daemon_lock_path,
+    resolve_auto_db_path,
+    resolve_latest_report_path,
+    resolve_reports_log_path,
+)
+from .formatters import OutputMode, format_auto_report
+from .herdr_client import HerdrSocketClient, resolve_auto_state_path, resolve_state_dir
+from .models import (
+    DEFAULT_AUTO_REPORT_INTERVAL,
+    AutoDoctorCheck,
+    AutoDoctorResult,
+    AutoReportResult,
+    CliError,
+    RebindResult,
+    SpaceSnapshot,
+)
+from .orchestrate import compact_peek_text
+from .snapshot import (
+    parse_snapshot,
+    parse_workspace_tabs,
+    verify_claude_busy,
+    verify_subtabs_claude_busy,
+)
+
+_BACKOFF_SCHEDULE = (2.0, 5.0, 10.0, 30.0)
+_SYSTEMD_UNIT_NAME = "herdr-commander-auto.service"
+
+
+def resolve_daemon_socket_path(explicit_socket: str | None, env: Mapping[str, str]) -> str:
+    """Resolve Herdr Unix socket path even outside `HERDR_ENV=1` (e.g. systemd)."""
+    if explicit_socket and explicit_socket.strip():
+        return explicit_socket.strip()
+    sock = env.get("HERDR_SOCKET_PATH", "").strip()
+    if sock:
+        return sock
+    config_home = env.get("XDG_CONFIG_HOME", "").strip() or str(Path.home() / ".config")
+    return str(Path(config_home).expanduser() / "herdr" / "herdr.sock")
+
+
+def resolve_systemd_unit_path(env: Mapping[str, str]) -> Path:
+    """Return expected path to the user-level systemd service unit."""
+    config_home = env.get("XDG_CONFIG_HOME", "").strip() or str(Path.home() / ".config")
+    return Path(config_home).expanduser() / "systemd" / "user" / _SYSTEMD_UNIT_NAME
+
+
+def _write_text_atomic_file(path: Path, text: str, *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _collect_live_pane_ids(raw_snap: dict[str, Any], spaces: Sequence[SpaceSnapshot]) -> list[str]:
+    pane_ids: list[str] = []
+    for space in spaces:
+        if space.is_self or space.deleted_hint:
+            continue
+        for tab in parse_workspace_tabs(raw_snap, space.workspace_id):
+            for pane in tab.panes:
+                pane_ids.append(pane.pane_id)
+    return pane_ids
+
+
+def _fetch_blocked_snippets(
+    raw_snap: dict[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    client: HerdrSocketClient,
+) -> dict[str, str]:
+    snippets: dict[str, str] = {}
+    for space in spaces:
+        if space.is_self or space.deleted_hint:
+            continue
+        is_primary_blocked = space.attention == "blocked"
+        is_subtab_blocked = space.sub_tabs.any_blocked
+        if not (is_primary_blocked or is_subtab_blocked):
+            continue
+        target_pane_id: str | None = None
+        has_agent = True
+        if is_primary_blocked and space.primary_pane is not None:
+            target_pane_id = space.primary_pane.pane_id
+            has_agent = space.primary_pane.agent_kind is not None
+        elif is_subtab_blocked:
+            primary_id = space.primary_pane.pane_id if space.primary_pane else None
+            for tab in parse_workspace_tabs(raw_snap, space.workspace_id):
+                for pane in tab.panes:
+                    if pane.pane_id != primary_id and pane.effective_status == "blocked":
+                        target_pane_id = pane.pane_id
+                        has_agent = pane.agent_kind is not None
+                        break
+                if target_pane_id:
+                    break
+        if not target_pane_id:
+            continue
+        try:
+            read = client.read_pane(
+                target_pane_id,
+                has_agent=has_agent,
+                source="recent-unwrapped",
+                lines=10,
+                timeout=3.0,
+            )
+            text, _ = compact_peek_text(str(read.get("text") or ""), max_chars=400)
+            if text.strip():
+                snippets[space.workspace_id] = text.strip()
+        except (CliError, ValueError, KeyError, TypeError):
+            continue
+    return snippets
+
+
+def run_auto_daemon_cycle(
+    store: AutoStore,
+    client: HerdrSocketClient,
+    *,
+    self_workspace_id: str | None = None,
+    verify_busy: bool = True,
+    peek_blocked: bool = True,
+    now_fn: Callable[[], float] = time.time,
+) -> tuple[RebindResult, dict[str, Any], list[SpaceSnapshot]]:
+    """Run one zero-token snapshot -> natural-key sync -> SQLite commit cycle."""
+    raw_snap = client.snapshot()
+    spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
+    if verify_busy:
+        spaces = verify_claude_busy(spaces, client.read_detection)
+        spaces = verify_subtabs_claude_busy(raw_snap, spaces, client.read_detection)
+    snippets = _fetch_blocked_snippets(raw_snap, spaces, client) if peek_blocked else {}
+    rebind = store.sync_live_spaces(
+        spaces,
+        blocked_snippets=snippets,
+        source="daemon",
+        now=now_fn(),
+    )
+    return rebind, raw_snap, spaces
+
+
+def emit_periodic_report(
+    store: AutoStore,
+    *,
+    report_path: Path,
+    log_path: Path | None,
+    stream: IO[str] | None,
+    lock_path: Path,
+    now: float | None = None,
+    since_ts: float | None = None,
+    mark_reported: bool = True,
+    live_refreshed: bool = False,
+) -> tuple[AutoReportResult, str]:
+    """Build and write a human/markdown report to `latest-report.md`, log, and stream."""
+    report = store.build_report(
+        since_ts=since_ts,
+        now=now,
+        mark_reported=mark_reported,
+        live_refreshed=live_refreshed,
+        lock_path=lock_path,
+    )
+    rendered = format_auto_report(
+        report,
+        OutputMode(fmt="human", color=False, is_tty_stdout=False, is_tty_stderr=False),
+    )
+    _write_text_atomic_file(report_path, rendered + "\n", mode=0o600)
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = format_epoch_hm(report.generated_at)
+        divider = f"\n=== Report @ {stamp} ===\n"
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(divider + rendered + "\n")
+            handle.flush()
+    if stream is not None:
+        stream.write(rendered + "\n")
+        stream.flush()
+    return report, rendered
+
+
+def _sleep_interruptible(seconds: float, stop_event: threading.Event) -> None:
+    stop_event.wait(timeout=max(0.0, seconds))
+
+
+def run_auto_daemon(
+    *,
+    state_dir: Path,
+    socket_path: str,
+    interval_override: int | None = None,
+    verify_busy: bool = True,
+    once: bool = False,
+    report_path: Path | None = None,
+    output_stream: IO[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    client_factory: Callable[[str], HerdrSocketClient] = HerdrSocketClient,
+    stop_event: threading.Event | None = None,
+    install_signals: bool = True,
+) -> int:
+    """Run the persistent zero-token Herdr watcher & periodic SQLite reporter."""
+    if interval_override is not None and interval_override <= 0:
+        raise CliError(
+            "INVALID_INTERVAL",
+            f"--interval must be a positive integer, got {interval_override!r}.",
+            "Pass e.g. `--interval 600`.",
+        )
+    store = AutoStore(
+        resolve_auto_db_path(state_dir),
+        legacy_state_path=resolve_auto_state_path(state_dir),
+    )
+    store.ensure_schema()
+    lock_path = resolve_auto_daemon_lock_path(state_dir)
+    target_report_path = report_path or resolve_latest_report_path(state_dir)
+    log_path = resolve_reports_log_path(state_dir)
+    self_ws = (env or {}).get("HERDR_WORKSPACE_ID") if (env or {}).get("HERDR_ENV") == "1" else None
+
+    stop = stop_event or threading.Event()
+    restore_signals = install_stop_signal_handlers(stop.set) if install_signals else (lambda: None)
+
+    try:
+        with acquire_daemon_lock(lock_path) as pid:
+            store.set_daemon_heartbeat(pid=pid, herdr_connected=None)
+            store.record_activity_event(
+                event_type="daemon_started",
+                summary=f"Auto daemon started (pid={pid})",
+                source="daemon",
+            )
+
+            client = client_factory(socket_path)
+            if once:
+                live_ok = False
+                try:
+                    run_auto_daemon_cycle(
+                        store,
+                        client,
+                        self_workspace_id=self_ws,
+                        verify_busy=verify_busy,
+                    )
+                    store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
+                    live_ok = True
+                except (CliError, OSError):
+                    store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
+                emit_periodic_report(
+                    store,
+                    report_path=target_report_path,
+                    log_path=log_path,
+                    stream=output_stream,
+                    lock_path=lock_path,
+                    mark_reported=True,
+                    live_refreshed=live_ok,
+                )
+                store.set_daemon_heartbeat(pid=None, herdr_connected=live_ok)
+                return 0
+
+            def current_interval() -> int:
+                if interval_override is not None:
+                    return interval_override
+                cfg = store.get_config()
+                return max(5, cfg.report_interval_seconds or DEFAULT_AUTO_REPORT_INTERVAL)
+
+            next_report_mono = time.monotonic() + current_interval()
+            last_prune_mono = time.monotonic()
+            backoff_idx = 0
+
+            while not stop.is_set():
+                interval_sec = current_interval()
+                now_mono = time.monotonic()
+                if now_mono - last_prune_mono >= 3600.0:
+                    store.prune_old_events()
+                    last_prune_mono = now_mono
+
+                try:
+                    _, raw_snap, spaces = run_auto_daemon_cycle(
+                        store,
+                        client,
+                        self_workspace_id=self_ws,
+                        verify_busy=verify_busy,
+                    )
+                    store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
+                    backoff_idx = 0
+                except (CliError, OSError):
+                    store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
+                    if time.monotonic() >= next_report_mono:
+                        emit_periodic_report(
+                            store,
+                            report_path=target_report_path,
+                            log_path=log_path,
+                            stream=output_stream,
+                            lock_path=lock_path,
+                            mark_reported=True,
+                            live_refreshed=False,
+                        )
+                        next_report_mono = time.monotonic() + current_interval()
+                    delay = _BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)]
+                    backoff_idx += 1
+                    wait_sec = min(delay, max(0.5, next_report_mono - time.monotonic()))
+                    _sleep_interruptible(wait_sec, stop)
+                    continue
+
+                if time.monotonic() >= next_report_mono:
+                    emit_periodic_report(
+                        store,
+                        report_path=target_report_path,
+                        log_path=log_path,
+                        stream=output_stream,
+                        lock_path=lock_path,
+                        mark_reported=True,
+                        live_refreshed=True,
+                    )
+                    next_report_mono = time.monotonic() + interval_sec
+
+                pane_ids = _collect_live_pane_ids(raw_snap, spaces)
+                known_panes = set(pane_ids)
+                deadline = next_report_mono
+                try:
+                    last_sync_mono = 0.0
+                    for _ev in client.subscribe_events(
+                        pane_ids,
+                        deadline=deadline,
+                        stop_event=stop,
+                    ):
+                        if stop.is_set():
+                            break
+                        now_ev = time.monotonic()
+                        if now_ev - last_sync_mono < 0.5:
+                            _sleep_interruptible(min(0.5, max(0.0, deadline - now_ev)), stop)
+                        if stop.is_set():
+                            break
+                        _, ev_snap, ev_spaces = run_auto_daemon_cycle(
+                            store,
+                            client,
+                            self_workspace_id=self_ws,
+                            verify_busy=verify_busy,
+                        )
+                        last_sync_mono = time.monotonic()
+                        store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
+                        new_panes = set(_collect_live_pane_ids(ev_snap, ev_spaces))
+                        if new_panes - known_panes:
+                            # Re-subscribe so newly spawned worker panes send agent_status events.
+                            break
+                        if time.monotonic() >= next_report_mono:
+                            emit_periodic_report(
+                                store,
+                                report_path=target_report_path,
+                                log_path=log_path,
+                                stream=output_stream,
+                                lock_path=lock_path,
+                                mark_reported=True,
+                                live_refreshed=True,
+                            )
+                            next_report_mono = time.monotonic() + current_interval()
+                            break
+                except (CliError, OSError):
+                    store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
+                    if not stop.is_set():
+                        _sleep_interruptible(1.0, stop)
+
+                if not stop.is_set() and time.monotonic() >= next_report_mono:
+                    emit_periodic_report(
+                        store,
+                        report_path=target_report_path,
+                        log_path=log_path,
+                        stream=output_stream,
+                        lock_path=lock_path,
+                        mark_reported=True,
+                        live_refreshed=True,
+                    )
+                    next_report_mono = time.monotonic() + current_interval()
+
+            store.record_activity_event(
+                event_type="daemon_stopped",
+                summary="Auto daemon stopped gracefully",
+                source="daemon",
+            )
+            store.set_daemon_heartbeat(pid=None, herdr_connected=None)
+            return 0
+    finally:
+        restore_signals()
+
+
+def run_auto_dashboard(
+    *,
+    state_dir: Path,
+    socket_path: str | None,
+    interval: int = DEFAULT_AUTO_REPORT_INTERVAL,
+    live: bool = True,
+    clear_screen: bool = True,
+    once: bool = False,
+    output_stream: IO[str],
+    env: Mapping[str, str] | None = None,
+    client_factory: Callable[[str], HerdrSocketClient] = HerdrSocketClient,
+    stop_event: threading.Event | None = None,
+    install_signals: bool = True,
+) -> int:
+    """Zero-token periodic terminal dashboard for `--launcher shell` tabs."""
+    if interval <= 0:
+        raise CliError(
+            "INVALID_INTERVAL",
+            f"--interval must be a positive integer, got {interval!r}.",
+            "Pass e.g. `--interval 600`.",
+        )
+    store = AutoStore(
+        resolve_auto_db_path(state_dir),
+        legacy_state_path=resolve_auto_state_path(state_dir),
+    )
+    store.ensure_schema()
+    lock_path = resolve_auto_daemon_lock_path(state_dir)
+    self_ws = (env or {}).get("HERDR_WORKSPACE_ID") if (env or {}).get("HERDR_ENV") == "1" else None
+
+    stop = stop_event or threading.Event()
+    restore_signals = install_stop_signal_handlers(stop.set) if install_signals else (lambda: None)
+    try:
+        while not stop.is_set():
+            refreshed = False
+            if live and socket_path:
+                try:
+                    client = client_factory(socket_path)
+                    run_auto_daemon_cycle(
+                        store,
+                        client,
+                        self_workspace_id=self_ws,
+                        verify_busy=True,
+                    )
+                    refreshed = True
+                except (CliError, OSError):
+                    refreshed = False
+            report = store.build_report(
+                mark_reported=False,
+                live_refreshed=refreshed,
+                lock_path=lock_path,
+            )
+            rendered = format_auto_report(
+                report,
+                OutputMode(fmt="human", color=False, is_tty_stdout=False, is_tty_stderr=False),
+            )
+            if clear_screen and hasattr(output_stream, "isatty") and output_stream.isatty():
+                output_stream.write("\033[2J\033[H")
+            else:
+                output_stream.write("\n")
+            output_stream.write(rendered + "\n")
+            output_stream.flush()
+            if once:
+                return 0
+            stop.wait(timeout=float(interval))
+        return 0
+    finally:
+        restore_signals()
+
+
+def evaluate_auto_doctor(
+    *,
+    env: Mapping[str, str],
+    explicit_socket: str | None = None,
+    require_systemd: bool = False,
+    require_herdr: bool = False,
+    client_factory: Callable[[str], HerdrSocketClient] = HerdrSocketClient,
+) -> AutoDoctorResult:
+    """Verify SQLite WAL health, writable state dir, CLI path, Herdr socket, and systemd unit."""
+    state_dir = resolve_state_dir(env)
+    db_path = resolve_auto_db_path(state_dir)
+    sock_path = resolve_daemon_socket_path(explicit_socket, env)
+    checks: list[AutoDoctorCheck] = []
+
+    # 1. State directory writability
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        probe = state_dir / f".doctor-probe-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        checks.append(
+            AutoDoctorCheck(
+                name="state_dir",
+                ok=True,
+                required=True,
+                detail=f"writable ({state_dir})",
+            )
+        )
+    except OSError as exc:
+        checks.append(
+            AutoDoctorCheck(
+                name="state_dir",
+                ok=False,
+                required=True,
+                detail=f"not writable ({state_dir}): {exc}",
+                remedy=f"Check permissions on {state_dir}.",
+            )
+        )
+
+    # 2. SQLite WAL health
+    try:
+        store = AutoStore(db_path, legacy_state_path=resolve_auto_state_path(state_dir))
+        store.ensure_schema()
+        wal_ok, j_mode, q_msg = store.quick_check()
+        checks.append(
+            AutoDoctorCheck(
+                name="sqlite_wal",
+                ok=wal_ok,
+                required=True,
+                detail=f"journal_mode={j_mode}, quick_check={q_msg}",
+                remedy=None if wal_ok else f"Inspect SQLite DB at {db_path}.",
+            )
+        )
+    except Exception as exc:
+        checks.append(
+            AutoDoctorCheck(
+                name="sqlite_wal",
+                ok=False,
+                required=True,
+                detail=f"SQLite error: {exc}",
+                remedy=f"Inspect SQLite DB permissions or corruption at {db_path}.",
+            )
+        )
+
+    # 3. `hcmd` binary discoverable on PATH
+    hcmd_bin = shutil.which("hcmd", path=env.get("PATH"))
+    checks.append(
+        AutoDoctorCheck(
+            name="hcmd_bin",
+            ok=hcmd_bin is not None,
+            required=True,
+            detail=hcmd_bin or "not found on PATH",
+            remedy=None if hcmd_bin else "Run `just sync` from main checkout.",
+        )
+    )
+
+    # 4. Herdr socket reachability
+    herdr_ok = False
+    herdr_detail = f"unreachable ({sock_path})"
+    if Path(sock_path).exists():
+        try:
+            snap = client_factory(sock_path).snapshot(timeout=2.0)
+            ws_list = snap.get("workspaces")
+            ws_count = len(ws_list) if isinstance(ws_list, list) else 0
+            herdr_ok = True
+            herdr_detail = f"connected ({sock_path}, workspaces={ws_count})"
+        except (CliError, OSError) as exc:
+            herdr_detail = f"error ({sock_path}): {exc}"
+    checks.append(
+        AutoDoctorCheck(
+            name="herdr_socket",
+            ok=herdr_ok,
+            required=require_herdr,
+            detail=herdr_detail,
+            remedy=None
+            if herdr_ok
+            else "Start Herdr server or pass `--socket <path>` (daemon retries automatically).",
+        )
+    )
+
+    # 5. systemd --user & service unit & linger
+    unit_path = resolve_systemd_unit_path(env)
+    systemctl = shutil.which("systemctl", path=env.get("PATH"))
+    unit_exists = unit_path.exists()
+    systemd_ok = False
+    systemd_detail = "systemctl not found"
+    if systemctl:
+        try:
+            proc = subprocess.run(
+                [systemctl, "--user", "is-enabled", _SYSTEMD_UNIT_NAME],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            enabled_str = (proc.stdout or proc.stderr).strip() or f"exit={proc.returncode}"
+            systemd_ok = unit_exists
+            unit_tag = "present" if unit_exists else "missing"
+            systemd_detail = f"unit={unit_tag} ({unit_path}), state={enabled_str}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            systemd_detail = f"systemctl --user probe failed: {exc}"
+    checks.append(
+        AutoDoctorCheck(
+            name="systemd_unit",
+            ok=systemd_ok,
+            required=require_systemd,
+            detail=systemd_detail,
+            remedy=None if systemd_ok else "Run `just daemon::setup` to render the systemd unit.",
+        )
+    )
+
+    overall_ok = all(chk.ok for chk in checks if chk.required)
+    return AutoDoctorResult(
+        ok=overall_ok,
+        db_path=str(db_path),
+        socket_path=sock_path,
+        checks=tuple(checks),
+    )

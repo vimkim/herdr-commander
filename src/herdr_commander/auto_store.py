@@ -1,0 +1,1712 @@
+"""WAL-mode SQLite persistence for `/hcmd-auto` state, sticky decisions, and reports."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import signal
+import sqlite3
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, TypeVar
+
+from .models import (
+    DEFAULT_AUTO_MAX_CONSECUTIVE,
+    DEFAULT_AUTO_MAX_PR_SYNC,
+    EXIT_DOMAIN,
+    EXIT_USAGE,
+    VALID_DECISION_CATEGORIES,
+    VALID_DECISION_STATUSES,
+    VALID_EFFORT_LEVELS,
+    VALID_WAKE_POLICIES,
+    ActivityEventRecord,
+    AutoModeConfig,
+    AutoPrState,
+    AutoReportResult,
+    AutoSpaceState,
+    AutoState,
+    CliError,
+    DaemonHealth,
+    DecisionRecord,
+    RebindResult,
+    SpaceBindingRecord,
+    SpaceSnapshot,
+)
+
+_T = TypeVar("_T")
+_PR_HINT_RE = re.compile(r"(?:^|[/\-_])pr[-_]?(\d+)(?:$|[^0-9])", re.IGNORECASE)
+
+
+def resolve_auto_db_path(state_dir: Path) -> Path:
+    """Return path to the WAL-mode SQLite database for `/hcmd-auto`."""
+    return state_dir / "auto.db"
+
+
+def resolve_auto_daemon_lock_path(state_dir: Path) -> Path:
+    """Return path to the single-instance flock file for `hcmd auto daemon`."""
+    return state_dir / "auto-daemon.lock"
+
+
+def resolve_latest_report_path(state_dir: Path) -> Path:
+    """Return path to the latest rendered 10-minute Markdown report."""
+    return state_dir / "latest-report.md"
+
+
+def resolve_reports_log_path(state_dir: Path) -> Path:
+    """Return path to the rolling plain-text report history log."""
+    return state_dir / "reports.log"
+
+
+def extract_pr_hint(label: str | None = None, cwd: str | None = None) -> str | None:
+    """Best-effort numeric PR extraction from workspace label or worktree path."""
+    for text in (label or "", os.path.basename((cwd or "").rstrip("/"))):
+        match = _PR_HINT_RE.search(text)
+        if match:
+            return str(int(match.group(1)))
+    return None
+
+
+def compute_space_binding_key(
+    *,
+    pr_number: str | None = None,
+    ticket: str | None = None,
+    cwd: str | None = None,
+    label: str | None = None,
+    workspace_id: str | None = None,
+) -> str:
+    """Compute a stable natural key for a workspace across Herdr/host restarts."""
+    if pr_number and str(pr_number).strip().lstrip("#").isdigit():
+        return f"pr:{int(str(pr_number).strip().lstrip('#'))}"
+    if ticket and ticket.strip():
+        return f"ticket:{ticket.strip().upper()}"
+    if cwd and cwd.strip():
+        norm_cwd = os.path.normpath(os.path.abspath(os.path.expanduser(cwd.strip())))
+        return f"cwd:{norm_cwd}"
+    if label and label.strip():
+        return f"label:{label.strip().lower()}"
+    if workspace_id and workspace_id.strip():
+        return f"ws:{workspace_id.strip()}"
+    return "ws:unknown"
+
+
+def binding_key_for_space(space: SpaceSnapshot) -> str:
+    """Compute natural binding key for a live parsed `SpaceSnapshot`."""
+    cwd = space.primary_pane.cwd if space.primary_pane else None
+    pr_num = extract_pr_hint(space.label, cwd)
+    return compute_space_binding_key(
+        pr_number=pr_num,
+        ticket=space.ticket_key,
+        cwd=cwd,
+        label=space.label,
+        workspace_id=space.workspace_id,
+    )
+
+
+def _norm_pr(pr_number: str | None) -> str | None:
+    if pr_number is None:
+        return None
+    clean = str(pr_number).strip().lstrip("#").strip()
+    if not clean:
+        return None
+    if not clean.isdigit():
+        raise CliError(
+            "INVALID_PR",
+            f"PR number must be numeric, got {pr_number!r}.",
+            "Pass a numeric PR number such as `--pr 1234`.",
+            exit_code=EXIT_USAGE,
+        )
+    return str(int(clean))
+
+
+def _norm_cwd(cwd: str | None) -> str | None:
+    if cwd is None or not cwd.strip():
+        return None
+    return os.path.normpath(os.path.abspath(os.path.expanduser(cwd.strip())))
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _probe_lock_pid(lock_path: Path) -> tuple[bool, int | None]:
+    if not lock_path.exists():
+        return False, None
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except OSError:
+        return False, None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                raw = lock_path.read_text(encoding="utf-8").strip()
+                pid = int(raw) if raw.isdigit() else None
+            except OSError:
+                pid = None
+            return True, pid
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False, None
+    finally:
+        os.close(fd)
+
+
+class AutoStore:
+    """Thread/process-safe WAL-mode SQLite store for `/hcmd-auto`."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        legacy_state_path: Path | None = None,
+        audit_jsonl_path: Path | None = None,
+    ) -> None:
+        self.db_path = db_path
+        self.legacy_state_path = legacy_state_path
+        self.audit_jsonl_path = audit_jsonl_path
+        self._schema_ready = False
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        existed = self.db_path.exists()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA foreign_keys = ON")
+            if not existed:
+                try:
+                    os.chmod(self.db_path, 0o600)
+                except OSError:
+                    pass
+            if not self._schema_ready:
+                self._ensure_schema_on(conn)
+                self._schema_ready = True
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _write_tx(self, conn: sqlite3.Connection) -> Iterator[None]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        else:
+            conn.execute("COMMIT")
+
+    def ensure_schema(self) -> None:
+        """Create SQLite WAL schema and migrate legacy `auto-state.json` once."""
+        with self._connect():
+            pass
+
+    def _ensure_schema_on(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS auto_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    report_interval_seconds INTEGER NOT NULL DEFAULT 600,
+                    wake_policy TEXT NOT NULL DEFAULT 'all',
+                    auto_config_summary TEXT,
+                    rotate_model TEXT,
+                    rotate_effort TEXT,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+                INSERT OR IGNORE INTO auto_config (
+                    id, enabled, report_interval_seconds, wake_policy, updated_at
+                )
+                VALUES (1, 0, 600, 'all', 0.0);
+
+                CREATE TABLE IF NOT EXISTS space_bindings (
+                    binding_key TEXT PRIMARY KEY,
+                    workspace_id TEXT,
+                    pane_id TEXT,
+                    label TEXT,
+                    cwd TEXT,
+                    ticket TEXT,
+                    pr_number TEXT,
+                    tracker_id INTEGER,
+                    attention TEXT,
+                    agent_kind TEXT,
+                    agent_status TEXT,
+                    subtabs_working INTEGER NOT NULL DEFAULT 0,
+                    subtabs_blocked INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_space_bindings_ws ON space_bindings(workspace_id);
+
+                CREATE TABLE IF NOT EXISTS decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dedupe_key TEXT,
+                    binding_key TEXT,
+                    workspace_id TEXT,
+                    label TEXT,
+                    cwd TEXT,
+                    ticket TEXT,
+                    pr_number TEXT,
+                    tracker_id INTEGER,
+                    category TEXT NOT NULL DEFAULT 'decision',
+                    summary TEXT NOT NULL,
+                    recommendation TEXT,
+                    detail TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    resolution_note TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    resolved_at REAL,
+                    last_reported_at REAL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_open_dedupe
+                    ON decisions(dedupe_key) WHERE status = 'open' AND dedupe_key IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
+
+                CREATE TABLE IF NOT EXISTS activity_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    binding_key TEXT,
+                    workspace_id TEXT,
+                    label TEXT,
+                    event_type TEXT NOT NULL,
+                    attention TEXT,
+                    prev_attention TEXT,
+                    summary TEXT NOT NULL,
+                    detail TEXT,
+                    source TEXT NOT NULL DEFAULT 'daemon'
+                );
+                CREATE INDEX IF NOT EXISTS idx_activity_events_ts ON activity_events(ts);
+
+                CREATE TABLE IF NOT EXISTS circuit_breaker_spaces (
+                    workspace_id TEXT PRIMARY KEY,
+                    binding_key TEXT,
+                    consecutive INTEGER NOT NULL DEFAULT 0,
+                    tripped INTEGER NOT NULL DEFAULT 0,
+                    last_action TEXT,
+                    last_reason TEXT,
+                    last_outcome TEXT,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE TABLE IF NOT EXISTS circuit_breaker_prs (
+                    pr_number TEXT PRIMARY KEY,
+                    sync_count INTEGER NOT NULL DEFAULT 0,
+                    tripped INTEGER NOT NULL DEFAULT 0,
+                    last_workspace_id TEXT,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    ts_epoch REAL NOT NULL,
+                    workspace_id TEXT,
+                    pr_number TEXT,
+                    tracker_id INTEGER,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    consecutive INTEGER,
+                    pr_sync_count INTEGER,
+                    policy TEXT,
+                    raw_json TEXT NOT NULL
+                );
+                """
+        )
+        with self._write_tx(conn):
+            migrated = conn.execute(
+                "SELECT value FROM meta WHERE key = 'legacy_migrated'"
+            ).fetchone()
+            if migrated is None:
+                self._migrate_legacy_files_locked(conn)
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_migrated', '1')"
+                )
+
+    def _migrate_legacy_files_locked(self, conn: sqlite3.Connection) -> None:
+        if self.legacy_state_path and self.legacy_state_path.exists():
+            try:
+                parsed = json.loads(self.legacy_state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                state = AutoState.from_dict(parsed)
+                self._write_auto_state_rows(conn, state)
+
+    def _write_auto_state_rows(self, conn: sqlite3.Connection, state: AutoState) -> None:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('cb_max_consecutive', ?)",
+            (str(state.max_consecutive),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('cb_max_pr_sync', ?)",
+            (str(state.max_pr_sync),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('cb_updated_at', ?)",
+            (str(state.updated_at),),
+        )
+        conn.execute("DELETE FROM circuit_breaker_spaces")
+        for wid, sp in state.spaces_map().items():
+            b_row = conn.execute(
+                "SELECT binding_key FROM space_bindings WHERE workspace_id = ? LIMIT 1",
+                (wid,),
+            ).fetchone()
+            bkey = str(b_row["binding_key"]) if b_row else None
+            conn.execute(
+                """
+                INSERT INTO circuit_breaker_spaces (
+                    workspace_id, binding_key, consecutive, tripped,
+                    last_action, last_reason, last_outcome, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    wid,
+                    bkey,
+                    sp.consecutive,
+                    int(sp.tripped),
+                    sp.last_action,
+                    sp.last_reason,
+                    sp.last_outcome,
+                    sp.updated_at,
+                ),
+            )
+        conn.execute("DELETE FROM circuit_breaker_prs")
+        for pr_num, pr in state.prs_map().items():
+            conn.execute(
+                """
+                INSERT INTO circuit_breaker_prs (
+                    pr_number, sync_count, tripped, last_workspace_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    pr_num,
+                    pr.sync_count,
+                    int(pr.tripped),
+                    pr.last_workspace_id,
+                    pr.updated_at,
+                ),
+            )
+
+    def _read_auto_state_locked(self, conn: sqlite3.Connection) -> AutoState:
+        meta_rows = {
+            str(r["key"]): str(r["value"])
+            for r in conn.execute(
+                "SELECT key, value FROM meta WHERE key IN "
+                "('cb_max_consecutive', 'cb_max_pr_sync', 'cb_updated_at')"
+            ).fetchall()
+        }
+        max_c = int(meta_rows.get("cb_max_consecutive") or DEFAULT_AUTO_MAX_CONSECUTIVE)
+        max_p = int(meta_rows.get("cb_max_pr_sync") or DEFAULT_AUTO_MAX_PR_SYNC)
+        updated_at = float(meta_rows.get("cb_updated_at") or 0.0)
+
+        spaces: dict[str, AutoSpaceState] = {}
+        for r in conn.execute("SELECT * FROM circuit_breaker_spaces").fetchall():
+            wid = str(r["workspace_id"])
+            spaces[wid] = AutoSpaceState(
+                workspace_id=wid,
+                consecutive=int(r["consecutive"]),
+                tripped=bool(r["tripped"]),
+                last_action=r["last_action"],
+                last_reason=r["last_reason"],
+                last_outcome=r["last_outcome"],
+                updated_at=float(r["updated_at"]),
+            )
+        prs: dict[str, AutoPrState] = {}
+        for r in conn.execute("SELECT * FROM circuit_breaker_prs").fetchall():
+            pr_num = str(r["pr_number"])
+            prs[pr_num] = AutoPrState(
+                pr_number=pr_num,
+                sync_count=int(r["sync_count"]),
+                tripped=bool(r["tripped"]),
+                last_workspace_id=r["last_workspace_id"],
+                updated_at=float(r["updated_at"]),
+            )
+        return AutoState(
+            schema_version=1,
+            max_consecutive=max(1, max_c),
+            max_pr_sync=max(1, max_p),
+            updated_at=updated_at,
+            spaces=spaces,
+            prs=prs,
+        )
+
+    def _append_audit_jsonl(self, entry: Mapping[str, Any]) -> None:
+        if self.audit_jsonl_path is None:
+            return
+        line = json.dumps(dict(entry), separators=(",", ":"), ensure_ascii=False) + "\n"
+        self.audit_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = self.audit_jsonl_path.with_name(f".{self.audit_jsonl_path.name}.lock")
+        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            fd = os.open(
+                str(self.audit_jsonl_path),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    def _insert_event_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        ts: float,
+        binding_key: str | None,
+        workspace_id: str | None,
+        label: str | None,
+        event_type: str,
+        attention: str | None,
+        prev_attention: str | None,
+        summary: str,
+        detail: str | None = None,
+        source: str = "daemon",
+    ) -> int:
+        cur = conn.execute(
+            """
+            INSERT INTO activity_events (
+                ts, binding_key, workspace_id, label, event_type,
+                attention, prev_attention, summary, detail, source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                binding_key,
+                workspace_id,
+                label,
+                event_type,
+                attention,
+                prev_attention,
+                summary,
+                detail,
+                source,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def load_auto_state(self) -> AutoState:
+        """Load persisted circuit-breaker state from SQLite WAL."""
+        with self._connect() as conn:
+            return self._read_auto_state_locked(conn)
+
+    def mutate_auto_state(
+        self,
+        mutator: Callable[[AutoState], tuple[AutoState, dict[str, Any] | None, _T]],
+    ) -> _T:
+        """Atomically mutate circuit-breaker state and persist audit/activity rows."""
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                current = self._read_auto_state_locked(conn)
+                next_state, audit_entry, result = mutator(current)
+                self._write_auto_state_rows(conn, next_state)
+                if audit_entry is not None:
+                    raw_line = json.dumps(
+                        dict(audit_entry), separators=(",", ":"), ensure_ascii=False
+                    )
+                    now = time.time()
+                    conn.execute(
+                        """
+                        INSERT INTO audit_log (
+                            ts, ts_epoch, workspace_id, pr_number, tracker_id,
+                            action, reason, outcome, consecutive, pr_sync_count,
+                            policy, raw_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(audit_entry.get("ts") or ""),
+                            now,
+                            audit_entry.get("workspace_id"),
+                            audit_entry.get("pr"),
+                            audit_entry.get("tracker_id"),
+                            str(audit_entry.get("action") or ""),
+                            str(audit_entry.get("reason") or ""),
+                            str(audit_entry.get("outcome") or ""),
+                            audit_entry.get("consecutive"),
+                            audit_entry.get("pr_sync_count"),
+                            audit_entry.get("policy"),
+                            raw_line,
+                        ),
+                    )
+                    ws_id = audit_entry.get("workspace_id")
+                    bkey = None
+                    label = None
+                    if isinstance(ws_id, str) and ws_id:
+                        row = conn.execute(
+                            "SELECT binding_key, label FROM space_bindings "
+                            "WHERE workspace_id = ? LIMIT 1",
+                            (ws_id,),
+                        ).fetchone()
+                        if row:
+                            bkey = row["binding_key"]
+                            label = row["label"]
+                    self._insert_event_locked(
+                        conn,
+                        ts=now,
+                        binding_key=bkey,
+                        workspace_id=ws_id if isinstance(ws_id, str) else None,
+                        label=label,
+                        event_type=f"auto:{audit_entry.get('action')}",
+                        attention=None,
+                        prev_attention=None,
+                        summary=(
+                            f"{audit_entry.get('action')} ({audit_entry.get('outcome')}): "
+                            f"{audit_entry.get('reason')}"
+                        ),
+                        detail=raw_line,
+                        source="cli",
+                    )
+        if audit_entry is not None:
+            self._append_audit_jsonl(audit_entry)
+        return result
+
+    def read_recent_audit(self, limit: int = 10) -> list[str]:
+        """Read the latest `limit` compact audit JSON lines."""
+        if limit <= 0:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT raw_json FROM audit_log ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        if rows:
+            return [str(r["raw_json"]) for r in reversed(rows)]
+        if self.audit_jsonl_path and self.audit_jsonl_path.exists():
+            try:
+                lines = [
+                    line.strip()
+                    for line in self.audit_jsonl_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                return lines[-limit:]
+            except OSError:
+                return []
+        return []
+
+    def get_config(self) -> AutoModeConfig:
+        """Return persisted auto-mode configuration."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM auto_config WHERE id = 1").fetchone()
+        assert row is not None
+        return AutoModeConfig(
+            enabled=bool(row["enabled"]),
+            report_interval_seconds=int(row["report_interval_seconds"]),
+            wake_policy=str(row["wake_policy"]),
+            auto_config_summary=row["auto_config_summary"],
+            rotate_model=row["rotate_model"],
+            rotate_effort=row["rotate_effort"],
+            updated_at=float(row["updated_at"]),
+        )
+
+    def update_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        report_interval_seconds: int | None = None,
+        wake_policy: str | None = None,
+        auto_config_summary: str | None = None,
+        rotate_model: str | None = None,
+        rotate_effort: str | None = None,
+        now: float | None = None,
+    ) -> AutoModeConfig:
+        """Atomically update auto-mode configuration in SQLite WAL."""
+        if report_interval_seconds is not None and report_interval_seconds <= 0:
+            raise CliError(
+                "INVALID_INTERVAL",
+                f"--interval must be a positive integer, got {report_interval_seconds!r}.",
+                "Pass e.g. `--interval 600`.",
+                exit_code=EXIT_USAGE,
+            )
+        if wake_policy is not None and wake_policy not in VALID_WAKE_POLICIES:
+            raise CliError(
+                "INVALID_WAKE_POLICY",
+                f"Unsupported wake policy {wake_policy!r}.",
+                f"Choose one of: {', '.join(VALID_WAKE_POLICIES)}.",
+                exit_code=EXIT_USAGE,
+            )
+        if rotate_effort is not None and rotate_effort not in VALID_EFFORT_LEVELS:
+            raise CliError(
+                "INVALID_EFFORT",
+                f"Unsupported effort level {rotate_effort!r}.",
+                f"Choose one of: {', '.join(VALID_EFFORT_LEVELS)}.",
+                exit_code=EXIT_USAGE,
+            )
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                cur = conn.execute("SELECT * FROM auto_config WHERE id = 1").fetchone()
+                assert cur is not None
+                new_enabled = int(bool(cur["enabled"]) if enabled is None else enabled)
+                new_interval = (
+                    int(cur["report_interval_seconds"])
+                    if report_interval_seconds is None
+                    else int(report_interval_seconds)
+                )
+                new_wake = str(cur["wake_policy"]) if wake_policy is None else wake_policy
+                new_summary = (
+                    cur["auto_config_summary"]
+                    if auto_config_summary is None
+                    else (auto_config_summary.strip() or None)
+                )
+                new_model = (
+                    cur["rotate_model"] if rotate_model is None else (rotate_model.strip() or None)
+                )
+                new_effort = (
+                    cur["rotate_effort"]
+                    if rotate_effort is None
+                    else (rotate_effort.strip() or None)
+                )
+                conn.execute(
+                    """
+                    UPDATE auto_config SET
+                        enabled = ?,
+                        report_interval_seconds = ?,
+                        wake_policy = ?,
+                        auto_config_summary = ?,
+                        rotate_model = ?,
+                        rotate_effort = ?,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (
+                        new_enabled,
+                        new_interval,
+                        new_wake,
+                        new_summary,
+                        new_model,
+                        new_effort,
+                        ts,
+                    ),
+                )
+        return self.get_config()
+
+    @staticmethod
+    def _row_to_decision(row: sqlite3.Row) -> DecisionRecord:
+        return DecisionRecord(
+            id=int(row["id"]),
+            dedupe_key=row["dedupe_key"],
+            binding_key=row["binding_key"],
+            workspace_id=row["workspace_id"],
+            label=row["label"],
+            cwd=row["cwd"],
+            ticket=row["ticket"],
+            pr_number=row["pr_number"],
+            tracker_id=row["tracker_id"],
+            category=str(row["category"]),
+            summary=str(row["summary"]),
+            recommendation=row["recommendation"],
+            detail=row["detail"],
+            status=str(row["status"]),
+            resolution_note=row["resolution_note"],
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            last_reported_at=(
+                float(row["last_reported_at"]) if row["last_reported_at"] is not None else None
+            ),
+        )
+
+    @staticmethod
+    def _row_to_binding(row: sqlite3.Row) -> SpaceBindingRecord:
+        return SpaceBindingRecord(
+            binding_key=str(row["binding_key"]),
+            workspace_id=row["workspace_id"],
+            pane_id=row["pane_id"],
+            label=row["label"],
+            cwd=row["cwd"],
+            ticket=row["ticket"],
+            pr_number=row["pr_number"],
+            tracker_id=row["tracker_id"],
+            attention=row["attention"],
+            agent_kind=row["agent_kind"],
+            agent_status=row["agent_status"],
+            subtabs_working=bool(row["subtabs_working"]),
+            subtabs_blocked=bool(row["subtabs_blocked"]),
+            last_seen_at=float(row["last_seen_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> ActivityEventRecord:
+        return ActivityEventRecord(
+            id=int(row["id"]),
+            ts=float(row["ts"]),
+            binding_key=row["binding_key"],
+            workspace_id=row["workspace_id"],
+            label=row["label"],
+            event_type=str(row["event_type"]),
+            attention=row["attention"],
+            prev_attention=row["prev_attention"],
+            summary=str(row["summary"]),
+            detail=row["detail"],
+            source=str(row["source"]),
+        )
+
+    def add_decision(
+        self,
+        *,
+        summary: str,
+        category: str = "decision",
+        workspace_id: str | None = None,
+        label: str | None = None,
+        cwd: str | None = None,
+        ticket: str | None = None,
+        pr_number: str | None = None,
+        tracker_id: int | None = None,
+        recommendation: str | None = None,
+        detail: str | None = None,
+        dedupe_key: str | None = None,
+        binding_key: str | None = None,
+        now: float | None = None,
+    ) -> DecisionRecord:
+        """Persist or update a pending human decision in SQLite WAL."""
+        clean_summary = summary.strip()
+        if not clean_summary:
+            raise CliError(
+                "EMPTY_DECISION",
+                "Decision summary cannot be empty.",
+                "Provide a non-empty summary describing what needs human judgment.",
+                exit_code=EXIT_USAGE,
+            )
+        if category not in VALID_DECISION_CATEGORIES:
+            raise CliError(
+                "INVALID_CATEGORY",
+                f"Unsupported decision category {category!r}.",
+                f"Choose one of: {', '.join(sorted(VALID_DECISION_CATEGORIES))}.",
+                exit_code=EXIT_USAGE,
+            )
+        norm_pr = _norm_pr(pr_number)
+        norm_cwd = _norm_cwd(cwd)
+        norm_ticket = ticket.strip().upper() if ticket and ticket.strip() else None
+        clean_ws = workspace_id.strip() if workspace_id and workspace_id.strip() else None
+        clean_label = label.strip() if label and label.strip() else None
+        clean_dedupe = dedupe_key.strip() if dedupe_key and dedupe_key.strip() else None
+        ts = time.time() if now is None else now
+
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                if binding_key is None and clean_ws:
+                    bound = conn.execute(
+                        "SELECT * FROM space_bindings WHERE workspace_id = ? LIMIT 1",
+                        (clean_ws,),
+                    ).fetchone()
+                    if bound is not None:
+                        binding_key = str(bound["binding_key"])
+                        clean_label = clean_label or bound["label"]
+                        norm_cwd = norm_cwd or bound["cwd"]
+                        norm_ticket = norm_ticket or bound["ticket"]
+                        norm_pr = norm_pr or bound["pr_number"]
+                        tracker_id = tracker_id if tracker_id is not None else bound["tracker_id"]
+                if binding_key is None and any(
+                    (norm_pr, norm_ticket, norm_cwd, clean_label, clean_ws)
+                ):
+                    binding_key = compute_space_binding_key(
+                        pr_number=norm_pr,
+                        ticket=norm_ticket,
+                        cwd=norm_cwd,
+                        label=clean_label,
+                        workspace_id=clean_ws,
+                    )
+
+                existing = None
+                if clean_dedupe is not None:
+                    existing = conn.execute(
+                        "SELECT * FROM decisions WHERE dedupe_key = ? AND status = 'open' LIMIT 1",
+                        (clean_dedupe,),
+                    ).fetchone()
+                if existing is not None:
+                    conn.execute(
+                        """
+                        UPDATE decisions SET
+                            binding_key = COALESCE(?, binding_key),
+                            workspace_id = COALESCE(?, workspace_id),
+                            label = COALESCE(?, label),
+                            cwd = COALESCE(?, cwd),
+                            ticket = COALESCE(?, ticket),
+                            pr_number = COALESCE(?, pr_number),
+                            tracker_id = COALESCE(?, tracker_id),
+                            category = ?,
+                            summary = ?,
+                            recommendation = COALESCE(?, recommendation),
+                            detail = COALESCE(?, detail),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            binding_key,
+                            clean_ws,
+                            clean_label,
+                            norm_cwd,
+                            norm_ticket,
+                            norm_pr,
+                            tracker_id,
+                            category,
+                            clean_summary,
+                            recommendation.strip() if recommendation else None,
+                            detail.strip() if detail else None,
+                            ts,
+                            existing["id"],
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM decisions WHERE id = ?", (existing["id"],)
+                    ).fetchone()
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO decisions (
+                            dedupe_key, binding_key, workspace_id, label, cwd,
+                            ticket, pr_number, tracker_id, category, summary,
+                            recommendation, detail, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                        """,
+                        (
+                            clean_dedupe,
+                            binding_key,
+                            clean_ws,
+                            clean_label,
+                            norm_cwd,
+                            norm_ticket,
+                            norm_pr,
+                            tracker_id,
+                            category,
+                            clean_summary,
+                            recommendation.strip() if recommendation else None,
+                            detail.strip() if detail else None,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM decisions WHERE id = ?", (cur.lastrowid,)
+                    ).fetchone()
+                    self._insert_event_locked(
+                        conn,
+                        ts=ts,
+                        binding_key=binding_key,
+                        workspace_id=clean_ws,
+                        label=clean_label,
+                        event_type="decision_opened",
+                        attention=None,
+                        prev_attention=None,
+                        summary=f"[{category}] {clean_summary}",
+                        detail=recommendation,
+                        source="cli",
+                    )
+        assert row is not None
+        return self._row_to_decision(row)
+
+    def list_decisions(
+        self,
+        *,
+        status: str = "open",
+        workspace_id: str | None = None,
+        pr_number: str | None = None,
+        limit: int = 50,
+    ) -> list[DecisionRecord]:
+        """List stored decisions filtered by status, workspace, or PR."""
+        if status != "all" and status not in VALID_DECISION_STATUSES:
+            raise CliError(
+                "INVALID_STATUS",
+                f"Unsupported decision status {status!r}.",
+                "Choose one of: open, resolved, dismissed, all.",
+                exit_code=EXIT_USAGE,
+            )
+        norm_pr = _norm_pr(pr_number)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if workspace_id:
+            clauses.append("workspace_id = ?")
+            params.append(workspace_id.strip())
+        if norm_pr:
+            clauses.append("pr_number = ?")
+            params.append(norm_pr)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT * FROM decisions {where} "
+            "ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, "
+            "CASE WHEN category = 'blocked' THEN 0 ELSE 1 END, created_at ASC, id ASC "
+            "LIMIT ?"
+        )
+        params.append(max(1, limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_decision(r) for r in rows]
+
+    def resolve_decisions(
+        self,
+        *,
+        decision_id: int | None = None,
+        dedupe_key: str | None = None,
+        workspace_id: str | None = None,
+        resolve_all: bool = False,
+        status: str = "resolved",
+        note: str | None = None,
+        now: float | None = None,
+    ) -> list[DecisionRecord]:
+        """Mark matching open decisions as resolved or dismissed."""
+        if status not in ("resolved", "dismissed"):
+            raise CliError(
+                "INVALID_STATUS",
+                f"Resolution status must be 'resolved' or 'dismissed', got {status!r}.",
+                "Pass `resolved` or `dismissed`.",
+                exit_code=EXIT_USAGE,
+            )
+        if (
+            not resolve_all
+            and decision_id is None
+            and not (dedupe_key and dedupe_key.strip())
+            and not (workspace_id and workspace_id.strip())
+        ):
+            raise CliError(
+                "MISSING_TARGET",
+                "Specify a decision ID, `--dedupe-key`, `--workspace`, or `--all`.",
+                "Run `hcmd auto decision list` to see open decision IDs.",
+                exit_code=EXIT_USAGE,
+            )
+        ts = time.time() if now is None else now
+        clean_note = note.strip() if note and note.strip() else None
+
+        clauses = ["status = 'open'"]
+        params: list[Any] = []
+        if decision_id is not None:
+            clauses.append("id = ?")
+            params.append(decision_id)
+        if dedupe_key and dedupe_key.strip():
+            clauses.append("dedupe_key = ?")
+            params.append(dedupe_key.strip())
+        if workspace_id and workspace_id.strip():
+            clauses.append("workspace_id = ?")
+            params.append(workspace_id.strip())
+
+        where = " AND ".join(clauses)
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                targets = conn.execute(
+                    f"SELECT * FROM decisions WHERE {where} ORDER BY id ASC", params
+                ).fetchall()
+                if decision_id is not None and not targets:
+                    any_row = conn.execute(
+                        "SELECT id, status FROM decisions WHERE id = ?", (decision_id,)
+                    ).fetchone()
+                    if any_row is None:
+                        raise CliError(
+                            "DECISION_NOT_FOUND",
+                            f"Decision #{decision_id} was not found.",
+                            "Run `hcmd auto decision list --status all` to inspect IDs.",
+                            exit_code=EXIT_DOMAIN,
+                        )
+                    return []
+                resolved_ids = [int(r["id"]) for r in targets]
+                if not resolved_ids:
+                    return []
+                placeholders = ",".join("?" for _ in resolved_ids)
+                conn.execute(
+                    f"""
+                    UPDATE decisions SET
+                        status = ?,
+                        resolution_note = COALESCE(?, resolution_note),
+                        updated_at = ?,
+                        resolved_at = ?
+                    WHERE id IN ({placeholders})
+                    """,
+                    [status, clean_note, ts, ts, *resolved_ids],
+                )
+                for row in targets:
+                    self._insert_event_locked(
+                        conn,
+                        ts=ts,
+                        binding_key=row["binding_key"],
+                        workspace_id=row["workspace_id"],
+                        label=row["label"],
+                        event_type=f"decision_{status}",
+                        attention=None,
+                        prev_attention=None,
+                        summary=f"Decision #{row['id']} {status}: {row['summary']}",
+                        detail=clean_note,
+                        source="cli",
+                    )
+                updated_rows = conn.execute(
+                    f"SELECT * FROM decisions WHERE id IN ({placeholders}) ORDER BY id ASC",
+                    resolved_ids,
+                ).fetchall()
+        return [self._row_to_decision(r) for r in updated_rows]
+
+    def sync_live_spaces(
+        self,
+        spaces: Sequence[SpaceSnapshot],
+        *,
+        blocked_snippets: Mapping[str, str] | None = None,
+        source: str = "daemon",
+        now: float | None = None,
+    ) -> RebindResult:
+        """Sync live Herdr spaces into SQLite WAL, rebinding natural keys after restarts."""
+        ts = time.time() if now is None else now
+        snippets = blocked_snippets or {}
+        live_spaces = [s for s in spaces if not s.is_self and not s.deleted_hint]
+
+        rebound_count = 0
+        new_events = 0
+        auto_opened = 0
+        auto_resolved = 0
+        closed_count = 0
+
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                existing_rows = conn.execute("SELECT * FROM space_bindings").fetchall()
+                by_bkey = {str(r["binding_key"]): r for r in existing_rows}
+                by_pr = {
+                    str(r["pr_number"]): r
+                    for r in existing_rows
+                    if r["pr_number"] and str(r["pr_number"]).strip()
+                }
+                by_ticket = {
+                    str(r["ticket"]): r
+                    for r in existing_rows
+                    if r["ticket"] and str(r["ticket"]).strip()
+                }
+                by_cwd = {
+                    str(r["cwd"]): r for r in existing_rows if r["cwd"] and str(r["cwd"]).strip()
+                }
+
+                matched_prev_keys: set[str] = set()
+
+                for space in live_spaces:
+                    bkey = binding_key_for_space(space)
+                    cwd = _norm_cwd(space.primary_pane.cwd if space.primary_pane else None)
+                    pr_num = extract_pr_hint(space.label, cwd)
+                    ticket = space.ticket_key.upper() if space.ticket_key else None
+                    tracker_id = space.work_item_ids[0] if space.work_item_ids else None
+                    pane_id = space.primary_pane.pane_id if space.primary_pane else None
+                    agent_kind = space.primary_pane.agent_kind if space.primary_pane else None
+                    agent_status = (
+                        space.primary_pane.effective_status if space.primary_pane else None
+                    )
+                    subtabs_working = space.sub_tabs.any_working
+                    subtabs_blocked = space.sub_tabs.any_blocked
+
+                    prev = by_bkey.get(bkey)
+                    if prev is None and pr_num and pr_num in by_pr:
+                        prev = by_pr[pr_num]
+                    elif prev is None and ticket and ticket in by_ticket:
+                        prev = by_ticket[ticket]
+                    elif prev is None and cwd and cwd in by_cwd:
+                        prev = by_cwd[cwd]
+
+                    effective_bkey = str(prev["binding_key"]) if prev is not None else bkey
+                    if prev is not None:
+                        matched_prev_keys.add(effective_bkey)
+                        prev_ws = prev["workspace_id"]
+                        prev_att = prev["attention"]
+                        if prev_ws != space.workspace_id:
+                            rebound_count += 1
+                            self._rebind_circuit_breaker_locked(
+                                conn,
+                                prev_ws=str(prev_ws) if prev_ws else None,
+                                new_ws=space.workspace_id,
+                                binding_key=effective_bkey,
+                            )
+                            ws_from = str(prev_ws) if prev_ws else "offline"
+                            self._insert_event_locked(
+                                conn,
+                                ts=ts,
+                                binding_key=effective_bkey,
+                                workspace_id=space.workspace_id,
+                                label=space.label,
+                                event_type="space_rebound",
+                                attention=space.attention,
+                                prev_attention=prev_att,
+                                summary=(
+                                    f"Rebound {space.label} ({ws_from} -> {space.workspace_id})"
+                                ),
+                                source=source,
+                            )
+                            new_events += 1
+                        if prev_att != space.attention:
+                            self._insert_event_locked(
+                                conn,
+                                ts=ts,
+                                binding_key=effective_bkey,
+                                workspace_id=space.workspace_id,
+                                label=space.label,
+                                event_type="attention_changed",
+                                attention=space.attention,
+                                prev_attention=prev_att,
+                                summary=f"{space.label}: {prev_att} -> {space.attention}",
+                                source=source,
+                            )
+                            new_events += 1
+                        if not bool(prev["subtabs_blocked"]) and subtabs_blocked:
+                            self._insert_event_locked(
+                                conn,
+                                ts=ts,
+                                binding_key=effective_bkey,
+                                workspace_id=space.workspace_id,
+                                label=space.label,
+                                event_type="subtab_blocked",
+                                attention=space.attention,
+                                prev_attention=prev_att,
+                                summary=f"{space.label}: sub-tab entered blocked state",
+                                source=source,
+                            )
+                            new_events += 1
+                        elif bool(prev["subtabs_working"]) and not subtabs_working:
+                            self._insert_event_locked(
+                                conn,
+                                ts=ts,
+                                binding_key=effective_bkey,
+                                workspace_id=space.workspace_id,
+                                label=space.label,
+                                event_type="subtabs_settled",
+                                attention=space.attention,
+                                prev_attention=prev_att,
+                                summary=f"{space.label}: sub-tabs settled",
+                                source=source,
+                            )
+                            new_events += 1
+                    else:
+                        self._insert_event_locked(
+                            conn,
+                            ts=ts,
+                            binding_key=effective_bkey,
+                            workspace_id=space.workspace_id,
+                            label=space.label,
+                            event_type="space_discovered",
+                            attention=space.attention,
+                            prev_attention=None,
+                            summary=f"Discovered {space.label} ({space.attention})",
+                            source=source,
+                        )
+                        new_events += 1
+
+                    # Keep open decisions and circuit-breaker rows aligned with the live Space.
+                    conn.execute(
+                        "UPDATE decisions SET workspace_id = ?, updated_at = ? "
+                        "WHERE binding_key = ? AND status = 'open' "
+                        "AND (workspace_id IS NULL OR workspace_id != ?)",
+                        (space.workspace_id, ts, effective_bkey, space.workspace_id),
+                    )
+                    conn.execute(
+                        "UPDATE circuit_breaker_spaces SET binding_key = ? "
+                        "WHERE workspace_id = ? AND (binding_key IS NULL OR binding_key != ?)",
+                        (effective_bkey, space.workspace_id, effective_bkey),
+                    )
+                    self._rebind_circuit_breaker_locked(
+                        conn,
+                        prev_ws=None,
+                        new_ws=space.workspace_id,
+                        binding_key=effective_bkey,
+                    )
+
+                    conn.execute(
+                        """
+                        INSERT INTO space_bindings (
+                            binding_key, workspace_id, pane_id, label, cwd, ticket,
+                            pr_number, tracker_id, attention, agent_kind, agent_status,
+                            subtabs_working, subtabs_blocked, last_seen_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(binding_key) DO UPDATE SET
+                            workspace_id = excluded.workspace_id,
+                            pane_id = excluded.pane_id,
+                            label = excluded.label,
+                            cwd = COALESCE(excluded.cwd, space_bindings.cwd),
+                            ticket = COALESCE(excluded.ticket, space_bindings.ticket),
+                            pr_number = COALESCE(excluded.pr_number, space_bindings.pr_number),
+                            tracker_id = COALESCE(excluded.tracker_id, space_bindings.tracker_id),
+                            attention = excluded.attention,
+                            agent_kind = excluded.agent_kind,
+                            agent_status = excluded.agent_status,
+                            subtabs_working = excluded.subtabs_working,
+                            subtabs_blocked = excluded.subtabs_blocked,
+                            last_seen_at = excluded.last_seen_at,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            effective_bkey,
+                            space.workspace_id,
+                            pane_id,
+                            space.label,
+                            cwd,
+                            ticket,
+                            pr_num,
+                            tracker_id,
+                            space.attention,
+                            agent_kind,
+                            agent_status,
+                            int(subtabs_working),
+                            int(subtabs_blocked),
+                            ts,
+                            ts,
+                        ),
+                    )
+
+                    blocked_key = f"blocked:{effective_bkey}"
+                    is_blocked = space.attention == "blocked" or subtabs_blocked
+                    if is_blocked:
+                        summary = (
+                            f"Sub-tab blocked in {space.label}"
+                            if subtabs_blocked and space.attention != "blocked"
+                            else f"Agent blocked in {space.label}"
+                        )
+                        detail = snippets.get(space.workspace_id)
+                        existing_blk = conn.execute(
+                            "SELECT id FROM decisions "
+                            "WHERE dedupe_key = ? AND status = 'open' LIMIT 1",
+                            (blocked_key,),
+                        ).fetchone()
+                        if existing_blk is not None:
+                            conn.execute(
+                                """
+                                UPDATE decisions SET
+                                    workspace_id = ?,
+                                    label = ?,
+                                    summary = ?,
+                                    detail = COALESCE(?, detail),
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    space.workspace_id,
+                                    space.label,
+                                    summary,
+                                    detail,
+                                    ts,
+                                    existing_blk["id"],
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO decisions (
+                                    dedupe_key, binding_key, workspace_id, label, cwd,
+                                    ticket, pr_number, tracker_id, category, summary,
+                                    detail, status, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'blocked', ?, ?, 'open', ?, ?)
+                                """,
+                                (
+                                    blocked_key,
+                                    effective_bkey,
+                                    space.workspace_id,
+                                    space.label,
+                                    cwd,
+                                    ticket,
+                                    pr_num,
+                                    tracker_id,
+                                    summary,
+                                    detail,
+                                    ts,
+                                    ts,
+                                ),
+                            )
+                            auto_opened += 1
+                    else:
+                        open_blk = conn.execute(
+                            "SELECT id FROM decisions WHERE dedupe_key = ? AND status = 'open'",
+                            (blocked_key,),
+                        ).fetchall()
+                        if open_blk:
+                            ids = [int(r["id"]) for r in open_blk]
+                            placeholders = ",".join("?" for _ in ids)
+                            conn.execute(
+                                f"""
+                                UPDATE decisions SET
+                                    status = 'resolved',
+                                    resolution_note = 'auto-resolved: space left blocked state',
+                                    updated_at = ?,
+                                    resolved_at = ?
+                                WHERE id IN ({placeholders})
+                                """,
+                                [ts, ts, *ids],
+                            )
+                            auto_resolved += len(ids)
+
+                # Mark previously-live spaces that vanished as closed (once).
+                for bkey, prev in by_bkey.items():
+                    if bkey in matched_prev_keys:
+                        continue
+                    if prev["attention"] == "closed" or prev["workspace_id"] is None:
+                        continue
+                    closed_count += 1
+                    conn.execute(
+                        """
+                        UPDATE space_bindings SET
+                            workspace_id = NULL,
+                            pane_id = NULL,
+                            attention = 'closed',
+                            subtabs_working = 0,
+                            subtabs_blocked = 0,
+                            updated_at = ?
+                        WHERE binding_key = ?
+                        """,
+                        (ts, bkey),
+                    )
+                    self._insert_event_locked(
+                        conn,
+                        ts=ts,
+                        binding_key=bkey,
+                        workspace_id=prev["workspace_id"],
+                        label=prev["label"],
+                        event_type="space_closed",
+                        attention="closed",
+                        prev_attention=prev["attention"],
+                        summary=f"Closed {prev['label'] or prev['workspace_id']}",
+                        source=source,
+                    )
+                    new_events += 1
+
+        return RebindResult(
+            rebound_spaces=rebound_count,
+            new_events=new_events,
+            auto_decisions_opened=auto_opened,
+            auto_decisions_resolved=auto_resolved,
+            closed_spaces=closed_count,
+        )
+
+    def _rebind_circuit_breaker_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        prev_ws: str | None,
+        new_ws: str,
+        binding_key: str,
+    ) -> None:
+        old_row = None
+        if prev_ws:
+            old_row = conn.execute(
+                "SELECT * FROM circuit_breaker_spaces WHERE workspace_id = ?", (prev_ws,)
+            ).fetchone()
+        if old_row is None:
+            old_row = conn.execute(
+                "SELECT * FROM circuit_breaker_spaces WHERE binding_key = ? "
+                "AND workspace_id != ? LIMIT 1",
+                (binding_key, new_ws),
+            ).fetchone()
+        if old_row is None:
+            return
+        old_ws = str(old_row["workspace_id"])
+        target_exists = conn.execute(
+            "SELECT 1 FROM circuit_breaker_spaces WHERE workspace_id = ?", (new_ws,)
+        ).fetchone()
+        if target_exists is None:
+            conn.execute(
+                "UPDATE circuit_breaker_spaces SET workspace_id = ?, binding_key = ? "
+                "WHERE workspace_id = ?",
+                (new_ws, binding_key, old_ws),
+            )
+        else:
+            conn.execute(
+                "UPDATE circuit_breaker_spaces SET binding_key = ? WHERE workspace_id = ?",
+                (binding_key, new_ws),
+            )
+        conn.execute(
+            "UPDATE circuit_breaker_prs SET last_workspace_id = ? WHERE last_workspace_id = ?",
+            (new_ws, old_ws),
+        )
+
+    def record_activity_event(
+        self,
+        *,
+        event_type: str,
+        summary: str,
+        workspace_id: str | None = None,
+        label: str | None = None,
+        binding_key: str | None = None,
+        attention: str | None = None,
+        prev_attention: str | None = None,
+        detail: str | None = None,
+        source: str = "daemon",
+        now: float | None = None,
+    ) -> int:
+        """Append one activity event row in SQLite WAL."""
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                return self._insert_event_locked(
+                    conn,
+                    ts=ts,
+                    binding_key=binding_key,
+                    workspace_id=workspace_id,
+                    label=label,
+                    event_type=event_type,
+                    attention=attention,
+                    prev_attention=prev_attention,
+                    summary=summary,
+                    detail=detail,
+                    source=source,
+                )
+
+    def prune_old_events(
+        self, *, retain_seconds: float = 7 * 86400.0, now: float | None = None
+    ) -> int:
+        """Remove `activity_events` older than `retain_seconds`."""
+        cutoff = (time.time() if now is None else now) - max(60.0, retain_seconds)
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                cur = conn.execute("DELETE FROM activity_events WHERE ts < ?", (cutoff,))
+                return int(cur.rowcount or 0)
+
+    def set_daemon_heartbeat(
+        self,
+        *,
+        pid: int | None,
+        herdr_connected: bool | None,
+        now: float | None = None,
+    ) -> None:
+        """Persist daemon PID, heartbeat timestamp, and Herdr socket status."""
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('daemon_pid', ?)",
+                    ("" if pid is None else str(pid),),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('daemon_heartbeat_at', ?)",
+                    (str(ts),),
+                )
+                if herdr_connected is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) "
+                        "VALUES ('daemon_herdr_connected', ?)",
+                        ("1" if herdr_connected else "0",),
+                    )
+
+    def get_daemon_health(self, lock_path: Path | None = None) -> DaemonHealth:
+        """Inspect daemon liveness, Herdr connectivity, and WAL journal mode."""
+        with self._connect() as conn:
+            journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(journal_row[0]).lower() if journal_row else "unknown"
+            meta = {
+                str(r["key"]): str(r["value"])
+                for r in conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN "
+                    "('daemon_pid', 'daemon_heartbeat_at', "
+                    "'daemon_herdr_connected', 'last_report_at')"
+                ).fetchall()
+            }
+        pid_raw = meta.get("daemon_pid", "").strip()
+        pid = int(pid_raw) if pid_raw.isdigit() else None
+        running = False
+        if lock_path is not None:
+            locked, lock_pid = _probe_lock_pid(lock_path)
+            if locked:
+                running = True
+                if lock_pid is not None:
+                    pid = lock_pid
+        if not running and pid is not None and lock_path is None:
+            running = _is_pid_alive(pid)
+
+        hb = float(meta["daemon_heartbeat_at"]) if meta.get("daemon_heartbeat_at") else None
+        last_rep = float(meta["last_report_at"]) if meta.get("last_report_at") else None
+        hc_raw = meta.get("daemon_herdr_connected")
+        herdr_conn = None if hc_raw is None else (hc_raw == "1")
+        return DaemonHealth(
+            running=running,
+            pid=pid if running else None,
+            herdr_connected=herdr_conn,
+            last_heartbeat_at=hb,
+            last_report_at=last_rep,
+            db_path=str(self.db_path),
+            journal_mode=journal_mode,
+        )
+
+    def build_report(
+        self,
+        *,
+        since_ts: float | None = None,
+        now: float | None = None,
+        mark_reported: bool = False,
+        live_refreshed: bool = False,
+        lock_path: Path | None = None,
+    ) -> AutoReportResult:
+        """Build a periodic summary report with sticky open decisions."""
+        ts = time.time() if now is None else now
+        config = self.get_config()
+        daemon = self.get_daemon_health(lock_path=lock_path)
+        interval = config.report_interval_seconds
+        window_start = (
+            since_ts
+            if since_ts is not None
+            else (daemon.last_report_at if daemon.last_report_at is not None else ts - interval)
+        )
+
+        with self._connect() as conn:
+            if mark_reported:
+                with self._write_tx(conn):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_report_at', ?)",
+                        (str(ts),),
+                    )
+                    conn.execute(
+                        "UPDATE decisions SET last_reported_at = ? WHERE status = 'open'",
+                        (ts,),
+                    )
+            open_rows = conn.execute(
+                """
+                SELECT * FROM decisions WHERE status = 'open'
+                ORDER BY CASE WHEN category = 'blocked' THEN 0 ELSE 1 END, created_at ASC, id ASC
+                """
+            ).fetchall()
+            space_rows = conn.execute(
+                """
+                SELECT * FROM space_bindings
+                WHERE workspace_id IS NOT NULL OR updated_at >= ?
+                ORDER BY CASE WHEN attention = 'blocked' THEN 0
+                              WHEN attention = 'done' THEN 1
+                              WHEN attention = 'working' THEN 2
+                              WHEN attention = 'closed' THEN 4
+                              ELSE 3 END,
+                         label ASC, binding_key ASC
+                """,
+                (window_start,),
+            ).fetchall()
+            event_rows = conn.execute(
+                "SELECT * FROM activity_events WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT 40",
+                (window_start,),
+            ).fetchall()
+            cb_state = self._read_auto_state_locked(conn)
+
+        open_decisions = tuple(self._row_to_decision(r) for r in open_rows)
+        spaces = tuple(self._row_to_binding(r) for r in space_rows)
+        events = tuple(self._row_to_event(r) for r in reversed(event_rows))
+        counts: dict[str, int] = {}
+        for sp in spaces:
+            if sp.workspace_id is None:
+                continue
+            key = sp.attention or "unknown"
+            counts[key] = counts.get(key, 0) + 1
+        if mark_reported:
+            daemon = DaemonHealth(
+                running=daemon.running,
+                pid=daemon.pid,
+                herdr_connected=daemon.herdr_connected,
+                last_heartbeat_at=daemon.last_heartbeat_at,
+                last_report_at=ts,
+                db_path=daemon.db_path,
+                journal_mode=daemon.journal_mode,
+            )
+        return AutoReportResult(
+            generated_at=ts,
+            window_start=window_start,
+            interval_seconds=interval,
+            live_refreshed=live_refreshed,
+            config=config,
+            daemon=daemon,
+            open_decisions=open_decisions,
+            spaces=spaces,
+            recent_events=events,
+            counts=counts,
+            circuit_breaker=cb_state,
+        )
+
+    def quick_check(self) -> tuple[bool, str, str]:
+        """Run SQLite WAL pragma & `PRAGMA quick_check` diagnostics."""
+        with self._connect() as conn:
+            j_row = conn.execute("PRAGMA journal_mode").fetchone()
+            q_row = conn.execute("PRAGMA quick_check").fetchone()
+        j_mode = str(j_row[0]).lower() if j_row else "unknown"
+        q_msg = str(q_row[0]).lower() if q_row else "unknown"
+        ok = j_mode == "wal" and q_msg == "ok"
+        return ok, j_mode, q_msg
+
+
+@contextmanager
+def acquire_daemon_lock(lock_path: Path) -> Iterator[int]:
+    """Acquire an exclusive non-blocking flock so only one daemon runs per state dir."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            existing_pid: int | None = None
+            try:
+                raw = lock_path.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    existing_pid = int(raw)
+            except OSError:
+                pass
+            pid_note = f" (PID {existing_pid})" if existing_pid else ""
+            raise CliError(
+                "DAEMON_ALREADY_RUNNING",
+                f"Another `hcmd auto daemon` instance{pid_note} holds {lock_path}.",
+                "Inspect it with `just daemon::status` or stop it before starting another.",
+                exit_code=EXIT_DOMAIN,
+                details={"lock_path": str(lock_path), "pid": existing_pid},
+            ) from exc
+        pid = os.getpid()
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{pid}\n".encode("ascii"))
+        try:
+            yield pid
+        finally:
+            try:
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def format_epoch_hm(ts: float | None) -> str:
+    """Format an epoch timestamp as local `HH:MM:SS` or `-` when absent."""
+    if ts is None or ts <= 0:
+        return "-"
+    return datetime.fromtimestamp(ts).astimezone().strftime("%H:%M:%S")
+
+
+def install_stop_signal_handlers(on_stop: Callable[[], None]) -> Callable[[], None]:
+    """Install SIGINT/SIGTERM handlers triggering `on_stop` and return a restore callback."""
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+
+    def _handler(_signum: int, _frame: Any) -> None:
+        on_stop()
+
+    signal.signal(signal.SIGTERM, _handler)
+    signal.signal(signal.SIGINT, _handler)
+
+    def _restore() -> None:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+    return _restore

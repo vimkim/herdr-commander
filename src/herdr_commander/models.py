@@ -39,9 +39,12 @@ DEFAULT_ROTATE_COOLDOWN = 300.0
 
 DEFAULT_AUTO_MAX_CONSECUTIVE = 3
 DEFAULT_AUTO_MAX_PR_SYNC = 2
+DEFAULT_AUTO_REPORT_INTERVAL = 600
 AUTO_SEND_ACTIONS = ("dispatch_followup", "dispatch_pr_sync", "dispatch_ci_rerun")
 AUTO_DISPATCH_ACTIONS = frozenset(AUTO_SEND_ACTIONS)
 AUTO_MAX_FIELD_CHARS = 240
+VALID_DECISION_STATUSES = frozenset({"open", "resolved", "dismissed"})
+VALID_DECISION_CATEGORIES = frozenset({"decision", "approval", "blocked", "escalation"})
 
 VALID_SPLIT_DIRECTIONS = ("auto", "right", "down")
 VALID_ON_EXISTING_POLICIES = ("reuse", "fail", "new")
@@ -1152,18 +1155,283 @@ class AutoResetResult:
 
 
 @dataclass(frozen=True)
+class AutoModeConfig:
+    """Persisted configuration for autonomous watch/report mode."""
+
+    enabled: bool = False
+    report_interval_seconds: int = DEFAULT_AUTO_REPORT_INTERVAL
+    wake_policy: str = "all"
+    auto_config_summary: str | None = None
+    rotate_model: str | None = None
+    rotate_effort: str | None = None
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "report_interval_seconds": self.report_interval_seconds,
+            "wake_policy": self.wake_policy,
+            "auto_config_summary": self.auto_config_summary,
+            "rotate_model": self.rotate_model,
+            "rotate_effort": self.rotate_effort,
+            "updated_at": round(self.updated_at, 3),
+        }
+
+
+@dataclass(frozen=True)
+class DecisionRecord:
+    """Persistent human decision or escalation waiting for resolution."""
+
+    id: int
+    dedupe_key: str | None
+    binding_key: str | None
+    workspace_id: str | None
+    label: str | None
+    cwd: str | None
+    ticket: str | None
+    pr_number: str | None
+    tracker_id: int | None
+    category: str
+    summary: str
+    recommendation: str | None
+    detail: str | None
+    status: str
+    resolution_note: str | None
+    created_at: float
+    updated_at: float
+    resolved_at: float | None = None
+    last_reported_at: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "dedupe_key": self.dedupe_key,
+            "binding_key": self.binding_key,
+            "workspace_id": self.workspace_id,
+            "label": self.label,
+            "cwd": self.cwd,
+            "ticket": self.ticket,
+            "pr_number": self.pr_number,
+            "tracker_id": self.tracker_id,
+            "category": self.category,
+            "summary": self.summary,
+            "recommendation": self.recommendation,
+            "detail": self.detail,
+            "status": self.status,
+            "resolution_note": self.resolution_note,
+            "created_at": round(self.created_at, 3),
+            "updated_at": round(self.updated_at, 3),
+            "resolved_at": round(self.resolved_at, 3) if self.resolved_at is not None else None,
+            "last_reported_at": (
+                round(self.last_reported_at, 3) if self.last_reported_at is not None else None
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class ActivityEventRecord:
+    """Structured activity event persisted in SQLite for periodic reporting."""
+
+    id: int
+    ts: float
+    binding_key: str | None
+    workspace_id: str | None
+    label: str | None
+    event_type: str
+    attention: str | None
+    prev_attention: str | None
+    summary: str
+    detail: str | None
+    source: str = "daemon"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "ts": round(self.ts, 3),
+            "binding_key": self.binding_key,
+            "workspace_id": self.workspace_id,
+            "label": self.label,
+            "event_type": self.event_type,
+            "attention": self.attention,
+            "prev_attention": self.prev_attention,
+            "summary": self.summary,
+            "detail": self.detail,
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
+class SpaceBindingRecord:
+    """Natural-key binding linking a logical task across Herdr/server restarts."""
+
+    binding_key: str
+    workspace_id: str | None
+    pane_id: str | None
+    label: str | None
+    cwd: str | None
+    ticket: str | None
+    pr_number: str | None
+    tracker_id: int | None
+    attention: str | None
+    agent_kind: str | None
+    agent_status: str | None
+    subtabs_working: bool
+    subtabs_blocked: bool
+    last_seen_at: float
+    updated_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "binding_key": self.binding_key,
+            "workspace_id": self.workspace_id,
+            "pane_id": self.pane_id,
+            "label": self.label,
+            "cwd": self.cwd,
+            "ticket": self.ticket,
+            "pr_number": self.pr_number,
+            "tracker_id": self.tracker_id,
+            "attention": self.attention,
+            "agent_kind": self.agent_kind,
+            "agent_status": self.agent_status,
+            "subtabs_working": self.subtabs_working,
+            "subtabs_blocked": self.subtabs_blocked,
+            "last_seen_at": round(self.last_seen_at, 3),
+            "updated_at": round(self.updated_at, 3),
+        }
+
+
+@dataclass(frozen=True)
+class RebindResult:
+    """Counts produced by syncing a live Herdr snapshot into `AutoStore`."""
+
+    rebound_spaces: int = 0
+    new_events: int = 0
+    auto_decisions_opened: int = 0
+    auto_decisions_resolved: int = 0
+    closed_spaces: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class DaemonHealth:
+    """Liveness and WAL database telemetry for `hcmd auto daemon`."""
+
+    running: bool
+    pid: int | None
+    herdr_connected: bool | None
+    last_heartbeat_at: float | None
+    last_report_at: float | None
+    db_path: str
+    journal_mode: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "pid": self.pid,
+            "herdr_connected": self.herdr_connected,
+            "last_heartbeat_at": (
+                round(self.last_heartbeat_at, 3) if self.last_heartbeat_at is not None else None
+            ),
+            "last_report_at": (
+                round(self.last_report_at, 3) if self.last_report_at is not None else None
+            ),
+            "db_path": self.db_path,
+            "journal_mode": self.journal_mode,
+        }
+
+
+@dataclass(frozen=True)
+class AutoReportResult:
+    """Zero-token periodic summary report with sticky pending human decisions."""
+
+    generated_at: float
+    window_start: float
+    interval_seconds: int
+    live_refreshed: bool
+    config: AutoModeConfig
+    daemon: DaemonHealth
+    open_decisions: tuple[DecisionRecord, ...]
+    spaces: tuple[SpaceBindingRecord, ...]
+    recent_events: tuple[ActivityEventRecord, ...]
+    counts: dict[str, int]
+    circuit_breaker: AutoState
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "generated_at": round(self.generated_at, 3),
+            "window_start": round(self.window_start, 3),
+            "interval_seconds": self.interval_seconds,
+            "live_refreshed": self.live_refreshed,
+            "config": self.config.to_dict(),
+            "daemon": self.daemon.to_dict(),
+            "open_decisions": [d.to_dict() for d in self.open_decisions],
+            "spaces": [s.to_dict() for s in self.spaces],
+            "recent_events": [e.to_dict() for e in self.recent_events],
+            "counts": dict(self.counts),
+            "circuit_breaker": self.circuit_breaker.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class AutoDoctorCheck:
+    """Single verification item reported by `hcmd auto doctor`."""
+
+    name: str
+    ok: bool
+    required: bool
+    detail: str
+    remedy: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AutoDoctorResult:
+    """Overall prerequisite and database health report from `hcmd auto doctor`."""
+
+    ok: bool
+    db_path: str
+    socket_path: str
+    checks: tuple[AutoDoctorCheck, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "db_path": self.db_path,
+            "socket_path": self.socket_path,
+            "checks": [c.to_dict() for c in self.checks],
+        }
+
+
+@dataclass(frozen=True)
 class AutoStatusResult:
-    """Snapshot of persisted `/hcmd-auto` circuit-breaker state and recent audit tail."""
+    """Snapshot of persisted `/hcmd-auto` state, SQLite WAL telemetry, and audit tail."""
 
     state: AutoState
     state_path: str
     audit_path: str
     recent_audit: tuple[str, ...] = ()
+    db_path: str | None = None
+    config: AutoModeConfig | None = None
+    open_decisions: tuple[DecisionRecord, ...] = ()
+    daemon: DaemonHealth | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "state": self.state.to_dict(),
             "state_path": self.state_path,
             "audit_path": self.audit_path,
             "recent_audit": list(self.recent_audit),
         }
+        if self.db_path is not None:
+            payload["db_path"] = self.db_path
+        if self.config is not None:
+            payload["config"] = self.config.to_dict()
+        if self.open_decisions:
+            payload["open_decisions"] = [d.to_dict() for d in self.open_decisions]
+        if self.daemon is not None:
+            payload["daemon"] = self.daemon.to_dict()
+        return payload

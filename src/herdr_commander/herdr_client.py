@@ -203,6 +203,7 @@ class HerdrSocketClient:
         *,
         deadline: float,
         max_bytes: int = 4 * 1024 * 1024,
+        stop_event: Any = None,
     ) -> Iterator[dict[str, Any]]:
         """Subscribe to Herdr workspace/tab/pane events until deadline."""
         subscriptions: list[dict[str, str]] = [{"type": kind} for kind in _EVENT_TYPES]
@@ -228,7 +229,13 @@ class HerdrSocketClient:
             sock.connect(self.socket_path)
             sock.sendall(wire)
 
-            ack_line, buf = _read_next_line(sock, buf, deadline=deadline, max_bytes=max_bytes)
+            ack_line, buf = _read_next_line(
+                sock,
+                buf,
+                deadline=deadline,
+                max_bytes=max_bytes,
+                stop_event=stop_event,
+            )
             if ack_line is None:
                 return
             ack = json.loads(ack_line)
@@ -246,7 +253,7 @@ class HerdrSocketClient:
             sock.setblocking(False)
             eof = False
             while True:
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= deadline or (stop_event is not None and stop_event.is_set()):
                     return
                 if eof and b"\n" not in buf:
                     raise CliError(
@@ -256,7 +263,13 @@ class HerdrSocketClient:
                         exit_code=EXIT_TEMP,
                         transient=True,
                     )
-                line, buf = _read_next_line(sock, buf, deadline=deadline, max_bytes=max_bytes)
+                line, buf = _read_next_line(
+                    sock,
+                    buf,
+                    deadline=deadline,
+                    max_bytes=max_bytes,
+                    stop_event=stop_event,
+                )
                 if line is None:
                     return
                 extra_lines, buf, saw_eof = _drain_available_lines(sock, buf, max_bytes=max_bytes)
@@ -324,8 +337,11 @@ def _read_next_line(
     *,
     deadline: float,
     max_bytes: int,
+    stop_event: Any = None,
 ) -> tuple[bytes | None, bytearray]:
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return None, buf
         newline_idx = buf.find(b"\n")
         if newline_idx != -1:
             line = bytes(buf[:newline_idx])

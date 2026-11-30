@@ -8,15 +8,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .auto_store import format_epoch_hm
 from .models import (
     EXIT_USAGE,
     SCHEMA_VERSION,
     AutoCheckResult,
+    AutoDoctorResult,
+    AutoModeConfig,
     AutoRecordResult,
+    AutoReportResult,
     AutoResetResult,
     AutoStatusResult,
     CallerContext,
     CliError,
+    DecisionRecord,
     DigestCommitResult,
     DigestResult,
     EnsureResult,
@@ -1013,10 +1018,34 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
         return "\n".join(rows)
 
     lines = [
-        f"Auto state ({result.state_path}): "
+        f"Auto state ({result.db_path or result.state_path}): "
         f"space_cap={result.state.max_consecutive}, pr_sync_cap={result.state.max_pr_sync}",
-        f"Spaces ({len(spaces)}):",
     ]
+    if result.config is not None:
+        cfg = result.config
+        lines.append(
+            f"Auto mode: enabled={cfg.enabled}, interval={cfg.report_interval_seconds}s, "
+            f"wake_policy={cfg.wake_policy}"
+            + (f", rotate_model={cfg.rotate_model}" if cfg.rotate_model else "")
+            + (f", rotate_effort={cfg.rotate_effort}" if cfg.rotate_effort else "")
+        )
+    if result.daemon is not None:
+        d = result.daemon
+        herdr_str = "-" if d.herdr_connected is None else ("up" if d.herdr_connected else "down")
+        lines.append(
+            f"Daemon: {'running' if d.running else 'stopped'}"
+            + (f" (pid={d.pid})" if d.pid else "")
+            + f", wal={d.journal_mode}, herdr={herdr_str}, "
+            + f"last_report={format_epoch_hm(d.last_report_at)}"
+        )
+    lines.append(f"Open decisions ({len(result.open_decisions)}):")
+    if result.open_decisions:
+        for dec in result.open_decisions:
+            loc = dec.label or dec.workspace_id or dec.ticket or "-"
+            lines.append(f"  #{dec.id} [{dec.category}] ({loc}) {dec.summary}")
+    else:
+        lines.append("  (none)")
+    lines.append(f"Spaces ({len(spaces)}):")
     if spaces:
         for wid, s in sorted(spaces.items()):
             flag = " [TRIPPED]" if s.tripped else ""
@@ -1116,3 +1145,256 @@ def format_auto_reset(result: AutoResetResult, mode: OutputMode) -> str:
         f"Reset auto circuit-breaker state ({target}): "
         f"spaces={list(result.spaces_reset)}, prs={list(result.prs_reset)}"
     )
+
+
+def format_auto_config(config: AutoModeConfig, mode: OutputMode) -> str:
+    """Render `auto enable` / `auto disable` configuration result."""
+    if mode.fmt == "json":
+        return format_json_success(config.to_dict())
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                "enabled" if config.enabled else "disabled",
+                str(config.report_interval_seconds),
+                config.wake_policy,
+                config.rotate_model or "-",
+                config.rotate_effort or "-",
+            )
+        )
+    parts = [
+        f"Auto mode {'enabled' if config.enabled else 'disabled'}",
+        f"interval={config.report_interval_seconds}s",
+        f"wake_policy={config.wake_policy}",
+    ]
+    if config.rotate_model:
+        parts.append(f"rotate_model={config.rotate_model}")
+    if config.rotate_effort:
+        parts.append(f"rotate_effort={config.rotate_effort}")
+    if config.auto_config_summary:
+        parts.append(f"policy={config.auto_config_summary}")
+    return ", ".join(parts)
+
+
+def format_auto_decision(
+    decisions: Sequence[DecisionRecord],
+    mode: OutputMode,
+    *,
+    action: str = "added",
+) -> str:
+    """Render one or more added/resolved decisions."""
+    if mode.fmt == "json":
+        if len(decisions) == 1 and action == "added":
+            return format_json_success({"action": action, "decision": decisions[0].to_dict()})
+        return format_json_success(
+            {
+                "action": action,
+                "count": len(decisions),
+                "decisions": [d.to_dict() for d in decisions],
+            }
+        )
+    if mode.fmt == "plain":
+        return "\n".join(
+            "\t".join(
+                (
+                    str(d.id),
+                    d.status,
+                    d.category,
+                    d.workspace_id or "-",
+                    d.label or d.ticket or d.pr_number or "-",
+                    d.summary,
+                )
+            )
+            for d in decisions
+        )
+    if not decisions:
+        return "No matching open decisions updated."
+    lines = [f"Decision(s) {action} ({len(decisions)}):"]
+    for d in decisions:
+        loc = d.workspace_id or d.label or d.ticket or "-"
+        note = f" ({d.resolution_note})" if d.resolution_note else ""
+        lines.append(f"  #{d.id} [{d.status}/{d.category}] ({loc}) {d.summary}{note}")
+    return "\n".join(lines)
+
+
+def format_auto_decision_list(decisions: Sequence[DecisionRecord], mode: OutputMode) -> str:
+    """Render `auto decision list` output."""
+    if mode.fmt == "json":
+        return format_json_success(
+            {
+                "count": len(decisions),
+                "decisions": [d.to_dict() for d in decisions],
+            }
+        )
+    if mode.fmt == "plain":
+        return "\n".join(
+            "\t".join(
+                (
+                    str(d.id),
+                    d.status,
+                    d.category,
+                    d.workspace_id or "-",
+                    d.pr_number or d.ticket or d.label or "-",
+                    d.summary,
+                )
+            )
+            for d in decisions
+        )
+    if not decisions:
+        return "Pending Decisions (0): none."
+    lines = [f"Pending Decisions ({len(decisions)}):"]
+    for d in decisions:
+        loc_parts = [p for p in (d.workspace_id, d.label, d.ticket) if p]
+        if d.pr_number:
+            loc_parts.append(f"PR#{d.pr_number}")
+        loc = " / ".join(loc_parts) if loc_parts else "-"
+        rec = f" | rec: {d.recommendation}" if d.recommendation else ""
+        lines.append(
+            f"  #{d.id} [{d.status}/{d.category}] {loc} | since {format_epoch_hm(d.created_at)}: "
+            f"{d.summary}{rec}"
+        )
+    return "\n".join(lines)
+
+
+def format_auto_report(result: AutoReportResult, mode: OutputMode) -> str:
+    """Render periodic zero-token summary report with sticky pending decisions."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        rows: list[str] = []
+        for d in result.open_decisions:
+            rows.append(
+                "\t".join(
+                    (
+                        "decision",
+                        str(d.id),
+                        d.category,
+                        d.workspace_id or "-",
+                        d.label or d.ticket or "-",
+                        d.summary,
+                    )
+                )
+            )
+        for sp in result.spaces:
+            rows.append(
+                "\t".join(
+                    (
+                        "space",
+                        sp.workspace_id or "-",
+                        sp.attention or "unknown",
+                        sp.label or "-",
+                        sp.ticket or sp.pr_number or "-",
+                        "subtabs_blocked" if sp.subtabs_blocked else "-",
+                    )
+                )
+            )
+        for ev in result.recent_events:
+            rows.append(
+                "\t".join(
+                    (
+                        "event",
+                        format_epoch_hm(ev.ts),
+                        ev.event_type,
+                        ev.workspace_id or "-",
+                        ev.summary,
+                    )
+                )
+            )
+        return "\n".join(rows)
+
+    herdr_str = (
+        "connected"
+        if result.daemon.herdr_connected is True
+        else ("offline" if result.daemon.herdr_connected is False else "unknown")
+    )
+    daemon_str = f"running (pid={result.daemon.pid})" if result.daemon.running else "stopped"
+    lines: list[str] = [
+        f"# Herdr Auto Report ({format_epoch_hm(result.generated_at)})",
+        f"Daemon: {daemon_str} | WAL: {result.daemon.journal_mode} | Herdr: {herdr_str} | "
+        f"Window: {format_epoch_hm(result.window_start)}..{format_epoch_hm(result.generated_at)} "
+        f"(interval={result.interval_seconds}s)",
+        "",
+        f"## Pending Decisions ({len(result.open_decisions)}) [sticky until resolved]",
+    ]
+    if result.open_decisions:
+        for d in result.open_decisions:
+            loc_parts = [p for p in (d.workspace_id, d.label, d.ticket) if p]
+            if d.pr_number:
+                loc_parts.append(f"PR#{d.pr_number}")
+            loc = " / ".join(loc_parts) if loc_parts else "-"
+            lines.append(f"- [#{d.id} | {d.category} | {loc}] {d.summary}")
+            if d.recommendation:
+                lines.append(f"  recommendation: {d.recommendation}")
+            if d.detail:
+                first_line = d.detail.strip().splitlines()[-1][:140]
+                lines.append(f"  detail: {first_line}")
+        lines.append('  -> Resolve with: `hcmd auto decision resolve <id> --note "..."`')
+    else:
+        lines.append("- (none)")
+
+    live_spaces = [sp for sp in result.spaces if sp.workspace_id is not None]
+    lines.extend(["", f"## Spaces ({len(live_spaces)}) | counts={result.counts}"])
+    if live_spaces:
+        for sp in live_spaces:
+            tags: list[str] = []
+            if sp.ticket:
+                tags.append(sp.ticket)
+            if sp.pr_number:
+                tags.append(f"PR#{sp.pr_number}")
+            if sp.subtabs_working:
+                tags.append("subtabs:working")
+            if sp.subtabs_blocked:
+                tags.append("subtabs:blocked")
+            tag_str = f" ({', '.join(tags)})" if tags else ""
+            lines.append(
+                f"- {sp.workspace_id} [{sp.attention or 'unknown'}] {sp.label or '-'}{tag_str}"
+            )
+    else:
+        lines.append("- (no live spaces recorded)")
+
+    lines.extend(["", f"## Recent Activity ({len(result.recent_events)})"])
+    if result.recent_events:
+        for ev in result.recent_events[-15:]:
+            ws = ev.workspace_id or "-"
+            lines.append(f"- {format_epoch_hm(ev.ts)} [{ws}] {ev.summary}")
+    else:
+        lines.append("- (no new activity in window)")
+
+    tripped_ws = [w for w, s in result.circuit_breaker.spaces_map().items() if s.tripped]
+    tripped_pr = [p for p, pr in result.circuit_breaker.prs_map().items() if pr.tripped]
+    if tripped_ws or tripped_pr:
+        lines.extend(
+            [
+                "",
+                "## Circuit Breaker Alerts",
+                f"- tripped spaces={tripped_ws}, prs={tripped_pr}",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def format_auto_doctor(result: AutoDoctorResult, mode: OutputMode) -> str:
+    """Render `auto doctor` prerequisite & WAL health checks."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        return "\n".join(
+            "\t".join(
+                (
+                    chk.name,
+                    "ok" if chk.ok else "fail",
+                    "required" if chk.required else "advisory",
+                    chk.detail,
+                )
+            )
+            for chk in result.checks
+        )
+    verdict = "OK" if result.ok else "FAILED"
+    lines = [
+        f"Auto Doctor: {verdict} (db={result.db_path}, socket={result.socket_path})",
+    ]
+    for chk in result.checks:
+        tag = "OK" if chk.ok else ("FAIL" if chk.required else "WARN")
+        lines.append(f"  [{tag}] {chk.name}: {chk.detail}")
+        if not chk.ok and chk.remedy:
+            lines.append(f"         remedy: {chk.remedy}")
+    return "\n".join(lines)
