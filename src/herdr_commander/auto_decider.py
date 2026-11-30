@@ -90,7 +90,13 @@ _CLAUDE_FOOTER_CTRL_RE = re.compile(r"^\s*(?:⏵⏵|▶▶|⏸|⏵|▶)\s+")
 _CLAUDE_FOOTER_REPEAT_RE = re.compile(r"^\s{1,4}❯\s+\S+")
 
 _BENIGN_BRANCH_MERGE_RE = re.compile(
-    r"(?:git\s+merge\s+(?:origin/\S+|develop\b)|origin/develop\s*머지)",
+    r"(?:"
+    r"git\s+merge\s+(?:origin/\S+|develop\b)"
+    r"|merge\s+origin/develop\b"
+    r"|origin/develop\s*(?:머지|merge)"
+    r"|(?:(?:public|private)\s+)?(?:origin/)?develop(?:\s+브랜치)?(?:를|을)?(?:\s+직접)?\s*(?:merge|머지)(?:\s*커밋)?"
+    r"|tc/pr-\d+[^\n.?!]*?\bdevelop\b(?:\s+브랜치)?(?:를|을)?[^\n.?!]*?(?:merge|머지)"
+    r")",
     re.IGNORECASE,
 )
 _BENIGN_DOC_PATH_RE = re.compile(
@@ -512,6 +518,21 @@ def build_decider_prompt(candidates: Sequence[DecideCandidate]) -> str:
         "JIRA updates, running tests, local fixes, committing/pushing to PR branch, etc.), return "
         "action=`accept_recommended` and a concise, natural `reply_prompt` accepting the "
         'recommended option (e.g. `"1. 추천안대로 진행해 주세요."` or the exact command).\n'
+        "   STANDING ALWAYS-ACCEPT RULE: ALWAYS return `accept_recommended` (even when the "
+        "worker lists multiple A/B/C sync choices without picking one!) whenever the worker asks "
+        "permission for:\n"
+        "   - Syncing an open PR engine branch onto `origin/develop` (`git rebase origin/develop` "
+        "+ `git push --force-with-lease` preferred on Draft/unapproved PRs; "
+        "`git merge origin/develop` + normal push if human-reviewed/approved, including resolving "
+        "routine conflicts and re-running local checks),\n"
+        "   - Syncing linked TC branches (`tc/pr-<N>` in public/private testcase repos) with "
+        "latest `develop` (`merge`/`rebase` + push to `tc/pr-<N>`) to pass "
+        "`cubrid-pr-tc-base-check` / resolve `tc_wait_timeout`,\n"
+        "   - Running `cubrid-pr-flow start --pr <N> --ticket <KEY>` (or `/run all` / "
+        "`/run rerun` after sync).\n"
+        "   For these standing-approved sync/CI requests, write a clear, concrete `reply_prompt` "
+        "approving `origin/develop` rebase + `--force-with-lease` (or `develop` merge if "
+        "human-reviewed), `tc/pr-<N>` sync, and `cubrid-pr-flow start`.\n"
         "   Note: if `attention` == `blocked` (interactive TUI menu), you cannot send text safely "
         "unless no menu blocks it — prefer `escalate_human` for interactive blocked menus.\n"
         "4. `wait_external`: If the worker is waiting on external CI, human reviewer, or bot "

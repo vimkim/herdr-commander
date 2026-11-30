@@ -13,6 +13,7 @@ from unittest import mock
 from herdr_commander.auto_daemon import run_auto_daemon
 from herdr_commander.auto_decider import (
     DecideCandidate,
+    build_decider_prompt,
     enforce_hard_stops,
     has_verified_close_gate_pass,
     parse_ay_decider_response,
@@ -1120,6 +1121,110 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             self.assertEqual(res_llm["action"], "escalate_merge")
             self.assertEqual(res_llm["enforced_override"], "hard_stop_cubrid_pr_merge")
             self.assertEqual(res_llm["reply_prompt"], "")
+
+    def test_build_decider_prompt_includes_standing_always_accept_rebase_and_pr_flow(self) -> None:
+        cand = self._candidate(
+            pr="8845",
+            pane_text="develop rebase 후 cubrid-pr-flow start 할까요?",
+        )
+        prompt = build_decider_prompt([cand])
+        self.assertIn("STANDING ALWAYS-ACCEPT RULE", prompt)
+        self.assertIn("rebase", prompt)
+        self.assertIn("--force-with-lease", prompt)
+        self.assertIn("tc/pr-", prompt)
+        self.assertIn("cubrid-pr-flow start", prompt)
+
+    def test_hard_stop_1_allows_branch_sync_and_pr_flow_cases_24_25_26_29(self) -> None:
+        allowed_cases = [
+            (
+                "24",
+                "8845",
+                "tc/pr-8845에 private develop을 직접 merge·push 후 cubrid-pr-flow start 할까요?",
+                (
+                    "tc/pr-8845에 private develop을 직접 merge·push 후 "
+                    "cubrid-pr-flow start 진행해 주세요."
+                ),
+            ),
+            (
+                "25",
+                "8845",
+                (
+                    "develop 위로 rebase 후 --force-with-lease + tc/pr-8845 동기화 "
+                    "+ cubrid-pr-flow start 진행할까요?"
+                ),
+                (
+                    "develop 위로 rebase 후 --force-with-lease, tc/pr-8845 동기화, "
+                    "cubrid-pr-flow start 진행해 주세요."
+                ),
+            ),
+            (
+                "26",
+                "8841",
+                "develop rebase + force-push + tc/pr-8841 동기화할까요?",
+                "develop rebase + --force-with-lease push + tc/pr-8841 동기화 진행해 주세요.",
+            ),
+            (
+                "29",
+                "8838",
+                "tc/pr-8838에 private develop을 merge·push 후 cubrid-pr-flow start 할까요?",
+                "tc/pr-8838에 private develop을 merge·push 후 cubrid-pr-flow start 진행해 주세요.",
+            ),
+            (
+                "benign_merge_variants",
+                "8845",
+                "merge origin/develop 후 develop merge 커밋을 푸시할까요?",
+                "develop을 머지 진행해 주세요.",
+            ),
+        ]
+        for case_id, pr, pane_text, reply_prompt in allowed_cases:
+            with self.subTest(case=case_id):
+                cand = self._candidate(pr=pr, pane_text=pane_text)
+                res = enforce_hard_stops(
+                    {
+                        "workspace_id": "w1",
+                        "action": "accept_recommended",
+                        "summary": f"branch sync case {case_id}",
+                        "reason": "standing always-accept",
+                        "reply_prompt": reply_prompt,
+                    },
+                    cand,
+                )
+                self.assertEqual(res["action"], "accept_recommended")
+                self.assertIsNone(res["enforced_override"])
+
+        # Real PR merge prompts MUST still be blocked even with branch-sync context.
+        for bad_label, pane_text, reply_prompt in (
+            (
+                "gh_pr_merge",
+                "tc/pr-8845 동기화 완료. 이제 gh pr merge 8845 실행할까요?",
+                "gh pr merge 8845 --squash",
+            ),
+            (
+                "cubrid_pr_merge",
+                "PR #8845 준비 완료. /cubrid-pr-merge 8845 실행할까요?",
+                "/cubrid-pr-merge 8845",
+            ),
+            (
+                "pr_into_develop",
+                "PR #8845를 develop에 머지할까요?",
+                "진행해 주세요.",
+            ),
+        ):
+            with self.subTest(blocked=bad_label):
+                cand = self._candidate(pr="8845", pane_text=pane_text)
+                res = enforce_hard_stops(
+                    {
+                        "workspace_id": "w1",
+                        "action": "accept_recommended",
+                        "summary": "PR 머지",
+                        "reason": "ready",
+                        "reply_prompt": reply_prompt,
+                    },
+                    cand,
+                )
+                self.assertEqual(res["action"], "escalate_merge")
+                self.assertEqual(res["enforced_override"], "hard_stop_cubrid_pr_merge")
+                self.assertEqual(res["reply_prompt"], "")
 
     def test_commander_self_workspace_excluded_in_systemd_daemon_without_herdr_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

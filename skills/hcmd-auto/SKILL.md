@@ -39,6 +39,7 @@ When `/hcmd-auto` is invoked **without** an explicit request for a foreground/in
   - **Hard Stop 1 — `cubrid pr merge`**: NEVER autonomously approve or send `gh pr merge`, `/cubrid-pr-merge`, or PR merge approvals (`escalate_merge`, enforced deterministically in Python).
   - **Hard Stop 2 — `/close-gate` before workspace close**: NEVER close a workspace unless `/close-gate` passed with zero `HOLD` items (`request_close_gate` -> `/close-gate` first; `close_workspace` only after verified pass).
   - **All other clear recommendations**: `accept_recommended` (PR body updates, ready-for-review, reviewers, JIRA updates, tests, local edits), re-verifying live pane state and circuit breaker immediately before dispatch.
+  - **Standing Always-Accept (`develop` sync & `cubrid-pr-flow start`)**: ALWAYS return `accept_recommended` (even when multiple A/B/C sync options are listed) for `origin/develop` `rebase` + `git push --force-with-lease` (Draft/unapproved PRs) or `develop` merge (human-reviewed PRs), `tc/pr-<N>` sync with latest `develop`, and `cubrid-pr-flow start --pr <N> --ticket <KEY>` (or `/run all` / `/run rerun` after sync).
 - **Push Alerts (`hermes-notify`)**:
   - `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist a sticky decision in `auto.db`, pause the Space, and best-effort enqueue a Discord alert via `hermes-notify enqueue --flush --json`.
 - **Control Commands**:
