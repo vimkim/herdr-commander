@@ -27,6 +27,7 @@ from herdr_commander.orchestrate import (
     build_agent_start_args,
     build_commander_kickoff_envelope,
     build_pane_run_command,
+    build_rotate_bootstrap_prompt,
     compact_peek_text,
     compose_send_prompt,
     detect_startup_overlay,
@@ -46,6 +47,7 @@ from herdr_commander.orchestrate import (
     plan_pane_spawn,
     plan_rotate,
     plan_tab_spawn,
+    render_handoff_markdown,
     resolve_backend_agent,
     sanitize_agent_name,
     validate_send,
@@ -1929,6 +1931,190 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertTrue(ack_res.old_pane_closed)
         self.assertEqual(closed_panes, ["w2:p4"])
         self.assertEqual(saved[-1][0]["status"], "completed")
+
+    def test_rotate_inheritance_failed_cooldown_bypass_and_rollback(self) -> None:
+        raw = copy.deepcopy(load_fixture())
+        caller = resolve_caller_context(
+            raw,
+            {"HERDR_WORKSPACE_ID": "w2", "HERDR_TAB_ID": "w2:t4", "HERDR_PANE_ID": "w2:p4"},
+        )
+        tabs = parse_workspace_tabs(raw, "w2", self_tab_id="w2:t4", self_pane_id="w2:p4")
+
+        default_plan = plan_rotate(caller=caller, tabs=tabs)
+        self.assertEqual(default_plan.rotate_ctx, 20)
+        self.assertEqual(default_plan.auto_mode, "foreground")
+
+        # Inherit rotate_ctx, rotate_tokens, cursor_name, auto_config, auto_mode from prev_handoff.
+        prev = {
+            "generation": 2,
+            "status": "failed",
+            "created_at": 1000.0,
+            "rotate_ctx": 18,
+            "rotate_tokens": 60_000,
+            "cursor_name": "watch-slot",
+            "auto_config": "standing-v1",
+            "auto_mode": "foreground",
+        }
+        inherited = plan_rotate(
+            caller=caller,
+            tabs=tabs,
+            prev_handoff=prev,
+            cooldown=300.0,
+            now=1010.0,
+        )
+        self.assertEqual(inherited.generation, 3)
+        self.assertEqual(inherited.rotate_ctx, 18)
+        self.assertEqual(inherited.rotate_tokens, 60_000)
+        self.assertEqual(inherited.cursor_name, "watch-slot")
+        self.assertEqual(inherited.auto_config, "standing-v1")
+        self.assertEqual(inherited.auto_mode, "foreground")
+
+        # Explicit flags override inherited values.
+        overridden = plan_rotate(
+            caller=caller,
+            tabs=tabs,
+            prev_handoff=prev,
+            rotate_ctx=25,
+            rotate_tokens=80_000,
+            cursor_name="custom",
+            auto_config="custom-cfg",
+            auto_mode="daemon",
+            cooldown=300.0,
+            now=1010.0,
+        )
+        self.assertEqual(overridden.rotate_ctx, 25)
+        self.assertEqual(overridden.rotate_tokens, 80_000)
+        self.assertEqual(overridden.cursor_name, "custom")
+        self.assertEqual(overridden.auto_config, "custom-cfg")
+        self.assertEqual(overridden.auto_mode, "daemon")
+
+        # Cooldown remains enforced for completed/pending_ack handoffs.
+        with self.assertRaises(CliError) as cd_completed:
+            plan_rotate(
+                caller=caller,
+                tabs=tabs,
+                prev_handoff={**prev, "status": "completed"},
+                cooldown=300.0,
+                now=1010.0,
+            )
+        self.assertEqual(cd_completed.exception.code, "ROTATE_COOLDOWN_ACTIVE")
+
+        fg_prompt = build_rotate_bootstrap_prompt(
+            handoff_md_path="/tmp/w2.md",
+            old_pane_id="w2:p4",
+            cursor_name="watch-slot",
+            rotate_ctx=20,
+            rotate_tokens=60_000,
+            auto_mode="foreground",
+        )
+        self.assertIn("explicit foreground `/hcmd-auto` `hcmd wait`", fg_prompt)
+        self.assertIn("--rotate-tokens 60000", fg_prompt)
+
+        md_fg = render_handoff_markdown(
+            {
+                "workspace_id": "w2",
+                "tab_id": "w2:t4",
+                "old_pane_id": "w2:p4",
+                "new_pane_id": "w2:p9",
+                "generation": 3,
+                "rotate_ctx": 20,
+                "rotate_tokens": 60_000,
+                "auto_mode": "foreground",
+                "status": "failed",
+                "error": "kickoff stalled",
+            }
+        )
+        self.assertIn("explicit foreground `/hcmd-auto` `hcmd wait`", md_fg)
+        self.assertIn("--rotate-tokens 60000", md_fg)
+        self.assertIn("**Status**: `failed`", md_fg)
+
+        # Rollback on launch failure closes new pane and writes no handoff.
+        closed_on_launch: list[str] = []
+        saved_on_launch: list[tuple[dict, str]] = []
+
+        class SnapOnlyClient:
+            def snapshot(self) -> dict:
+                return raw
+
+        with self.assertRaises(CliError):
+            execute_rotate(
+                inherited,
+                client=SnapOnlyClient(),
+                split_pane=lambda _pid, **_kw: {"pane_id": "w2:p9"},
+                run_pane=lambda _pid, _cmd: (_ for _ in ()).throw(
+                    CliError("RUN_FAILED", "launch failed", "retry")
+                ),
+                start_agent=lambda *_a, **_kw: {},
+                prompt_fn=lambda *_a, **_kw: {},
+                env={},
+                handoff_json_path="/tmp/w2.json",
+                handoff_md_path="/tmp/w2.md",
+                save_handoff=lambda p, m: saved_on_launch.append((dict(p), m)),
+                close_pane=closed_on_launch.append,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(closed_on_launch, ["w2:p9"])
+        self.assertEqual(saved_on_launch, [])
+
+        # Rollback on kickoff prompt failure closes new pane and marks handoff failed.
+        raw_after_launch = copy.deepcopy(raw)
+        raw_after_launch["panes"].append(
+            {
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": "/home/user/gh/demo-skills",
+                "foreground_cwd": "/home/user/gh/demo-skills",
+                "focused": False,
+                "pane_id": "w2:p9",
+                "revision": 300,
+                "tab_id": "w2:t4",
+                "workspace_id": "w2",
+            }
+        )
+        raw_after_launch["agents"].append(
+            {
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": "/home/user/gh/demo-skills",
+                "interactive_ready": True,
+                "name": "cmd-g3",
+                "pane_id": "w2:p9",
+                "revision": 300,
+                "tab_id": "w2:t4",
+                "workspace_id": "w2",
+            }
+        )
+
+        class LaunchOkClient:
+            def snapshot(self) -> dict:
+                return raw_after_launch
+
+        closed_on_prompt: list[str] = []
+        saved_on_prompt: list[tuple[dict, str]] = []
+        with self.assertRaises(CliError) as prompt_err:
+            execute_rotate(
+                inherited,
+                client=LaunchOkClient(),
+                split_pane=lambda _pid, **_kw: {"pane_id": "w2:p9"},
+                run_pane=lambda _pid, _cmd: None,
+                start_agent=lambda *_a, **_kw: {},
+                prompt_fn=lambda *_a, **_kw: {},
+                env={},
+                handoff_json_path="/tmp/w2.json",
+                handoff_md_path="/tmp/w2.md",
+                save_handoff=lambda p, m: saved_on_prompt.append((dict(p), m)),
+                read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Orchestrator │ >"},
+                send_keys=lambda _pid, _keys: {},
+                close_pane=closed_on_prompt.append,
+                verify_timeout=0.05,
+                poll_interval=0.01,
+                sleep_fn=lambda _s: None,
+                now=1200.0,
+            )
+        self.assertEqual(prompt_err.exception.code, "PROMPT_NOT_ACCEPTED")
+        self.assertEqual(closed_on_prompt, ["w2:p9"])
+        self.assertEqual(saved_on_prompt[0][0]["status"], "pending_ack")
+        self.assertEqual(saved_on_prompt[-1][0]["status"], "failed")
 
     def test_send_kickoff_envelope_and_raw_followup(self) -> None:
         raw = load_fixture()

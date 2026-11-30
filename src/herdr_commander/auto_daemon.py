@@ -27,6 +27,9 @@ from .auto_store import (
 from .formatters import OutputMode, format_auto_report
 from .herdr_client import (
     HerdrSocketClient,
+    list_handoff_files,
+    load_handoff_state,
+    notify_hermes,
     resolve_auto_audit_path,
     resolve_auto_state_path,
     resolve_executable,
@@ -35,6 +38,7 @@ from .herdr_client import (
 from .models import (
     DEFAULT_AUTO_DECIDE_INTERVAL,
     DEFAULT_AUTO_REPORT_INTERVAL,
+    DEFAULT_ROTATE_PENDING_ACK_TIMEOUT,
     AutoDoctorCheck,
     AutoDoctorResult,
     AutoReportResult,
@@ -201,6 +205,107 @@ def run_auto_daemon_cycle(
     return rebind, raw_snap, spaces
 
 
+def check_stuck_rotation_handoffs(
+    store: AutoStore,
+    state_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_seconds: float = DEFAULT_ROTATE_PENDING_ACK_TIMEOUT,
+    now: float | None = None,
+    notify_fn: Callable[..., dict[str, Any]] = notify_hermes,
+) -> list[dict[str, Any]]:
+    """Escalate `pending_ack` rotation handoffs stuck longer than `timeout_seconds`."""
+    ts = time.time() if now is None else now
+    alerts: list[dict[str, Any]] = []
+    open_decisions = store.list_decisions(status="open", limit=200)
+    open_keys = {d.dedupe_key for d in open_decisions if d.dedupe_key}
+
+    for path in list_handoff_files(state_dir):
+        payload = load_handoff_state(path)
+        if not isinstance(payload, dict):
+            continue
+        ws_id = str(payload.get("workspace_id") or path.stem)
+        try:
+            gen = int(payload.get("generation") or 1)
+        except (TypeError, ValueError):
+            gen = 1
+        status = str(payload.get("status") or "").strip().lower()
+        dedupe_key = f"rotate-stuck:{ws_id}:g{gen}"
+
+        if status in ("completed", "failed"):
+            if dedupe_key in open_keys:
+                store.resolve_decisions(
+                    dedupe_key=dedupe_key,
+                    note=f"Rotation handoff {status}",
+                    now=ts,
+                )
+            continue
+        if status != "pending_ack":
+            continue
+
+        try:
+            created_at = float(payload.get("created_at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        age = ts - created_at
+        if created_at <= 0 or age < timeout_seconds:
+            continue
+
+        already_open = dedupe_key in open_keys
+        old_pane = str(payload.get("old_pane_id") or "?")
+        new_pane = str(payload.get("new_pane_id") or "?")
+
+        store.add_decision(
+            summary=f"Commander rotation stuck in pending_ack ({ws_id} gen {gen}, {int(age)}s)",
+            category="escalation",
+            workspace_id=ws_id,
+            recommendation=(
+                f"Inspect successor pane {new_pane}; retire {old_pane} with "
+                f"`hcmd rotate --ack {old_pane}` or restart Commander."
+            ),
+            detail=f"handoff={path} old_pane={old_pane} new_pane={new_pane}",
+            dedupe_key=dedupe_key,
+            now=ts,
+        )
+        if not already_open:
+            store.record_activity_event(
+                event_type="rotation_pending_ack_timeout",
+                workspace_id=ws_id,
+                summary=(
+                    f"Rotation handoff stuck in pending_ack for {int(age)}s "
+                    f"({old_pane} -> {new_pane})"
+                ),
+                source="daemon",
+                now=ts,
+            )
+            if store.get_config().notify_enabled:
+                try:
+                    notify_fn(
+                        dedupe_key=dedupe_key,
+                        kind="escalation",
+                        title=f"Commander rotation stuck ({ws_id} gen {gen})",
+                        summary=f"pending_ack for {int(age)}s ({old_pane} -> {new_pane})",
+                        question=(
+                            f"Inspect successor pane {new_pane} and recover Commander rotation?"
+                        ),
+                        env=env,
+                    )
+                except Exception:
+                    pass
+        alerts.append(
+            {
+                "workspace_id": ws_id,
+                "generation": gen,
+                "age_seconds": round(age, 1),
+                "old_pane_id": old_pane,
+                "new_pane_id": new_pane,
+                "dedupe_key": dedupe_key,
+                "notified": not already_open,
+            }
+        )
+    return alerts
+
+
 def emit_periodic_report(
     store: AutoStore,
     *,
@@ -305,6 +410,12 @@ def run_auto_daemon(
                 source="daemon",
             )
 
+    def _check_stuck_handoffs_safe() -> None:
+        try:
+            check_stuck_rotation_handoffs(store, state_dir, env=env_map)
+        except Exception:
+            pass
+
     stop = stop_event or threading.Event()
     restore_signals = install_stop_signal_handlers(stop.set) if install_signals else (lambda: None)
 
@@ -333,6 +444,7 @@ def run_auto_daemon(
                     store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
                 if live_ok:
                     _maybe_run_decider()
+                _check_stuck_handoffs_safe()
                 emit_periodic_report(
                     store,
                     report_path=target_report_path,
@@ -404,6 +516,8 @@ def run_auto_daemon(
                     _maybe_run_decider()
                     next_decide_mono = time.monotonic() + decide_sec
 
+                _check_stuck_handoffs_safe()
+
                 if time.monotonic() >= next_report_mono:
                     emit_periodic_report(
                         store,
@@ -465,6 +579,7 @@ def run_auto_daemon(
                             _maybe_run_decider()
                             next_decide_mono = time.monotonic() + current_decide_interval()
                             if time.monotonic() >= next_report_mono:
+                                _check_stuck_handoffs_safe()
                                 emit_periodic_report(
                                     store,
                                     report_path=target_report_path,
@@ -477,6 +592,7 @@ def run_auto_daemon(
                                 next_report_mono = time.monotonic() + current_interval()
                             break
                         if time.monotonic() >= next_report_mono:
+                            _check_stuck_handoffs_safe()
                             emit_periodic_report(
                                 store,
                                 report_path=target_report_path,
@@ -498,6 +614,7 @@ def run_auto_daemon(
                     next_decide_mono = time.monotonic() + current_decide_interval()
 
                 if not stop.is_set() and time.monotonic() >= next_report_mono:
+                    _check_stuck_handoffs_safe()
                     emit_periodic_report(
                         store,
                         report_path=target_report_path,

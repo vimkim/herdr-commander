@@ -80,6 +80,8 @@ class SkillPackagingTests(unittest.TestCase):
             "--wake-policy urgent-only",
             "--settle-window",
             "--rotate-ctx",
+            "--rotate-hard-ctx",
+            "--rotate-tokens",
             "--model",
             "HCMD_ROTATE_MODEL",
             "--auto-action",
@@ -88,6 +90,11 @@ class SkillPackagingTests(unittest.TestCase):
         )
         for marker in required_markers:
             self.assertIn(marker, text)
+
+        init_text = (SKILL_ROOT / "hcmd-init" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("auto_mode", init_text)
+        self.assertIn("foreground `hcmd wait`", init_text)
+        self.assertIn("--rotate-tokens", init_text)
 
     def test_hcmd_auto_leads_with_daemon_first_default_and_prevents_duplicate_wait(self) -> None:
         text = (SKILL_ROOT / "hcmd-auto" / "SKILL.md").read_text(encoding="utf-8")

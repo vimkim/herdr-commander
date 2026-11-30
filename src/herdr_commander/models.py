@@ -34,8 +34,10 @@ DEFAULT_MAX_SPACE_AGENTS = 4
 DEFAULT_MAX_SESSION_AGENTS = 10
 
 DEFAULT_MAX_PEEK_CHARS = 1500
-DEFAULT_ROTATE_CTX = 30
+DEFAULT_ROTATE_CTX = 20
 DEFAULT_ROTATE_COOLDOWN = 300.0
+DEFAULT_ROTATE_PENDING_ACK_TIMEOUT = 120.0
+DEFAULT_UNPARSED_CTX_WARN_STREAK = 3
 
 DEFAULT_AUTO_MAX_CONSECUTIVE = 3
 DEFAULT_AUTO_MAX_PR_SYNC = 2
@@ -561,9 +563,22 @@ class SelfContextResult:
     statusline: str | None
     rotate_ctx: int | None = None
     should_rotate: bool | None = None
+    rotate_tokens: int | None = None
+    rotate_trigger: str | None = None
+    unparsed_streak: int = 0
+    warning: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.rotate_tokens is None:
+            data.pop("rotate_tokens", None)
+        if self.rotate_trigger is None:
+            data.pop("rotate_trigger", None)
+        if self.unparsed_streak <= 0:
+            data.pop("unparsed_streak", None)
+        if self.warning is None:
+            data.pop("warning", None)
+        return data
 
 
 @dataclass(frozen=True)
@@ -580,20 +595,22 @@ class RotateResult:
     agent_kind: str | None
     agent_status: str | None
     generation: int
-    status: str  # "dry_run" | "pending_ack" | "completed"
+    status: str  # "dry_run" | "pending_ack" | "completed" | "failed"
     handoff_json_path: str | None
     handoff_md_path: str | None
     old_pane_closed: bool = False
     prompt_sent: bool = False
     model: str | None = None
     effort: str | None = None
+    rotate_ctx: int | None = None
+    rotate_tokens: int | None = None
+    auto_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        if self.model is None:
-            data.pop("model", None)
-        if self.effort is None:
-            data.pop("effort", None)
+        for key in ("model", "effort", "rotate_ctx", "rotate_tokens", "auto_mode"):
+            if getattr(self, key) is None:
+                data.pop(key, None)
         return data
 
 

@@ -608,16 +608,22 @@ def format_wait(result: WaitResult, mode: OutputMode) -> str:
         lines.append("")
         lines.append(format_digest(result.digest, mode))
     if result.self_context is not None:
+        thresh_bits: list[str] = []
+        if result.self_context.get("rotate_ctx") is not None:
+            thresh_bits.append(f"{result.self_context.get('rotate_ctx')}%")
+        if result.self_context.get("rotate_tokens") is not None:
+            thresh_bits.append(f"{result.self_context.get('rotate_tokens')} tok")
+        thresh_label = ", ".join(thresh_bits) if thresh_bits else "-"
         if result.self_context.get("parsed"):
             rot = "YES" if result.self_context.get("should_rotate") else "no"
             lines.append(
                 f"Self context: {result.self_context.get('ctx_percent')}% "
-                f"(rotate={rot}, threshold={result.self_context.get('rotate_ctx')}%)"
+                f"(rotate={rot}, threshold={thresh_label})"
             )
         else:
-            lines.append(
-                f"Self context: unparsed (threshold={result.self_context.get('rotate_ctx')}%)"
-            )
+            lines.append(f"Self context: unparsed (threshold={thresh_label})")
+        if result.self_context.get("warning"):
+            lines.append(f"Warning: {result.self_context.get('warning')}")
     return "\n".join(lines)
 
 
@@ -911,19 +917,26 @@ def format_self_context(result: SelfContextResult, mode: OutputMode) -> str:
             )
         )
     if not result.parsed:
-        return (
+        msg = (
             f"Self context ({result.workspace_id}, {result.pane_id}, "
             f"{result.agent_kind or 'shell'}): statusline not detected in {result.source}."
         )
+        if result.warning:
+            msg += f" Warning: {result.warning}"
+        return msg
     parts = [f"ctx {result.ctx_percent}%"]
     if result.tokens_display:
         parts.append(result.tokens_display)
     if result.model_display:
         parts.append(result.model_display)
     if result.should_rotate is not None:
-        parts.append(
-            f"rotate={'YES' if result.should_rotate else 'no'} (threshold={result.rotate_ctx}%)"
-        )
+        thresh_bits: list[str] = []
+        if result.rotate_ctx is not None:
+            thresh_bits.append(f"{result.rotate_ctx}%")
+        if result.rotate_tokens is not None:
+            thresh_bits.append(f"{result.rotate_tokens} tok")
+        thresh_label = ", ".join(thresh_bits) if thresh_bits else "-"
+        parts.append(f"rotate={'YES' if result.should_rotate else 'no'} (threshold={thresh_label})")
     return f"Self context ({result.workspace_id}, {result.pane_id}): " + " | ".join(parts)
 
 

@@ -8,6 +8,7 @@ import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 
 from . import __version__
 from .auto_daemon import (
@@ -79,12 +80,14 @@ from .herdr_client import (
     pane_close,
     pane_run,
     pane_split,
+    record_self_context_parse_result,
     resolve_auto_audit_path,
     resolve_auto_state_path,
     resolve_cursor_path,
     resolve_cursor_scope,
     resolve_handoff_paths,
     resolve_pending_cursor_path,
+    resolve_self_context_health_path,
     resolve_socket_path,
     resolve_state_dir,
     save_digest_cursor,
@@ -105,6 +108,7 @@ from .models import (
     DEFAULT_MAX_WORKER_PANES,
     DEFAULT_ROTATE_COOLDOWN,
     DEFAULT_ROTATE_CTX,
+    DEFAULT_UNPARSED_CTX_WARN_STREAK,
     DEFAULT_WAIT_STATES,
     EXIT_DOMAIN,
     EXIT_OK,
@@ -158,10 +162,12 @@ from .snapshot import (
     compute_find_recommendation,
     correlate_work_tracker,
     count_session_working_agents,
+    evaluate_should_rotate,
     filter_spaces,
     find_matching_spaces,
     parse_self_context_statusline,
     parse_snapshot,
+    parse_token_threshold,
     parse_workspace_tabs,
     resolve_caller_context,
     resolve_pane_target,
@@ -542,6 +548,21 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Optional context percentage threshold (1-100) to attach compact "
             "self_context telemetry on wakeup"
+        ),
+    )
+    p_wait.add_argument(
+        "--rotate-tokens",
+        default=None,
+        metavar="TOKENS",
+        help="Optional absolute token threshold (e.g. 60k, 80000) to trigger should_rotate",
+    )
+    p_wait.add_argument(
+        "--rotate-hard-ctx",
+        type=int,
+        default=None,
+        help=(
+            "Optional hard context percentage ceiling (1-100); refuses to re-arm wait "
+            "with ROTATE_REQUIRED once reached"
         ),
     )
     p_wait.add_argument(
@@ -1125,6 +1146,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional context percentage threshold (1-100) to compute should_rotate",
     )
     p_self_ctx.add_argument(
+        "--rotate-tokens",
+        default=None,
+        metavar="TOKENS",
+        help="Optional absolute token threshold (e.g. 60k, 80000) to compute should_rotate",
+    )
+    p_self_ctx.add_argument(
         "--lines",
         type=int,
         default=15,
@@ -1174,8 +1201,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rotate.add_argument(
         "--rotate-ctx",
         type=int,
-        default=DEFAULT_ROTATE_CTX,
-        help=f"Threshold propagated into handoff for /hcmd-auto (default: {DEFAULT_ROTATE_CTX})",
+        default=None,
+        help=(
+            "Threshold propagated into handoff "
+            f"(inherits previous handoff or defaults to {DEFAULT_ROTATE_CTX})"
+        ),
+    )
+    p_rotate.add_argument(
+        "--rotate-tokens",
+        default=None,
+        metavar="TOKENS",
+        help=(
+            "Optional absolute token threshold propagated into handoff (inherits previous handoff)"
+        ),
+    )
+    p_rotate.add_argument(
+        "--auto-mode",
+        choices=("foreground", "daemon"),
+        default=None,
+        help=(
+            "Resume mode propagated into handoff "
+            "(inherits previous handoff or defaults to foreground)"
+        ),
     )
     p_rotate.add_argument(
         "--cursor",
@@ -2096,9 +2143,58 @@ def _dispatch(
             raise CliError(
                 "INVALID_ROTATE_CTX",
                 f"--rotate-ctx must be between 1 and 100, got {ns.rotate_ctx}.",
-                "Pass e.g. `--rotate-ctx 30`.",
+                f"Pass e.g. `--rotate-ctx {DEFAULT_ROTATE_CTX}`.",
                 exit_code=EXIT_USAGE,
             )
+        if ns.rotate_hard_ctx is not None and not (1 <= ns.rotate_hard_ctx <= 100):
+            raise CliError(
+                "INVALID_ROTATE_CTX",
+                f"--rotate-hard-ctx must be between 1 and 100, got {ns.rotate_hard_ctx}.",
+                "Pass e.g. `--rotate-hard-ctx 35`.",
+                exit_code=EXIT_USAGE,
+            )
+        if (
+            ns.rotate_ctx is not None
+            and ns.rotate_hard_ctx is not None
+            and ns.rotate_hard_ctx < ns.rotate_ctx
+        ):
+            raise CliError(
+                "INVALID_ROTATE_CTX",
+                (
+                    f"--rotate-hard-ctx ({ns.rotate_hard_ctx}) cannot be lower than "
+                    f"--rotate-ctx ({ns.rotate_ctx})."
+                ),
+                "Pass e.g. `--rotate-ctx 20 --rotate-hard-ctx 35`.",
+                exit_code=EXIT_USAGE,
+            )
+        wait_rotate_tokens = (
+            parse_token_threshold(ns.rotate_tokens) if ns.rotate_tokens is not None else None
+        )
+        if ns.rotate_hard_ctx is not None:
+            hard_check_ctx = (
+                int(ns.rotate_ctx) if ns.rotate_ctx is not None else int(ns.rotate_hard_ctx)
+            )
+            pre_ctx = _collect_compact_self_context(
+                client,
+                env,
+                rotate_ctx=hard_check_ctx,
+                rotate_tokens=wait_rotate_tokens,
+                state_dir=None,
+            )
+            if (
+                pre_ctx.get("parsed")
+                and pre_ctx.get("ctx_percent") is not None
+                and int(pre_ctx["ctx_percent"]) >= int(ns.rotate_hard_ctx)
+            ):
+                raise CliError(
+                    "ROTATE_REQUIRED",
+                    (
+                        f"Caller context is {pre_ctx['ctx_percent']}% "
+                        f"(>= hard ceiling {ns.rotate_hard_ctx}%); refusing to start wait."
+                    ),
+                    "Run `hcmd rotate --json` before re-arming `hcmd wait`.",
+                    details={"self_context": pre_ctx},
+                )
         peek_lines = ns.peek_lines if ns.peek_lines is not None else (20 if ns.compact else 40)
         if peek_lines < 0:
             raise CliError(
@@ -2170,13 +2266,21 @@ def _dispatch(
                 result = replace(result, cursor_staged=True)
             else:
                 save_digest_cursor(cursor_path, next_cursor)
-        if ns.rotate_ctx is not None:
-            result = replace(
-                result,
-                self_context=_collect_compact_self_context(
-                    client, env, rotate_ctx=int(ns.rotate_ctx)
-                ),
+        if (
+            ns.rotate_ctx is not None
+            or wait_rotate_tokens is not None
+            or ns.rotate_hard_ctx is not None
+        ):
+            compact_ctx = _collect_compact_self_context(
+                client,
+                env,
+                rotate_ctx=int(ns.rotate_ctx) if ns.rotate_ctx is not None else None,
+                rotate_tokens=wait_rotate_tokens,
+                state_dir=state_dir,
             )
+            if isinstance(compact_ctx.get("warning"), str):
+                wait_warnings.append(str(compact_ctx["warning"]))
+            result = replace(result, self_context=compact_ctx)
         if mode.fmt != "json":
             for warn in wait_warnings:
                 sys.stderr.write(f"Warning: {warn}\n")
@@ -2401,9 +2505,12 @@ def _dispatch(
             raise CliError(
                 "INVALID_ROTATE_CTX",
                 f"--rotate-ctx must be between 1 and 100, got {ns.rotate_ctx}.",
-                "Pass e.g. `--rotate-ctx 30`.",
+                f"Pass e.g. `--rotate-ctx {DEFAULT_ROTATE_CTX}`.",
                 exit_code=EXIT_USAGE,
             )
+        ctx_rotate_tokens = (
+            parse_token_threshold(ns.rotate_tokens) if ns.rotate_tokens is not None else None
+        )
         raw_snap = client.snapshot()
         caller = resolve_caller_context(raw_snap, env)
         tabs = parse_workspace_tabs(
@@ -2435,12 +2542,26 @@ def _dispatch(
                 parsed_ctx = recent_parsed
                 source_used = "recent"
 
+        streak = record_self_context_parse_result(
+            resolve_self_context_health_path(resolve_state_dir(env)),
+            caller.pane_id,
+            parsed=bool(parsed_ctx["parsed"]),
+        )
+        warning_msg: str | None = None
+        if not parsed_ctx["parsed"] and streak >= DEFAULT_UNPARSED_CTX_WARN_STREAK:
+            warning_msg = (
+                f"Statusline context could not be parsed for {streak} consecutive checks; "
+                "verify agent statusline or rotate manually."
+            )
+
         should_rotate: bool | None = None
-        if ns.rotate_ctx is not None:
-            should_rotate = bool(
-                parsed_ctx["parsed"]
-                and parsed_ctx["ctx_percent"] is not None
-                and parsed_ctx["ctx_percent"] >= ns.rotate_ctx
+        rotate_trigger: str | None = None
+        if ns.rotate_ctx is not None or ctx_rotate_tokens is not None:
+            should_rotate, rotate_trigger = evaluate_should_rotate(
+                parsed_ctx["ctx_percent"] if parsed_ctx["parsed"] else None,
+                parsed_ctx["tokens_used"] if parsed_ctx["parsed"] else None,
+                rotate_ctx=ns.rotate_ctx,
+                rotate_tokens=ctx_rotate_tokens,
             )
 
         return format_self_context(
@@ -2460,6 +2581,10 @@ def _dispatch(
                 statusline=parsed_ctx["statusline"],
                 rotate_ctx=ns.rotate_ctx,
                 should_rotate=should_rotate,
+                rotate_tokens=ctx_rotate_tokens,
+                rotate_trigger=rotate_trigger,
+                unparsed_streak=streak if not parsed_ctx["parsed"] else 0,
+                warning=warning_msg,
             ),
             mode,
         )
@@ -2536,6 +2661,9 @@ def _dispatch(
             if item not in merged_decisions:
                 merged_decisions.append(item)
 
+        rotate_tokens_val = (
+            parse_token_threshold(ns.rotate_tokens) if ns.rotate_tokens is not None else None
+        )
         plan = plan_rotate(
             caller=caller,
             tabs=tabs,
@@ -2551,6 +2679,8 @@ def _dispatch(
             force=bool(ns.force),
             model=rotate_model,
             effort=rotate_effort,
+            rotate_tokens=rotate_tokens_val,
+            auto_mode=ns.auto_mode,
         )
         rotate_cursor_scope = resolve_cursor_scope(
             client.socket_path, caller.workspace_id, plan.cursor_name
@@ -2574,6 +2704,7 @@ def _dispatch(
             trust_workspace=_make_trust_callback(bool(ns.auto_trust), mode),
             read_pane=client.read_pane,
             send_keys=agent_send_keys,
+            close_pane=pane_close,
             dry_run=bool(ns.dry_run),
             ready_timeout=float(ns.ready_timeout),
             verify_timeout=float(ns.verify_timeout),
@@ -2600,15 +2731,20 @@ def _collect_compact_self_context(
     client: HerdrSocketClient,
     env: Mapping[str, str],
     *,
-    rotate_ctx: int,
+    rotate_ctx: int | None,
+    rotate_tokens: int | None = None,
+    state_dir: Path | None = None,
 ) -> dict[str, object]:
     """Read compact self-context telemetry for `wait --rotate-ctx`, degrading safely."""
     fallback: dict[str, object] = {
         "parsed": False,
         "ctx_percent": None,
-        "rotate_ctx": rotate_ctx,
         "should_rotate": False,
     }
+    if rotate_ctx is not None:
+        fallback["rotate_ctx"] = rotate_ctx
+    if rotate_tokens is not None:
+        fallback["rotate_tokens"] = rotate_tokens
     try:
         raw_snap = client.snapshot()
         caller = resolve_caller_context(raw_snap, env)
@@ -2637,15 +2773,42 @@ def _collect_compact_self_context(
             recent_parsed = parse_self_context_statusline(str(recent_read["text"]))
             if recent_parsed["parsed"]:
                 parsed = recent_parsed
+        streak = 0
+        if state_dir is not None:
+            streak = record_self_context_parse_result(
+                resolve_self_context_health_path(state_dir),
+                caller.pane_id,
+                parsed=bool(parsed["parsed"]),
+            )
         if not parsed["parsed"]:
+            if streak >= DEFAULT_UNPARSED_CTX_WARN_STREAK:
+                fallback["unparsed_streak"] = streak
+                fallback["warning"] = (
+                    f"Statusline context could not be parsed for {streak} consecutive checks; "
+                    "verify agent statusline or rotate manually."
+                )
             return fallback
         ctx_pct = parsed["ctx_percent"]
+        tokens_used = parsed.get("tokens_used")
+        should_rotate, trigger = evaluate_should_rotate(
+            ctx_pct,
+            tokens_used if isinstance(tokens_used, int) else None,
+            rotate_ctx=rotate_ctx,
+            rotate_tokens=rotate_tokens,
+        )
         payload: dict[str, object] = {
             "parsed": True,
             "ctx_percent": ctx_pct,
-            "rotate_ctx": rotate_ctx,
-            "should_rotate": bool(ctx_pct is not None and ctx_pct >= rotate_ctx),
+            "should_rotate": should_rotate,
         }
+        if rotate_ctx is not None:
+            payload["rotate_ctx"] = rotate_ctx
+        if rotate_tokens is not None:
+            payload["rotate_tokens"] = rotate_tokens
+        if trigger is not None:
+            payload["rotate_trigger"] = trigger
+        if tokens_used is not None:
+            payload["tokens_used"] = tokens_used
         if parsed.get("tokens_display") is not None:
             payload["tokens_display"] = parsed["tokens_display"]
         return payload

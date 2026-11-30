@@ -3531,6 +3531,9 @@ def execute_digest_with_cursor(
     )
 
 
+VALID_ROTATE_AUTO_MODES = ("foreground", "daemon")
+
+
 def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
     """Render a compact human- and agent-readable Markdown handoff note."""
     ws_id = payload.get("workspace_id", "")
@@ -3538,8 +3541,11 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
     old_pane = payload.get("old_pane_id", "")
     new_pane = payload.get("new_pane_id", "")
     gen = payload.get("generation", 1)
+    status = str(payload.get("status") or "").strip().lower()
     cursor_name = payload.get("cursor_name") or "(auto)"
     rotate_ctx = payload.get("rotate_ctx", DEFAULT_ROTATE_CTX)
+    rotate_tokens = payload.get("rotate_tokens")
+    auto_mode = str(payload.get("auto_mode") or "foreground")
     auto_config = payload.get("auto_config") or "default"
     decisions = payload.get("pending_decisions") or []
     note = payload.get("note") or ""
@@ -3549,6 +3555,7 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
     launcher = payload.get("launcher")
     model = payload.get("model")
     effort = payload.get("effort")
+    tokens_hint = f" --rotate-tokens {rotate_tokens}" if rotate_tokens else ""
 
     lines = [
         f"# Herdr Commander Handoff — {ws_id} (Generation {gen})",
@@ -3557,8 +3564,14 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
         f"- **Retiring Pane (`--ack`)**: `{old_pane}`",
         f"- **Successor Pane**: `{new_pane}`",
         f"- **Digest Cursor**: `{cursor_name}`",
-        f"- **Auto Config**: `{auto_config}` (`--rotate-ctx {rotate_ctx}`)",
+        (
+            f"- **Auto Config**: `{auto_config}` "
+            f"(auto_mode={auto_mode}, `--rotate-ctx {rotate_ctx}`{tokens_hint})"
+        ),
     ]
+    if status == "failed":
+        err_note = str(payload.get("error") or "")
+        lines.append(f"- **Status**: `failed` ({err_note})")
     if launcher or model or effort:
         parts = [str(launcher)] if launcher else []
         if model:
@@ -3571,6 +3584,15 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
             "- **Pending Uncommitted Cursor**: yes (inspect via `hcmd digest --since-last "
             "--no-advance` and commit via `hcmd digest --commit-cursor` after processing)"
         )
+    resume_step_3 = (
+        "3. Verify `/hcmd-auto` daemon mode (Section 1) and return control."
+        if auto_mode == "daemon"
+        else (
+            "3. Resume explicit foreground `/hcmd-auto` `hcmd wait` loop "
+            "(Section 2; do not exit in daemon-only mode) with "
+            f"`--rotate-ctx {rotate_ctx}`{tokens_hint}."
+        )
+    )
     lines.extend(
         [
             "",
@@ -3584,7 +3606,7 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
                 "2. Complete `/herdr-commander-init` (or `/hcmd-init`) reconciliation, "
                 f"then retire the old pane with `hcmd rotate --ack {old_pane} --json`."
             ),
-            f"3. Resume `/hcmd-auto` with `--rotate-ctx {rotate_ctx}`.",
+            resume_step_3,
         ]
     )
     if note:
@@ -3637,13 +3659,25 @@ def build_rotate_bootstrap_prompt(
     rotate_ctx: int,
     model: str | None = None,
     effort: str | None = None,
+    rotate_tokens: int | None = None,
+    auto_mode: str = "foreground",
 ) -> str:
     """Build the successor pane's bootstrap prompt for 2-phase same-tab rotation."""
     cursor_hint = f" --cursor {cursor_name}" if cursor_name else ""
+    tokens_hint = f" --rotate-tokens {rotate_tokens}" if rotate_tokens else ""
     model_hint = ""
     if model or effort:
         bits = [f"model={model}" if model else None, f"effort={effort}" if effort else None]
         model_hint = f" ({', '.join(b for b in bits if b)})"
+    step_4 = (
+        "4. Verify `/hcmd-auto` daemon mode (Section 1) and return control."
+        if auto_mode == "daemon"
+        else (
+            "4. Resume explicit foreground `/hcmd-auto` `hcmd wait` monitoring loop "
+            "(Section 2 of `/hcmd-auto`; do NOT exit in daemon-only mode; "
+            f"context rotation threshold `--rotate-ctx {rotate_ctx}`{tokens_hint}{cursor_hint})."
+        )
+    )
     return (
         f"Commander context rotation handoff{model_hint}: read `{handoff_md_path}` first.\n"
         "1. Follow `/herdr-commander-init` (alias `/hcmd-init`) handoff resume procedure.\n"
@@ -3651,8 +3685,7 @@ def build_rotate_bootstrap_prompt(
         "to inspect live Spaces without dropping deltas.\n"
         "3. ONLY AFTER init completes cleanly, retire the previous pane with "
         f"`hcmd rotate --ack {old_pane_id} --json`.\n"
-        f"4. Resume `/hcmd-auto` monitoring (context rotation threshold "
-        f"`--rotate-ctx {rotate_ctx}`{cursor_hint})."
+        f"{step_4}"
     )
 
 
@@ -3675,6 +3708,8 @@ class RotatePlan:
     note: str | None
     model: str | None = None
     effort: str | None = None
+    rotate_tokens: int | None = None
+    auto_mode: str = "foreground"
 
 
 def plan_rotate(
@@ -3683,7 +3718,7 @@ def plan_rotate(
     tabs: Sequence[WorkspaceTabInfo],
     launcher_name: str = "ay",
     direction: str = "right",
-    rotate_ctx: int = DEFAULT_ROTATE_CTX,
+    rotate_ctx: int | None = None,
     cooldown: float = DEFAULT_ROTATE_COOLDOWN,
     prev_handoff: Mapping[str, Any] | None = None,
     cursor_name: str | None = None,
@@ -3694,6 +3729,8 @@ def plan_rotate(
     now: float | None = None,
     model: str | None = None,
     effort: str | None = None,
+    rotate_tokens: int | None = None,
+    auto_mode: str | None = None,
 ) -> RotatePlan:
     """Validate authority, launcher, direction, and cooldown before same-tab rotation."""
     if caller.role == "pane_worker" and not force:
@@ -3720,13 +3757,68 @@ def plan_rotate(
             f"Choose one of: {', '.join(VALID_SPLIT_DIRECTIONS)}.",
             exit_code=EXIT_USAGE,
         )
-    if not (1 <= rotate_ctx <= 100):
+
+    prev = prev_handoff if isinstance(prev_handoff, Mapping) else None
+
+    resolved_rotate_ctx = rotate_ctx
+    if resolved_rotate_ctx is None and prev is not None:
+        raw_prev_ctx = prev.get("rotate_ctx")
+        if isinstance(raw_prev_ctx, int) and not isinstance(raw_prev_ctx, bool):
+            if 1 <= raw_prev_ctx <= 100:
+                resolved_rotate_ctx = raw_prev_ctx
+    if resolved_rotate_ctx is None:
+        resolved_rotate_ctx = DEFAULT_ROTATE_CTX
+
+    if not (1 <= resolved_rotate_ctx <= 100):
         raise CliError(
             "INVALID_ROTATE_CTX",
-            f"--rotate-ctx must be between 1 and 100, got {rotate_ctx}.",
-            "Pass e.g. `--rotate-ctx 30`.",
+            f"--rotate-ctx must be between 1 and 100, got {resolved_rotate_ctx}.",
+            f"Pass e.g. `--rotate-ctx {DEFAULT_ROTATE_CTX}`.",
             exit_code=EXIT_USAGE,
         )
+
+    resolved_rotate_tokens = rotate_tokens
+    if resolved_rotate_tokens is None and prev is not None:
+        raw_prev_tokens = prev.get("rotate_tokens")
+        if isinstance(raw_prev_tokens, int) and not isinstance(raw_prev_tokens, bool):
+            if raw_prev_tokens > 0:
+                resolved_rotate_tokens = raw_prev_tokens
+    if resolved_rotate_tokens is not None and resolved_rotate_tokens <= 0:
+        raise CliError(
+            "INVALID_ROTATE_TOKENS",
+            f"--rotate-tokens must be a positive integer, got {resolved_rotate_tokens}.",
+            "Pass e.g. `--rotate-tokens 60k`.",
+            exit_code=EXIT_USAGE,
+        )
+
+    resolved_cursor = cursor_name
+    if resolved_cursor is None and prev is not None:
+        raw_prev_cursor = prev.get("cursor_name")
+        if isinstance(raw_prev_cursor, str) and raw_prev_cursor.strip():
+            resolved_cursor = raw_prev_cursor.strip()
+
+    resolved_auto_config = auto_config
+    if resolved_auto_config is None and prev is not None:
+        raw_prev_cfg = prev.get("auto_config")
+        if isinstance(raw_prev_cfg, str) and raw_prev_cfg.strip():
+            resolved_auto_config = raw_prev_cfg.strip()
+
+    resolved_auto_mode = auto_mode
+    if resolved_auto_mode is None and prev is not None:
+        raw_prev_mode = prev.get("auto_mode")
+        if isinstance(raw_prev_mode, str) and raw_prev_mode.strip() in VALID_ROTATE_AUTO_MODES:
+            resolved_auto_mode = raw_prev_mode.strip()
+    if resolved_auto_mode is None:
+        resolved_auto_mode = "foreground"
+    if resolved_auto_mode not in VALID_ROTATE_AUTO_MODES:
+        modes_str = ", ".join(VALID_ROTATE_AUTO_MODES)
+        raise CliError(
+            "INVALID_AUTO_MODE",
+            f"--auto-mode must be one of {modes_str}, got {resolved_auto_mode!r}.",
+            "Pass `--auto-mode foreground` or `--auto-mode daemon`.",
+            exit_code=EXIT_USAGE,
+        )
+
     if cooldown < 0:
         raise CliError(
             "INVALID_COOLDOWN",
@@ -3737,11 +3829,18 @@ def plan_rotate(
 
     current_time = now if now is not None else time.time()
     prev_gen = 0
-    if prev_handoff is not None:
-        prev_gen = int(prev_handoff.get("generation") or 0)
-        last_ts = float(prev_handoff.get("created_at") or 0.0)
+    if prev is not None:
+        prev_gen = int(prev.get("generation") or 0)
+        prev_status = str(prev.get("status") or "").strip().lower()
+        last_ts = float(prev.get("created_at") or 0.0)
         elapsed = current_time - last_ts
-        if not force and cooldown > 0 and last_ts > 0 and elapsed < cooldown:
+        if (
+            not force
+            and prev_status != "failed"
+            and cooldown > 0
+            and last_ts > 0
+            and elapsed < cooldown
+        ):
             rem = cooldown - elapsed
             raise CliError(
                 "ROTATE_COOLDOWN_ACTIVE",
@@ -3774,15 +3873,17 @@ def plan_rotate(
         cwd=cwd,
         launcher=spec.name,
         direction=resolved_dir,
-        rotate_ctx=rotate_ctx,
+        rotate_ctx=resolved_rotate_ctx,
         cooldown=cooldown,
         generation=prev_gen + 1,
-        cursor_name=cursor_name,
-        auto_config=auto_config,
+        cursor_name=resolved_cursor,
+        auto_config=resolved_auto_config,
         pending_decisions=tuple(d for d in pending_decisions if d.strip()),
         note=note,
         model=clean_model,
         effort=clean_effort,
+        rotate_tokens=resolved_rotate_tokens,
+        auto_mode=resolved_auto_mode,
     )
 
 
@@ -3803,6 +3904,7 @@ def execute_rotate(
     trust_workspace: TrustWorkspaceFn | None = None,
     read_pane: ReadPaneFn | None = None,
     send_keys: SendKeysFn | None = None,
+    close_pane: ClosePaneFn | None = None,
     dry_run: bool = False,
     ready_timeout: float = 45.0,
     verify_timeout: float = 10.0,
@@ -3837,6 +3939,9 @@ def execute_rotate(
             prompt_sent=False,
             model=plan.model,
             effort=plan.effort,
+            rotate_ctx=plan.rotate_ctx,
+            rotate_tokens=plan.rotate_tokens,
+            auto_mode=plan.auto_mode,
         )
 
     created = split_pane(
@@ -3847,6 +3952,14 @@ def execute_rotate(
     )
     new_pane_id = str(created["pane_id"])
 
+    def _cleanup_new_pane() -> None:
+        if close_pane is None:
+            return
+        try:
+            close_pane(new_pane_id)
+        except Exception:
+            pass
+
     if trust_workspace is not None and plan.cwd:
         trust_workspace(plan.cwd, spec.expected_agents, env)
 
@@ -3855,23 +3968,27 @@ def execute_rotate(
         collect_live_agent_names(client.snapshot()),
         fallback="commander",
     )
-    pane = _launch_agent_in_pane(
-        spec=spec,
-        workspace_id=plan.workspace_id,
-        pane_id=new_pane_id,
-        agent_name=agent_name,
-        env=env,
-        client=client,
-        run_pane=run_pane,
-        start_agent=start_agent,
-        ready_timeout=ready_timeout,
-        poll_interval=poll_interval,
-        sleep_fn=sleep_fn,
-        read_pane=read_pane,
-        send_keys=send_keys,
-        model=plan.model,
-        effort=plan.effort,
-    )
+    try:
+        pane = _launch_agent_in_pane(
+            spec=spec,
+            workspace_id=plan.workspace_id,
+            pane_id=new_pane_id,
+            agent_name=agent_name,
+            env=env,
+            client=client,
+            run_pane=run_pane,
+            start_agent=start_agent,
+            ready_timeout=ready_timeout,
+            poll_interval=poll_interval,
+            sleep_fn=sleep_fn,
+            read_pane=read_pane,
+            send_keys=send_keys,
+            model=plan.model,
+            effort=plan.effort,
+        )
+    except Exception:
+        _cleanup_new_pane()
+        raise
 
     created_ts = now if now is not None else time.time()
     payload: dict[str, Any] = {
@@ -3886,12 +4003,15 @@ def execute_rotate(
         "created_at": round(created_ts, 3),
         "cursor_name": plan.cursor_name,
         "rotate_ctx": plan.rotate_ctx,
+        "auto_mode": plan.auto_mode,
         "auto_config": plan.auto_config,
         "pending_decisions": list(plan.pending_decisions),
         "note": plan.note,
         "recent_audit": list(recent_audit),
         "has_pending_cursor": bool(has_pending_cursor),
     }
+    if plan.rotate_tokens is not None:
+        payload["rotate_tokens"] = plan.rotate_tokens
     if auto_state is not None:
         payload["auto_state"] = dict(auto_state)
     if plan.model is not None:
@@ -3909,25 +4029,41 @@ def execute_rotate(
         rotate_ctx=plan.rotate_ctx,
         model=plan.model,
         effort=plan.effort,
+        rotate_tokens=plan.rotate_tokens,
+        auto_mode=plan.auto_mode,
     )
-    pane = (
-        _send_kickoff_prompt_verified(
-            workspace_id=plan.workspace_id,
-            pane_id=new_pane_id,
-            agent_kind=pane_kind,
-            initial_revision=pane.revision if pane else 0,
-            prompt=bootstrap_prompt,
-            prompt_fn=prompt_fn,
-            client=client,
-            read_pane=read_pane,
-            send_keys=send_keys,
-            verify_started=True,
-            verify_timeout=verify_timeout,
-            poll_interval=min(0.4, poll_interval) if poll_interval > 0 else 0.4,
-            sleep_fn=sleep_fn,
+    try:
+        pane = (
+            _send_kickoff_prompt_verified(
+                workspace_id=plan.workspace_id,
+                pane_id=new_pane_id,
+                agent_kind=pane_kind,
+                initial_revision=pane.revision if pane else 0,
+                prompt=bootstrap_prompt,
+                prompt_fn=prompt_fn,
+                client=client,
+                read_pane=read_pane,
+                send_keys=send_keys,
+                verify_started=True,
+                verify_timeout=verify_timeout,
+                poll_interval=min(0.4, poll_interval) if poll_interval > 0 else 0.4,
+                sleep_fn=sleep_fn,
+            )
+            or pane
         )
-        or pane
-    )
+    except Exception as exc:
+        _cleanup_new_pane()
+        failed_payload = {
+            **payload,
+            "status": "failed",
+            "failed_at": round(now if now is not None else time.time(), 3),
+            "error": str(exc)[:240],
+        }
+        try:
+            save_handoff(failed_payload, render_handoff_markdown(failed_payload))
+        except Exception:
+            pass
+        raise
 
     return RotateResult(
         mode="rotate",
@@ -3947,6 +4083,9 @@ def execute_rotate(
         prompt_sent=True,
         model=plan.model,
         effort=plan.effort,
+        rotate_ctx=plan.rotate_ctx,
+        rotate_tokens=plan.rotate_tokens,
+        auto_mode=plan.auto_mode,
     )
 
 

@@ -1602,7 +1602,8 @@ def _verify_subtabs_kind_busy(
     return updated
 
 
-def _parse_token_count(raw: str) -> int | None:
+def parse_token_count(raw: str) -> int | None:
+    """Parse human-readable token counts such as `60k`, `1.0M`, or `80000`."""
     cleaned = raw.strip()
     if not cleaned:
         return None
@@ -1624,10 +1625,57 @@ def _parse_token_count(raw: str) -> int | None:
         return None
 
 
-def parse_self_context_statusline(text: str) -> dict[str, Any]:
-    """Parse `ay` or `claude` statusline context telemetry from visible/recent pane text."""
-    stripped = strip_ansi(text)
-    matched_line: str | None = None
+_parse_token_count = parse_token_count
+
+
+def parse_token_threshold(raw: str | int) -> int:
+    """Parse and validate a positive `--rotate-tokens` threshold (e.g. `60k` or `80000`)."""
+    if isinstance(raw, bool):
+        raise CliError(
+            "INVALID_ROTATE_TOKENS",
+            f"--rotate-tokens must be a positive token count (e.g. 60k, 80000), got {raw!r}.",
+            "Pass e.g. `--rotate-tokens 60k`.",
+            exit_code=EXIT_USAGE,
+        )
+    if isinstance(raw, int):
+        val: int | None = raw
+    else:
+        val = parse_token_count(str(raw))
+    if val is None or val <= 0:
+        raise CliError(
+            "INVALID_ROTATE_TOKENS",
+            f"--rotate-tokens must be a positive token count (e.g. 60k, 80000), got {raw!r}.",
+            "Pass e.g. `--rotate-tokens 60k`.",
+            exit_code=EXIT_USAGE,
+        )
+    return val
+
+
+def evaluate_should_rotate(
+    ctx_percent: int | None,
+    tokens_used: int | None,
+    *,
+    rotate_ctx: int | None = None,
+    rotate_tokens: int | None = None,
+) -> tuple[bool, str | None]:
+    """Evaluate percentage and/or absolute-token rotation thresholds."""
+    pct_hit = rotate_ctx is not None and ctx_percent is not None and ctx_percent >= rotate_ctx
+    tok_hit = rotate_tokens is not None and tokens_used is not None and tokens_used >= rotate_tokens
+    if pct_hit and tok_hit:
+        return True, "both"
+    if pct_hit:
+        return True, "ctx_percent"
+    if tok_hit:
+        return True, "tokens_used"
+    return False, None
+
+
+_PROGRESS_BAR_GLYPHS = frozenset("█▓▒░")
+
+
+def _extract_statusline_fields(line: str) -> dict[str, Any]:
+    pct_match = _CTX_PERCENT_RE.search(line)
+    tok_match = _CTX_TOKEN_PAIR_RE.search(line)
     ctx_percent: int | None = None
     tokens_used: int | None = None
     tokens_limit: int | None = None
@@ -1635,58 +1683,99 @@ def parse_self_context_statusline(text: str) -> dict[str, Any]:
     model_display: str | None = None
     rate_limits: dict[str, Any] = {}
 
-    for raw_line in reversed(stripped.splitlines()):
-        line = raw_line.strip()
-        if not line:
-            continue
-        pct_match = _CTX_PERCENT_RE.search(line)
-        tok_match = _CTX_TOKEN_PAIR_RE.search(line)
-        has_pipe_context = "│" in line and (
-            pct_match is not None or tok_match is not None or "5h" in line or "7d" in line
-        )
-        if pct_match is None and not has_pipe_context:
-            continue
+    if pct_match is not None:
+        pct_val = int(pct_match.group(1))
+        if 0 <= pct_val <= 100:
+            ctx_percent = pct_val
 
-        matched_line = line
-        if pct_match is not None:
-            pct_val = int(pct_match.group(1))
-            if 0 <= pct_val <= 100:
-                ctx_percent = pct_val
+    if tok_match is not None:
+        tokens_display = f"{tok_match.group(1)}/{tok_match.group(2)}"
+        tokens_used = parse_token_count(tok_match.group(1))
+        tokens_limit = parse_token_count(tok_match.group(2))
+        if ctx_percent is None and tokens_used is not None and tokens_limit and tokens_limit > 0:
+            ctx_percent = max(0, min(100, int(round((tokens_used / tokens_limit) * 100))))
 
-        if tok_match is not None:
-            tokens_display = f"{tok_match.group(1)}/{tok_match.group(2)}"
-            tokens_used = _parse_token_count(tok_match.group(1))
-            tokens_limit = _parse_token_count(tok_match.group(2))
-            if (
-                ctx_percent is None
-                and tokens_used is not None
-                and tokens_limit
-                and tokens_limit > 0
-            ):
-                ctx_percent = max(0, min(100, int(round((tokens_used / tokens_limit) * 100))))
+    if "│" in line:
+        first_seg = line.split("│", 1)[0].strip()
+        if first_seg:
+            model_display = first_seg
 
-        if "│" in line:
-            first_seg = line.split("│", 1)[0].strip()
-            if first_seg:
-                model_display = first_seg
+    for rl_match in _RATE_LIMIT_RE.finditer(line):
+        window = rl_match.group(1).lower()
+        rem = int(rl_match.group(2))
+        entry: dict[str, Any] = {"remaining_percent": rem}
+        if rl_match.group(3):
+            entry["resets_in"] = rl_match.group(3)
+        rate_limits[window] = entry
 
-        for rl_match in _RATE_LIMIT_RE.finditer(line):
-            window = rl_match.group(1).lower()
-            rem = int(rl_match.group(2))
-            entry: dict[str, Any] = {"remaining_percent": rem}
-            if rl_match.group(3):
-                entry["resets_in"] = rl_match.group(3)
-            rate_limits[window] = entry
-        break
-
-    parsed = matched_line is not None and ctx_percent is not None
     return {
-        "parsed": parsed,
+        "matched_line": line,
         "model_display": model_display,
         "ctx_percent": ctx_percent,
         "tokens_used": tokens_used,
         "tokens_limit": tokens_limit,
         "tokens_display": tokens_display,
         "rate_limits": rate_limits,
-        "statusline": matched_line,
+    }
+
+
+def parse_self_context_statusline(text: str) -> dict[str, Any]:
+    """Parse `ay` or `claude` statusline context telemetry from visible/recent pane text."""
+    stripped = strip_ansi(text)
+    non_empty = [raw_line.strip() for raw_line in stripped.splitlines() if raw_line.strip()]
+    extracted: dict[str, Any] | None = None
+
+    # Pass 1: primary structured statusline with `│` separator + context/token/quota anchor.
+    for line in reversed(non_empty):
+        if "│" not in line:
+            continue
+        pct_match = _CTX_PERCENT_RE.search(line)
+        tok_match = _CTX_TOKEN_PAIR_RE.search(line)
+        rl_match = _RATE_LIMIT_RE.search(line)
+        if pct_match is None and tok_match is None and rl_match is None:
+            continue
+        candidate = _extract_statusline_fields(line)
+        if candidate["ctx_percent"] is not None:
+            extracted = candidate
+            break
+
+    # Pass 2: narrow-terminal wrapped fallback (recent 5 lines, requires bar/token/quota anchor).
+    if extracted is None:
+        for line in reversed(non_empty[-5:]):
+            pct_match = _CTX_PERCENT_RE.search(line)
+            if pct_match is None:
+                continue
+            has_anchor = (
+                any(ch in _PROGRESS_BAR_GLYPHS for ch in line)
+                or _CTX_TOKEN_PAIR_RE.search(line) is not None
+                or _RATE_LIMIT_RE.search(line) is not None
+            )
+            if not has_anchor:
+                continue
+            candidate = _extract_statusline_fields(line)
+            if candidate["ctx_percent"] is not None:
+                extracted = candidate
+                break
+
+    if extracted is None:
+        return {
+            "parsed": False,
+            "model_display": None,
+            "ctx_percent": None,
+            "tokens_used": None,
+            "tokens_limit": None,
+            "tokens_display": None,
+            "rate_limits": {},
+            "statusline": None,
+        }
+
+    return {
+        "parsed": True,
+        "model_display": extracted["model_display"],
+        "ctx_percent": extracted["ctx_percent"],
+        "tokens_used": extracted["tokens_used"],
+        "tokens_limit": extracted["tokens_limit"],
+        "tokens_display": extracted["tokens_display"],
+        "rate_limits": extracted["rate_limits"],
+        "statusline": extracted["matched_line"],
     }

@@ -1457,6 +1457,207 @@ class CliContractTests(unittest.TestCase):
                 )
                 self.assertEqual(ens_dry.returncode, 0, ens_dry.stderr)
 
+    def test_rotate_hard_ceiling_token_threshold_unparsed_streak_and_inheritance(self) -> None:
+        snapshot = copy.deepcopy(json.loads(FIXTURE_PATH.read_text(encoding="utf-8")))
+        for p in snapshot["panes"]:
+            if p["pane_id"] == "w6:p2":
+                p["agent_status"] = "working"
+        for a in snapshot["agents"]:
+            if a["pane_id"] == "w6:p2":
+                a["agent_status"] = "working"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            for item in (*snapshot["panes"], *snapshot["agents"]):
+                if item["pane_id"] == "w6:p2":
+                    item["cwd"] = str(tmp_path)
+                    if "foreground_cwd" in item:
+                        item["foreground_cwd"] = str(tmp_path)
+            state_dir = tmp_path / "state"
+            env = {
+                "HERDR_WORKSPACE_ID": "w4",
+                "HERDR_TAB_ID": "w4:t1",
+                "HERDR_PANE_ID": "w4:p1",
+                "XDG_STATE_HOME": str(state_dir),
+            }
+
+            # 1. Hard ceiling refuses wait with ROTATE_REQUIRED at 38%.
+            sock1 = tmp_path / "herdr1.sock"
+            with MockHerdrServer(
+                sock1,
+                snapshot,
+                read_texts={
+                    (
+                        "w4:p1",
+                        "visible",
+                    ): "Orchestrator (Neon) │ ~/repo │ ctx ████░░░░░░ 38% 180k/1.0M"
+                },
+            ):
+                hard_fail = run_cli(
+                    [
+                        "--socket",
+                        str(sock1),
+                        "wait",
+                        "--rotate-ctx",
+                        "20",
+                        "--rotate-hard-ctx",
+                        "35",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(hard_fail.returncode, 1)
+                hard_err = json.loads(hard_fail.stderr.strip().splitlines()[-1])
+                self.assertEqual(hard_err["error"]["code"], "ROTATE_REQUIRED")
+
+            # 2. Below hard ceiling (22%) succeeds and sets should_rotate=true.
+            sock2 = tmp_path / "herdr2.sock"
+            with MockHerdrServer(
+                sock2,
+                snapshot,
+                read_texts={
+                    (
+                        "w4:p1",
+                        "visible",
+                    ): "Orchestrator (Neon) │ ~/repo │ ctx ██░░░░░░░░ 22% 220k/1.0M"
+                },
+                custom_events=[
+                    {
+                        "event": "pane.agent_status_changed",
+                        "pane_id": "w6:p2",
+                        "agent_status": "done",
+                    }
+                ],
+            ):
+                ok_wait = run_cli(
+                    [
+                        "--socket",
+                        str(sock2),
+                        "wait",
+                        "--rotate-ctx",
+                        "20",
+                        "--rotate-hard-ctx",
+                        "35",
+                        "--allow-timeout",
+                        "--timeout",
+                        "2",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(ok_wait.returncode, 0, ok_wait.stderr)
+                ok_data = json.loads(ok_wait.stdout)["data"]
+                self.assertTrue(ok_data["self_context"]["should_rotate"])
+                self.assertEqual(ok_data["self_context"]["rotate_trigger"], "ctx_percent")
+
+            # 3. Token threshold triggers even when percent < rotate_ctx.
+            sock3 = tmp_path / "herdr3.sock"
+            with MockHerdrServer(
+                sock3,
+                snapshot,
+                read_texts={
+                    (
+                        "w4:p1",
+                        "visible",
+                    ): "Orchestrator (Neon) │ ~/repo │ ctx █░░░░░░░░░ 18% 180k/1.0M"
+                },
+            ):
+                tok_ctx = run_cli(
+                    [
+                        "--socket",
+                        str(sock3),
+                        "self-context",
+                        "--rotate-ctx",
+                        "20",
+                        "--rotate-tokens",
+                        "60k",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(tok_ctx.returncode, 0, tok_ctx.stderr)
+                tok_data = json.loads(tok_ctx.stdout)["data"]
+                self.assertTrue(tok_data["should_rotate"])
+                self.assertEqual(tok_data["rotate_trigger"], "tokens_used")
+                self.assertEqual(tok_data["rotate_tokens"], 60_000)
+
+            # 4. 3 consecutive unparsed checks emit unparsed_streak=3 and warning; parsed resets.
+            sock4 = tmp_path / "herdr4.sock"
+            with MockHerdrServer(
+                sock4,
+                snapshot,
+                read_texts={("w4:p1", "visible"): "plain text without statusline"},
+            ):
+                for expected_streak in (1, 2, 3):
+                    res = run_cli(
+                        [
+                            "--socket",
+                            str(sock4),
+                            "self-context",
+                            "--rotate-ctx",
+                            "20",
+                            "--json",
+                        ],
+                        env=env,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    payload = json.loads(res.stdout)["data"]
+                    self.assertFalse(payload["parsed"])
+                    self.assertEqual(payload["unparsed_streak"], expected_streak)
+                    if expected_streak < 3:
+                        self.assertNotIn("warning", payload)
+                    else:
+                        self.assertIn("3 consecutive checks", payload["warning"])
+
+            sock5 = tmp_path / "herdr5.sock"
+            with MockHerdrServer(
+                sock5,
+                snapshot,
+                read_texts={
+                    ("w4:p1", "visible"): "Orchestrator │ ~/repo │ ctx █░░░░░░░░░ 10% 100k/1.0M"
+                },
+            ):
+                reset_res = run_cli(
+                    ["--socket", str(sock5), "self-context", "--rotate-ctx", "20", "--json"],
+                    env=env,
+                )
+                self.assertEqual(reset_res.returncode, 0, reset_res.stderr)
+                reset_data = json.loads(reset_res.stdout)["data"]
+                self.assertTrue(reset_data["parsed"])
+                self.assertNotIn("unparsed_streak", reset_data)
+
+            # 5. rotate --dry-run inherits rotate_ctx, rotate_tokens, auto_mode from handoff file.
+            handoff_dir = state_dir / "herdr-commander" / "handoff"
+            handoff_dir.mkdir(parents=True, exist_ok=True)
+            (handoff_dir / "w4.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "status": "completed",
+                        "workspace_id": "w4",
+                        "generation": 2,
+                        "created_at": 1.0,
+                        "rotate_ctx": 18,
+                        "rotate_tokens": 60_000,
+                        "cursor_name": "watch-slot",
+                        "auto_config": "standing-v1",
+                        "auto_mode": "foreground",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sock6 = tmp_path / "herdr6.sock"
+            with MockHerdrServer(sock6, snapshot):
+                rot_dry = run_cli(
+                    ["--socket", str(sock6), "rotate", "--dry-run", "--json"],
+                    env=env,
+                )
+                self.assertEqual(rot_dry.returncode, 0, rot_dry.stderr)
+                rot_data = json.loads(rot_dry.stdout)["data"]
+                self.assertEqual(rot_data["rotate_ctx"], 18)
+                self.assertEqual(rot_data["rotate_tokens"], 60_000)
+                self.assertEqual(rot_data["auto_mode"], "foreground")
+
 
 if __name__ == "__main__":
     unittest.main()

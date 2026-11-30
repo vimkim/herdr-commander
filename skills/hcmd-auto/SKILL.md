@@ -9,7 +9,7 @@ Daemon-first 10-minute 1-shot autonomous Commander monitoring (`hcmd auto daemon
 
 ## 1. Daemon-First 10-Minute 1-Shot Auto-Decider (Default)
 
-When `/hcmd-auto` is invoked **without** an explicit request for a foreground/interactive `hcmd wait` loop, configure and verify the background `systemd --user` daemon (`hcmd auto daemon` + `auto_decide_enabled=1`), summarize status in Korean, and **return control immediately (0 ongoing Commander tokens)**:
+When `/hcmd-auto` is invoked **without** an explicit request for a foreground/interactive `hcmd wait` loop (and **not** resuming a `hcmd rotate` handoff whose `auto_mode` is `foreground`), configure and verify the background `systemd --user` daemon (`hcmd auto daemon` + `auto_decide_enabled=1`), summarize status in Korean, and **return control immediately (0 ongoing Commander tokens)**:
 
 1. **Check daemon health & configuration**:
    ```bash
@@ -53,18 +53,18 @@ When `/hcmd-auto` is invoked **without** an explicit request for a foreground/in
 
 ## 2. Explicit Opt-In Fallback: Foreground `hcmd wait` Core Loop
 
-Use this foreground loop **only** when the user explicitly requests foreground/interactive `hcmd wait` monitoring (and never as a duplicate alongside `auto_decide_enabled == true` unless explicitly requested).
+Use this foreground loop **only** when the user explicitly requests foreground/interactive `hcmd wait` monitoring or when resuming from a `hcmd rotate` handoff with `auto_mode == "foreground"` (never as a duplicate alongside `auto_decide_enabled == true` unless explicitly requested or handing off an active foreground loop).
 
-Run one blocking event wait per cycle (0 LLM tokens while workers run, <1s wakeup on `blocked`, `done`, `working -> idle`, or blocked sub-tabs) using **2-phase cursor staging** (`--stage-cursor`), noise suppression (`--transitions-only`), sub-tab gating (`--wait-subtabs-done`), completion batching (`--settle-window 15`), and embedded context telemetry (`--rotate-ctx 20`) so unread deltas are never lost and routine cycles stay ultra-lean:
+Run one blocking event wait per cycle (0 LLM tokens while workers run, <1s wakeup on `blocked`, `done`, `working -> idle`, or blocked sub-tabs) using **2-phase cursor staging** (`--stage-cursor`), noise suppression (`--transitions-only`), sub-tab gating (`--wait-subtabs-done`), completion batching (`--settle-window 15`), and embedded context telemetry (`--rotate-ctx 20 --rotate-hard-ctx 35`, optionally adding `--rotate-tokens 60k` for 1M-window models) so unread deltas are never lost and routine cycles stay ultra-lean:
 
 Initial cycle:
 ```bash
-hcmd wait --since-last --stage-cursor --transitions-only --wait-subtabs-done --settle-window 15 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 20 --json
+hcmd wait --since-last --stage-cursor --transitions-only --wait-subtabs-done --settle-window 15 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 20 --rotate-hard-ctx 35 --json
 ```
 
 Subsequent re-arms (after handling a wakeup, to commit the staged cursor and start the next wait in **one single turn**):
 ```bash
-hcmd wait --since-last --commit-pending --stage-cursor --transitions-only --wait-subtabs-done --settle-window 15 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 20 --json
+hcmd wait --since-last --commit-pending --stage-cursor --transitions-only --wait-subtabs-done --settle-window 15 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 20 --rotate-hard-ctx 35 --json
 ```
 
 Pass `--cursor <name>` if a named cursor was provided (or carried in a rotation handoff). Add `--wake-policy urgent-only` when monitoring autonomous workers that do not need intermediate Commander follow-ups (wakes only on `blocked`/`subtab_blocked` or when every worker finishes). Use `--timeout 600` when the host shell tool caps command runtime at 10 minutes or when actively polling `wait-for:` / `cubrid-tcr` blockers.
@@ -154,24 +154,26 @@ For Conditional Standing Allowlist actions, also include PR, policy, and cap fie
 
 ## 6. Self-Context Check & Safe Same-Tab Rotation
 
-Prefer reading `data.self_context` embedded directly in `hcmd wait --rotate-ctx 20 --json` instead of spending an extra turn on `hcmd self-context` every cycle. Use standalone `hcmd self-context` only for ad-hoc checks:
+Prefer reading `data.self_context` embedded directly in `hcmd wait --rotate-ctx 20 --rotate-hard-ctx 35 --json` (and optionally `--rotate-tokens 60k`) instead of spending an extra turn on `hcmd self-context` every cycle. Use standalone `hcmd self-context` only for ad-hoc checks:
 
 ```bash
-hcmd self-context --rotate-ctx 20 --json
+hcmd self-context --rotate-ctx 20 --rotate-tokens 60k --json
 ```
 
-(Recommended threshold is `20`% for long-running watch loops to avoid $O(C^2)$ context bloat; honor any custom `--rotate-ctx N` configured by the user or carried in handoff.)
+- Recommended soft threshold is `20`% (`--rotate-ctx 20`) to avoid $O(C^2)$ context bloat; `--rotate-hard-ctx 35` refuses to re-arm `hcmd wait` with `ROTATE_REQUIRED` once context reaches 35%.
+- Add `--rotate-tokens 60k` on large-window (e.g. 1M) models so token cost stays bounded even before 20%.
+- If `data.self_context.unparsed_streak >= 3` (or `data.self_context.warning` is present), statusline scraping failed repeatedly: check the pane statusline or rotate manually instead of assuming context is low.
 
-When `data.self_context.should_rotate == true` (or `data.should_rotate == true` from `self-context`):
+When `data.self_context.should_rotate == true` (or `data.should_rotate == true` from `self-context`, or `ROTATE_REQUIRED` is raised):
 1. If you have a staged pending cursor that has already been processed, commit it (`hcmd digest --commit-cursor [--cursor <name>] --json`) before rotating; otherwise leave it staged so `hcmd rotate` marks `has_pending_cursor: true` in handoff.
-2. Summarize any pending human decisions (`--decision "..."`) and active watch cursor (`--cursor <name>`).
-3. Initiate 2-phase same-tab rotation (splits `t1` right without creating a new tab, writes handoff state, launches successor, and verifies startup prompt acceptance); pin a lightweight Commander model via `--model` / `--effort` (or `HCMD_ROTATE_MODEL` / `HCMD_ROTATE_EFFORT`, propagated automatically via handoff) and pass `--auto-config "<summary>"` carrying the active Conditional Standing Allowlist summary:
+2. Summarize any pending human decisions (`--decision "..."`), active watch cursor (`--cursor <name>`), and a concise 3–5 line rolling summary via `--note "..."` (active tasks, recent user instructions/preferences not in SQLite, and Spaces needing attention).
+3. Initiate 2-phase same-tab rotation (splits `t1` right without creating a new tab, writes handoff state, launches successor, and verifies startup prompt acceptance); `rotate_ctx`, `rotate_tokens`, `cursor`, `auto_config`, `model`, `effort`, and `auto_mode` (`foreground` by default) are automatically inherited from the previous handoff unless overridden. Pass `--auto-config "<summary>"` on the initial rotation to persist the Conditional Standing Allowlist summary:
    ```bash
-   hcmd rotate --rotate-ctx 20 --model gemini-4-hydrogen-medium [--cursor <name>] [--auto-config "<summary>"] [--decision "..."] --json
+   hcmd rotate --rotate-ctx 20 [--rotate-tokens 60k] --model gemini-4-hydrogen-medium [--cursor <name>] [--auto-config "<summary>"] [--note "<3-5 line rolling summary>"] [--decision "..."] --json
    # or Claude lightweight: hcmd rotate --launcher ai-round --model sonnet --effort low --rotate-ctx 20 ... --json
    ```
-4. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then **stop issuing commands and yield** — do NOT close yourself or call `--ack` from the old pane. The successor pane runs `/herdr-commander-init` (`/hcmd-init`), verifies state, runs `hcmd rotate --ack <old_pane_id> --json`, and resumes `/hcmd-auto`.
-5. If `ROTATE_COOLDOWN_ACTIVE` is returned (within 300s of prior rotation), report the remaining cooldown to the user and stop autonomous looping instead of thrashing.
+4. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then **stop issuing commands and yield** — do NOT close yourself or call `--ack` from the old pane. The successor pane runs `/herdr-commander-init` (`/hcmd-init`), verifies state, runs `hcmd rotate --ack <old_pane_id> --json`, and resumes the explicit foreground `/hcmd-auto` `hcmd wait` loop. (On launch/kickoff failure, `hcmd rotate` automatically closes the broken pane and marks handoff `failed` without locking the 300s cooldown.)
+5. If `ROTATE_COOLDOWN_ACTIVE` is returned (within 300s of prior completed/pending rotation), report the remaining cooldown to the user and stop autonomous looping instead of thrashing.
 
 ## 7. Token Economy Rules
 

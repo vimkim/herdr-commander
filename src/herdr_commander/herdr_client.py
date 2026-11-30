@@ -1504,6 +1504,56 @@ def save_handoff_state(
         _write_text_atomic(md_path, markdown, default_mode=0o600)
 
 
+def list_handoff_files(state_dir: Path) -> list[Path]:
+    """Return sorted rotation handoff JSON file paths in `state_dir/handoff`."""
+    handoff_dir = state_dir / "handoff"
+    if not handoff_dir.is_dir():
+        return []
+    return sorted(p for p in handoff_dir.glob("*.json") if p.is_file())
+
+
+def resolve_self_context_health_path(state_dir: Path) -> Path:
+    """Return path to persisted per-pane self-context parse streak tracking JSON."""
+    return state_dir / "self-context-health.json"
+
+
+def record_self_context_parse_result(
+    health_path: Path,
+    pane_id: str,
+    *,
+    parsed: bool,
+) -> int:
+    """Record a self-context parse result and return the pane's consecutive unparsed streak."""
+    clean_pane = pane_id.strip() or "default"
+    try:
+        with _config_file_lock(health_path):
+            data: dict[str, int] = {}
+            if health_path.exists():
+                try:
+                    raw = json.loads(health_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        for k, v in raw.items():
+                            if (
+                                isinstance(k, str)
+                                and isinstance(v, int)
+                                and not isinstance(v, bool)
+                            ):
+                                data[k] = max(0, v)
+                except (OSError, ValueError):
+                    data = {}
+            streak = 0 if parsed else int(data.get(clean_pane, 0)) + 1
+            data.pop(clean_pane, None)
+            data[clean_pane] = streak
+            if len(data) > 64:
+                for old_key in list(data.keys())[:-64]:
+                    data.pop(old_key, None)
+            serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+            _write_text_atomic(health_path, serialized, default_mode=0o600)
+            return streak
+    except (OSError, ValueError):
+        return 0 if parsed else 1
+
+
 def resolve_auto_state_path(state_dir: Path) -> Path:
     """Return path to persisted `/hcmd-auto` circuit-breaker state JSON."""
     return state_dir / "auto-state.json"

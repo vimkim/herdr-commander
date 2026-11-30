@@ -144,8 +144,8 @@ When launched as a successor pane from `hcmd rotate` (or invoked with `--handoff
 1. Read the handoff file (`${XDG_STATE_HOME:-~/.local/state}/herdr-commander/handoff/<ws>.md` and `.json`) to recover:
    - Retiring `old_pane_id`
    - Digest `cursor_name` and `has_pending_cursor`
-   - `rotate_ctx` threshold, `model`/`effort` (automatically propagated on subsequent `hcmd rotate`), `auto_config`, and `auto_state` (also inspect live counters via `hcmd auto status --json`)
-   - `pending_decisions` and `recent_audit` tail
+   - `rotate_ctx` threshold, optional `rotate_tokens`, `auto_mode` (`foreground` vs `daemon`), `model`/`effort`, `cursor_name`, and `auto_config` (all automatically inherited on subsequent `hcmd rotate`), plus `auto_state` (also inspect live counters via `hcmd auto status --json`)
+   - `pending_decisions`, `note` (rolling summary), and `recent_audit` tail
 2. Inspect live Spaces **without** consuming unread deltas:
    ```bash
    hcmd digest --since-last --no-advance --compact --json  # add --cursor <name> if set
@@ -157,7 +157,7 @@ When launched as a successor pane from `hcmd rotate` (or invoked with `--handoff
    hcmd rotate --ack <old_pane_id> --json
    ```
    Never run `--ack` before reading the handoff and verifying state, and never close `tabs[0]` or a pane other than `old_pane_id`.
-5. Surface any `pending_decisions` first, then resume `/hcmd-auto` with the handoff's `--rotate-ctx` and `--cursor` settings.
+5. Surface any `pending_decisions` first, then resume `/hcmd-auto`: when handoff `auto_mode` is `foreground` (default), resume the Section 2 explicit foreground `hcmd wait` loop (do not exit in daemon-only mode) with the handoff's `--rotate-ctx`, optional `--rotate-tokens`, and `--cursor` settings.
 
 ## 6. Ongoing checks and wrap up
 

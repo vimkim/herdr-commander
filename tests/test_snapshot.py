@@ -9,11 +9,13 @@ from herdr_commander.snapshot import (
     classify_claude_detection,
     collect_workspace_panes,
     correlate_work_tracker,
+    evaluate_should_rotate,
     filter_spaces,
     find_matching_spaces,
     has_active_work,
     parse_self_context_statusline,
     parse_snapshot,
+    parse_token_threshold,
     resolve_peek_target,
     resolve_target,
     verify_claude_busy,
@@ -470,6 +472,47 @@ class SnapshotTests(unittest.TestCase):
         unparsed = parse_self_context_statusline("plain shell prompt\n$ ls -la\n")
         self.assertFalse(unparsed["parsed"])
         self.assertIsNone(unparsed["ctx_percent"])
+
+        # Body/log text without pipe or bar/token/rate-limit anchors must NOT false-positive.
+        body_noise = parse_self_context_statusline("Warning: ctx 85% exceeded\ncontext: 90%\n")
+        self.assertFalse(body_noise["parsed"])
+        self.assertIsNone(body_noise["ctx_percent"])
+
+        # Narrow-terminal wrapped statusline with bar/token anchor still parses.
+        wrapped = parse_self_context_statusline("some output\nctx ███░░░░░░░ 45% 90k/200k\n")
+        self.assertTrue(wrapped["parsed"])
+        self.assertEqual(wrapped["ctx_percent"], 45)
+        self.assertEqual(wrapped["tokens_used"], 90_000)
+
+    def test_parse_token_threshold_and_evaluate_should_rotate(self) -> None:
+        self.assertEqual(parse_token_threshold("60k"), 60_000)
+        self.assertEqual(parse_token_threshold("80000"), 80_000)
+        self.assertEqual(parse_token_threshold("0.2m"), 200_000)
+        for bad in ("", "0", "-5k", "abc", True):
+            with self.assertRaises(CliError) as err:
+                parse_token_threshold(bad)  # type: ignore[arg-type]
+            self.assertEqual(err.exception.code, "INVALID_ROTATE_TOKENS")
+
+        self.assertEqual(
+            evaluate_should_rotate(22, 50_000, rotate_ctx=20, rotate_tokens=60_000),
+            (True, "ctx_percent"),
+        )
+        self.assertEqual(
+            evaluate_should_rotate(15, 70_000, rotate_ctx=20, rotate_tokens=60_000),
+            (True, "tokens_used"),
+        )
+        self.assertEqual(
+            evaluate_should_rotate(25, 70_000, rotate_ctx=20, rotate_tokens=60_000),
+            (True, "both"),
+        )
+        self.assertEqual(
+            evaluate_should_rotate(15, 50_000, rotate_ctx=20, rotate_tokens=60_000),
+            (False, None),
+        )
+        self.assertEqual(
+            evaluate_should_rotate(None, None, rotate_ctx=20, rotate_tokens=60_000),
+            (False, None),
+        )
 
     def test_has_active_work_and_subtab_busy_verification(self) -> None:
         raw = load_fixture()

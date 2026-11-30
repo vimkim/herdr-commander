@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_commander.auto_daemon import (
+    check_stuck_rotation_handoffs,
     evaluate_auto_doctor,
     run_auto_daemon,
     run_auto_dashboard,
@@ -725,6 +726,82 @@ class AutoDaemonAndCliTests(unittest.TestCase):
             self.assertIsNone(
                 load_handoff_state(state_home / "herdr-commander" / "handoff" / "w4.json")
             )
+
+    def test_check_stuck_rotation_handoffs_alerts_once_and_auto_resolves(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            store = AutoStore(resolve_auto_db_path(state_dir))
+            store.ensure_schema()
+            store.update_config(notify_enabled=True)
+
+            handoff_dir = state_dir / "handoff"
+            handoff_dir.mkdir(parents=True, exist_ok=True)
+            handoff_path = handoff_dir / "w4.json"
+            handoff_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "status": "pending_ack",
+                        "workspace_id": "w4",
+                        "tab_id": "w4:t1",
+                        "old_pane_id": "w4:p1",
+                        "new_pane_id": "w4:p9",
+                        "generation": 4,
+                        "created_at": 1000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            notifications: list[dict] = []
+
+            def _fake_notify(**kwargs):
+                notifications.append(kwargs)
+                return {"ok": True}
+
+            # Within timeout: no alert.
+            early = check_stuck_rotation_handoffs(
+                store, state_dir, timeout_seconds=120.0, now=1060.0, notify_fn=_fake_notify
+            )
+            self.assertEqual(early, [])
+            self.assertEqual(notifications, [])
+
+            # Past timeout: sticky decision + 1 notification.
+            stuck1 = check_stuck_rotation_handoffs(
+                store, state_dir, timeout_seconds=120.0, now=1150.0, notify_fn=_fake_notify
+            )
+            self.assertEqual(len(stuck1), 1)
+            self.assertTrue(stuck1[0]["notified"])
+            self.assertEqual(len(notifications), 1)
+            self.assertEqual(notifications[0]["dedupe_key"], "rotate-stuck:w4:g4")
+            self.assertEqual(len(store.list_decisions(status="open")), 1)
+
+            # Repeat tick: no duplicate notification.
+            stuck2 = check_stuck_rotation_handoffs(
+                store, state_dir, timeout_seconds=120.0, now=1200.0, notify_fn=_fake_notify
+            )
+            self.assertEqual(len(stuck2), 1)
+            self.assertFalse(stuck2[0]["notified"])
+            self.assertEqual(len(notifications), 1)
+
+            # Completion auto-resolves the stuck escalation decision.
+            handoff_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "status": "completed",
+                        "workspace_id": "w4",
+                        "generation": 4,
+                        "created_at": 1000.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            after_ack = check_stuck_rotation_handoffs(
+                store, state_dir, timeout_seconds=120.0, now=1220.0, notify_fn=_fake_notify
+            )
+            self.assertEqual(after_ack, [])
+            self.assertEqual(store.list_decisions(status="open"), [])
 
 
 if __name__ == "__main__":
