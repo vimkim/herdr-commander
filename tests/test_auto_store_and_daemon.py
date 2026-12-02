@@ -489,6 +489,275 @@ class AutoStoreSqliteTests(unittest.TestCase):
             self.assertIn("w100", cb_spaces)
             self.assertEqual(cb_spaces["w100"].consecutive, 1)
 
+    def test_sync_clears_stale_ticket_pr_and_rekeys_renamed_non_cubrid_space(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cb_dir = tmp_path / "CBRD-27874"
+            dev2_dir = tmp_path / "dev2.vimkim.dev"
+            cmd_dir = tmp_path / "commander"
+            cb_dir.mkdir(parents=True, exist_ok=True)
+            dev2_dir.mkdir(parents=True, exist_ok=True)
+            cmd_dir.mkdir(parents=True, exist_ok=True)
+
+            store = AutoStore(resolve_auto_db_path(tmp_path / "state"))
+            store.ensure_schema()
+
+            def make_multi_snap(
+                wg_label: str,
+                wg_cwd: Path,
+                *,
+                tf_label: str = "CBRD-27874-pr-8838",
+                include_wg: bool = True,
+            ) -> dict:
+                workspaces = [
+                    {
+                        "workspace_id": "w_tf",
+                        "number": 1,
+                        "label": tf_label,
+                        "focused": False,
+                        "active_tab_id": "w_tf:t1",
+                        "tab_count": 1,
+                        "pane_count": 1,
+                        "agent_status": "idle",
+                    },
+                    {
+                        "workspace_id": "w4",
+                        "number": 4,
+                        "label": "herdr-spaces-status",
+                        "focused": True,
+                        "active_tab_id": "w4:t1",
+                        "tab_count": 1,
+                        "pane_count": 1,
+                        "agent_status": "working",
+                    },
+                ]
+                tabs = [
+                    {
+                        "tab_id": "w_tf:t1",
+                        "workspace_id": "w_tf",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "focused": False,
+                        "pane_count": 1,
+                        "agent_status": "idle",
+                    },
+                    {
+                        "tab_id": "w4:t1",
+                        "workspace_id": "w4",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "focused": True,
+                        "pane_count": 1,
+                        "agent_status": "working",
+                    },
+                ]
+                panes = [
+                    {
+                        "pane_id": "w_tf:p1",
+                        "tab_id": "w_tf:t1",
+                        "workspace_id": "w_tf",
+                        "cwd": str(cb_dir),
+                        "foreground_cwd": str(cb_dir),
+                        "focused": False,
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "interactive_ready": True,
+                        "revision": 1,
+                    },
+                    {
+                        "pane_id": "w4:p1",
+                        "tab_id": "w4:t1",
+                        "workspace_id": "w4",
+                        "cwd": str(cmd_dir),
+                        "foreground_cwd": str(cmd_dir),
+                        "focused": True,
+                        "agent": "agy",
+                        "agent_status": "working",
+                        "interactive_ready": True,
+                        "revision": 1,
+                    },
+                ]
+                if include_wg:
+                    workspaces.insert(
+                        1,
+                        {
+                            "workspace_id": "w_wg",
+                            "number": 2,
+                            "label": wg_label,
+                            "focused": False,
+                            "active_tab_id": "w_wg:t1",
+                            "tab_count": 1,
+                            "pane_count": 1,
+                            "agent_status": "working",
+                        },
+                    )
+                    tabs.insert(
+                        1,
+                        {
+                            "tab_id": "w_wg:t1",
+                            "workspace_id": "w_wg",
+                            "number": 1,
+                            "label": "1 [t1]",
+                            "focused": False,
+                            "pane_count": 1,
+                            "agent_status": "working",
+                        },
+                    )
+                    panes.insert(
+                        1,
+                        {
+                            "pane_id": "w_wg:p1",
+                            "tab_id": "w_wg:t1",
+                            "workspace_id": "w_wg",
+                            "cwd": str(wg_cwd),
+                            "foreground_cwd": str(wg_cwd),
+                            "focused": False,
+                            "agent": "agy",
+                            "agent_status": "working",
+                            "interactive_ready": True,
+                            "revision": 2,
+                        },
+                    )
+                return {
+                    "protocol": 22,
+                    "version": "0.9.5",
+                    "focused_workspace_id": "w4",
+                    "focused_tab_id": "w4:t1",
+                    "focused_pane_id": "w4:p1",
+                    "workspaces": workspaces,
+                    "tabs": tabs,
+                    "panes": panes,
+                    "layouts": [],
+                    "agents": [],
+                }
+
+            # w_tf first claims ticket:CBRD-27874, then keeps it after -pr-8838 rename.
+            store.sync_live_spaces(
+                parse_snapshot(
+                    make_multi_snap(
+                        "dev2.vimkim.dev",
+                        dev2_dir,
+                        tf_label="CBRD-27874",
+                        include_wg=False,
+                    ),
+                    self_workspace_id="w4",
+                ),
+                now=850.0,
+            )
+            store.sync_live_spaces(
+                parse_snapshot(
+                    make_multi_snap("dev2.vimkim.dev", dev2_dir, include_wg=False),
+                    self_workspace_id="w4",
+                ),
+                now=860.0,
+            )
+
+            # Seed an offline closed row at cwd:{dev2_dir} first so re-key collision is covered.
+            store.sync_live_spaces(
+                parse_snapshot(
+                    make_multi_snap("dev2.vimkim.dev", dev2_dir),
+                    self_workspace_id="w4",
+                ),
+                now=900.0,
+            )
+            store.sync_live_spaces(
+                parse_snapshot(
+                    make_multi_snap("dev2.vimkim.dev", dev2_dir, include_wg=False),
+                    self_workspace_id="w4",
+                ),
+                now=950.0,
+            )
+
+            # w_tf owns ticket:CBRD-27874, so w_wg gets ticket:CBRD-27874#ws:w_wg.
+            store.sync_live_spaces(
+                parse_snapshot(make_multi_snap("CBRD-27874", cb_dir), self_workspace_id="w4"),
+                now=1000.0,
+            )
+            b_wg_init = store.get_space_binding_by_ws("w_wg")
+            assert b_wg_init is not None
+            self.assertEqual(b_wg_init.binding_key, "ticket:CBRD-27874#ws:w_wg")
+            store.set_space_paused("w_wg", paused=True, reason="manual_pause", now=1005.0)
+            store.add_decision(
+                summary="Deploy dev2 change?",
+                workspace_id="w_wg",
+                category="decision",
+                now=1006.0,
+            )
+
+            # w_wg gets mislabeled CBRD-27874-pr-8838 while cd'd to dev2.vimkim.dev.
+            store.sync_live_spaces(
+                parse_snapshot(
+                    make_multi_snap("CBRD-27874-pr-8838", dev2_dir), self_workspace_id="w4"
+                ),
+                now=1010.0,
+            )
+            b_wg_mid = store.get_space_binding_by_ws("w_wg")
+            assert b_wg_mid is not None
+            self.assertEqual(b_wg_mid.pr_number, "8838")
+
+            # Manual rename restores dev2.vimkim.dev; binding re-keys and clears stale ticket/pr.
+            res_fixed = store.sync_live_spaces(
+                parse_snapshot(
+                    make_multi_snap("dev2.vimkim.dev", dev2_dir), self_workspace_id="w4"
+                ),
+                now=1020.0,
+            )
+            self.assertEqual(res_fixed.closed_spaces, 0)
+            b_wg_fixed = store.get_space_binding_by_ws("w_wg")
+            assert b_wg_fixed is not None
+            expected_bkey = f"cwd:{os.path.normpath(os.path.abspath(dev2_dir))}"
+            self.assertEqual(b_wg_fixed.binding_key, expected_bkey)
+            self.assertEqual(b_wg_fixed.label, "dev2.vimkim.dev")
+            self.assertIsNone(b_wg_fixed.ticket)
+            self.assertIsNone(b_wg_fixed.pr_number)
+            self.assertTrue(b_wg_fixed.paused)
+            decs = store.list_decisions(status="open")
+            self.assertEqual(len(decs), 1)
+            self.assertEqual(decs[0].binding_key, expected_bkey)
+
+    def test_sync_clears_stale_pr_when_ticket_space_drops_pr_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = AutoStore(resolve_auto_db_path(tmp_path / "state"))
+            store.ensure_schema()
+
+            snap_init = _make_snapshot(
+                tmp_path,
+                ws_id="w1",
+                pane_id="w1:p1",
+                label="CBRD-27874",
+                status="working",
+            )
+            store.sync_live_spaces(parse_snapshot(snap_init, self_workspace_id="w4"), now=990.0)
+
+            snap_pr = _make_snapshot(
+                tmp_path,
+                ws_id="w1",
+                pane_id="w1:p1",
+                label="CBRD-27874-pr-8838",
+                status="working",
+            )
+            store.sync_live_spaces(parse_snapshot(snap_pr, self_workspace_id="w4"), now=1000.0)
+            b1 = store.get_space_binding_by_ws("w1")
+            assert b1 is not None
+            self.assertEqual(b1.binding_key, "ticket:CBRD-27874")
+            self.assertEqual(b1.ticket, "CBRD-27874")
+            self.assertEqual(b1.pr_number, "8838")
+
+            snap_ticket = _make_snapshot(
+                tmp_path,
+                ws_id="w1",
+                pane_id="w1:p1",
+                label="CBRD-27874",
+                status="working",
+            )
+            store.sync_live_spaces(parse_snapshot(snap_ticket, self_workspace_id="w4"), now=1010.0)
+            b2 = store.get_space_binding_by_ws("w1")
+            assert b2 is not None
+            self.assertEqual(b2.binding_key, "ticket:CBRD-27874")
+            self.assertEqual(b2.ticket, "CBRD-27874")
+            self.assertIsNone(b2.pr_number)
+
 
 class AutoDaemonAndCliTests(unittest.TestCase):
     def test_daemon_duplicate_instance_refusal(self) -> None:

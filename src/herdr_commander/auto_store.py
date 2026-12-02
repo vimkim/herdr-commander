@@ -1361,9 +1361,9 @@ class AutoStore:
                     subtabs_blocked = space.sub_tabs.any_blocked
 
                     candidates: list[sqlite3.Row | None] = [
+                        by_ws.get(space.workspace_id),
                         by_bkey.get(base_bkey),
                         by_bkey.get(disambig_bkey),
-                        by_ws.get(space.workspace_id),
                     ]
                     if pr_num:
                         candidates.extend(by_pr.get(pr_num, ()))
@@ -1380,6 +1380,66 @@ class AutoStore:
 
                     if prev is not None:
                         effective_bkey = str(prev["binding_key"])
+                        if str(prev["workspace_id"] or "") == space.workspace_id:
+                            old_bkey = effective_bkey
+                            old_prefix = old_bkey.split(":", 1)[0]
+                            if (
+                                old_prefix in {"ticket", "pr"}
+                                and ticket is None
+                                and pr_num is None
+                                and cwd is not None
+                            ):
+                                base_row = by_bkey.get(base_bkey)
+                                base_owner_live = (
+                                    base_row is not None
+                                    and base_row["workspace_id"] is not None
+                                    and str(base_row["workspace_id"]) in live_ws_ids
+                                    and str(base_row["workspace_id"]) != space.workspace_id
+                                )
+                                new_bkey = (
+                                    base_bkey
+                                    if (base_bkey not in claimed_bkeys and not base_owner_live)
+                                    else disambig_bkey
+                                )
+                                if new_bkey != old_bkey:
+                                    if new_bkey in by_bkey:
+                                        conn.execute(
+                                            "DELETE FROM space_bindings WHERE binding_key = ?",
+                                            (new_bkey,),
+                                        )
+                                    conn.execute(
+                                        "UPDATE space_bindings SET binding_key = ? "
+                                        "WHERE binding_key = ?",
+                                        (new_bkey, old_bkey),
+                                    )
+                                    conn.execute(
+                                        "UPDATE decisions SET binding_key = ?, updated_at = ? "
+                                        "WHERE binding_key = ?",
+                                        (new_bkey, ts, old_bkey),
+                                    )
+                                    existing_new_blk = conn.execute(
+                                        "SELECT 1 FROM decisions "
+                                        "WHERE dedupe_key = ? AND status = 'open' LIMIT 1",
+                                        (f"blocked:{new_bkey}",),
+                                    ).fetchone()
+                                    if existing_new_blk is None:
+                                        conn.execute(
+                                            "UPDATE decisions SET dedupe_key = ?, updated_at = ? "
+                                            "WHERE dedupe_key = ? AND status = 'open'",
+                                            (
+                                                f"blocked:{new_bkey}",
+                                                ts,
+                                                f"blocked:{old_bkey}",
+                                            ),
+                                        )
+                                    conn.execute(
+                                        "UPDATE circuit_breaker_spaces SET binding_key = ? "
+                                        "WHERE binding_key = ?",
+                                        (new_bkey, old_bkey),
+                                    )
+                                    by_bkey.pop(old_bkey, None)
+                                    by_bkey[new_bkey] = prev
+                                    effective_bkey = new_bkey
                     else:
                         base_row = by_bkey.get(base_bkey)
                         base_owner_live = (
@@ -1512,6 +1572,16 @@ class AutoStore:
                         binding_key=effective_bkey,
                     )
 
+                    has_identity = bool(space.label.strip()) or cwd is not None
+                    eff_ticket = (
+                        ticket if has_identity else (prev["ticket"] if prev is not None else None)
+                    )
+                    eff_pr_num = (
+                        pr_num
+                        if has_identity
+                        else (prev["pr_number"] if prev is not None else None)
+                    )
+
                     conn.execute(
                         """
                         INSERT INTO space_bindings (
@@ -1525,8 +1595,8 @@ class AutoStore:
                             pane_id = excluded.pane_id,
                             label = excluded.label,
                             cwd = COALESCE(excluded.cwd, space_bindings.cwd),
-                            ticket = COALESCE(excluded.ticket, space_bindings.ticket),
-                            pr_number = COALESCE(excluded.pr_number, space_bindings.pr_number),
+                            ticket = excluded.ticket,
+                            pr_number = excluded.pr_number,
                             tracker_id = COALESCE(excluded.tracker_id, space_bindings.tracker_id),
                             attention = excluded.attention,
                             agent_kind = excluded.agent_kind,
@@ -1547,8 +1617,8 @@ class AutoStore:
                             pane_id,
                             space.label,
                             cwd,
-                            ticket,
-                            pr_num,
+                            eff_ticket,
+                            eff_pr_num,
                             tracker_id,
                             space.attention,
                             agent_kind,
@@ -1611,8 +1681,8 @@ class AutoStore:
                                     space.workspace_id,
                                     space.label,
                                     cwd,
-                                    ticket,
-                                    pr_num,
+                                    eff_ticket,
+                                    eff_pr_num,
                                     tracker_id,
                                     summary,
                                     detail,
