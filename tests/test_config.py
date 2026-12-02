@@ -20,7 +20,7 @@ from herdr_commander.config import (
     resolve_config_path,
     resolve_decider_selection,
 )
-from herdr_commander.models import DEFAULT_AUTO_DECIDE_MODEL, CliError
+from herdr_commander.models import LEGACY_AY_DEFAULT_MODEL, CliError
 
 
 class ConfigAndLauncherTests(unittest.TestCase):
@@ -36,8 +36,56 @@ class ConfigAndLauncherTests(unittest.TestCase):
                 Path(cfg.config_path),
                 cfg_home / "herdr-commander" / "config.toml",
             )
-            for name in ("ay", "claude", "ai-round", "ai-best", "ai-agent", "codex"):
+            for name in ("claude", "codex", "agy", "ay", "ai-round", "ai-best", "ai-agent"):
                 self.assertIn(name, cfg.resolved_launchers())
+
+    def test_auto_decider_selection_probes_installed_clis_in_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_commander_config({"XDG_CONFIG_HOME": tmp})
+        self.assertEqual(cfg.decider_launcher, "auto")
+
+        # 1. Multiple CLIs installed -> prefers claude first.
+        spec_cl, model_cl, _eff, src_cl = resolve_decider_selection(
+            cfg,
+            executable_resolver=lambda exe: f"/usr/bin/{exe}" if exe in {"claude", "ay"} else None,
+        )
+        self.assertEqual(spec_cl.name, "claude")
+        self.assertIsNone(model_cl)
+        self.assertEqual(src_cl, "auto")
+
+        # 2. Only codex installed -> selects codex.
+        spec_cx, _model_cx, _eff, src_cx = resolve_decider_selection(
+            cfg,
+            executable_resolver=lambda exe: f"/usr/bin/{exe}" if exe == "codex" else None,
+        )
+        self.assertEqual(spec_cx.name, "codex")
+        self.assertEqual(src_cx, "auto")
+
+        # 3. Only agy installed -> selects agy.
+        spec_agy, _model_agy, _eff, src_agy = resolve_decider_selection(
+            cfg,
+            executable_resolver=lambda exe: f"/usr/bin/{exe}" if exe == "agy" else None,
+        )
+        self.assertEqual(spec_agy.name, "agy")
+        self.assertEqual(src_agy, "auto")
+
+        # 4. Only ay installed -> selects ay with legacy default model.
+        spec_ay, model_ay, _eff, src_ay = resolve_decider_selection(
+            cfg,
+            executable_resolver=lambda exe: f"/usr/bin/{exe}" if exe == "ay" else None,
+        )
+        self.assertEqual(spec_ay.name, "ay")
+        self.assertEqual(model_ay, LEGACY_AY_DEFAULT_MODEL)
+        self.assertEqual(src_ay, "auto")
+
+        # 5. None installed -> falls back cleanly to claude with source="auto".
+        spec_fb, model_fb, _eff, src_fb = resolve_decider_selection(
+            cfg,
+            executable_resolver=lambda _exe: None,
+        )
+        self.assertEqual(spec_fb.name, "claude")
+        self.assertIsNone(model_fb)
+        self.assertEqual(src_fb, "auto")
 
     def test_resolve_config_path_honors_hcmd_config_path(self) -> None:
         env = {"HCMD_CONFIG_PATH": "/tmp/custom-hcmd/my.toml", "XDG_CONFIG_HOME": "/tmp/ignored"}
@@ -112,7 +160,7 @@ stdin_prompt = false
             cfg,
             cli_launcher="claude",
             stored_launcher=None,
-            stored_model=DEFAULT_AUTO_DECIDE_MODEL,
+            stored_model=LEGACY_AY_DEFAULT_MODEL,
             env={},
         )
         self.assertEqual(spec.name, "claude")
@@ -261,18 +309,20 @@ stdin_prompt = false
                 "PATH": os.environ.get("PATH", ""),
             }
 
-            # Before init, `config show` succeeds with exists=False.
+            # Before init, `config show` succeeds with exists=False and falls back via auto.
             out_show0 = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=False),
                 mock.patch("herdr_commander.cli.sys.stdout", out_show0),
+                mock.patch("herdr_commander.cli.resolve_executable", return_value=None),
             ):
                 rc0 = cli_main(["auto", "config", "show", "--json"])
             self.assertEqual(rc0, 0)
             data0 = json.loads(out_show0.getvalue())["data"]
             self.assertFalse(data0["exists"])
-            self.assertEqual(data0["effective_decider_launcher"], "ay")
-            self.assertEqual(data0["rotate_launcher"], "ai-agent")
+            self.assertEqual(data0["effective_decider_launcher"], "claude")
+            self.assertEqual(data0["effective_decider_source"], "auto")
+            self.assertEqual(data0["rotate_launcher"], "claude")
 
             # `config init` writes default template.
             out_init = io.StringIO()

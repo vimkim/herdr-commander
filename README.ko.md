@@ -49,7 +49,7 @@ hcmd-auto down   # 별칭: hcmd-auto off
 
 기본 `hcmd-auto` 모드는 명령을 내린 채팅 세션 내부가 아니라 `systemd --user` 서비스(`herdr-commander-auto.service`)에서 돕니다. 따라서 `on`을 실행한 세션에 다시 말을 걸거나 그 창을 닫아도 꺼지지 않으며, `hcmd-auto down`(또는 `hcmd-auto off` / `/hcmd-auto-off`)을 호출할 때까지 계속 켜져 있습니다.
 
-`-p`/스크립트 모드 LLM 런처(`ay`, `claude`, `ai-round`, `ai-best`, `ai-agent`, `codex`, 또는 사용자 정의 `[llm.launchers.<name>]`)와 `rotate_launcher` 기본값은 `~/.config/herdr-commander/config.toml`에 등록합니다(`~/.config/herdr/config.toml`은 `herdr config check`가 알 수 없는 섹션을 거부하므로 분리).
+기본 `decider_launcher = "auto"` 설정은 설치된 CLI를 `claude -> codex -> agy -> ay` 순으로 자동 감지합니다. 특정 `-p`/스크립트 모드 LLM 런처(`claude`, `codex`, `agy`, `ay`, `ai-round`, `ai-best`, `ai-agent`, 또는 사용자 정의 `[llm.launchers.<name>]`)와 `rotate_launcher` 기본값은 `~/.config/herdr-commander/config.toml`에 고정할 수 있습니다(`~/.config/herdr/config.toml`은 `herdr config check`가 알 수 없는 섹션을 거부하므로 분리).
 
 ### 생명주기 및 종료 조건
 
@@ -75,7 +75,7 @@ hcmd-auto down   # 별칭: hcmd-auto off
 | `hcmd auto pause <ws>` / `resume <ws>` | | 특정 Space만 일시정지하거나 재개하면서 circuit-breaker 카운터 초기화 |
 | `hcmd auto decision list` / `resolve <id>` | | WAL SQLite에 남아 있는 사람 확인 대기 항목 조회 및 해결 처리 |
 
-10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`ay --print`, `claude -p`, `ai-round -p`, `codex exec`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다. 저장소 코드를 수정하지 않고 개인·프로젝트별 추가 판단 기준을 넣으려면 `~/.config/herdr-commander/decider-policy.md` 파일을 두거나(`HCMD_DECIDER_POLICY_FILE` 환경 변수 또는 `hcmd-auto decide --policy-file` 지원), 다만 추가 정책으로도 PR 머지·`/close-gate` 하드 스톱은 우회할 수 없습니다.
+10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`claude -p`, `codex exec`, `agy --print`, `ay --print`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다. 저장소 코드를 수정하지 않고 개인·프로젝트별 추가 판단 기준을 넣으려면 `~/.config/herdr-commander/decider-policy.md` 파일을 두거나(`HCMD_DECIDER_POLICY_FILE` 환경 변수 또는 `hcmd-auto decide --policy-file` 지원), 다만 추가 정책으로도 PR 머지·`/close-gate` 하드 스톱은 우회할 수 없습니다.
 
 새 호스트에서 `systemd --user` 서비스 유닛을 처음 등록할 때는 아래 순서를 한 번 실행합니다.
 

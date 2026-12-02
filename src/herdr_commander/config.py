@@ -4,24 +4,25 @@ from __future__ import annotations
 
 import os
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .models import (
-    DEFAULT_AUTO_DECIDE_MODEL,
     EXIT_CONFIG,
     EXIT_USAGE,
+    LEGACY_AY_DEFAULT_MODEL,
     VALID_EFFORT_LEVELS,
     CliError,
 )
 
-DEFAULT_DECIDER_LAUNCHER = "ay"
-DEFAULT_ROTATE_LAUNCHER = "ai-agent"
+DEFAULT_DECIDER_LAUNCHER = "auto"
+DEFAULT_ROTATE_LAUNCHER = "claude"
 DEFAULT_DECIDER_TIMEOUT_SECONDS = 120
-VALID_LLM_PROTOCOLS = ("ay_print", "claude_print", "codex_exec", "argv_json")
-VALID_ROTATE_LAUNCHERS = ("ai-agent", "ay", "ai-round", "ai-best", "claude", "codex")
+AUTO_DECIDER_CANDIDATES: tuple[str, ...] = ("claude", "codex", "agy", "ay")
+VALID_LLM_PROTOCOLS = ("claude_print", "codex_exec", "ay_print", "argv_json")
+VALID_ROTATE_LAUNCHERS = ("claude", "codex", "agy", "ai-agent", "ai-round", "ai-best", "ay")
 
 
 @dataclass(frozen=True)
@@ -53,20 +54,36 @@ class LlmLauncherSpec:
 
 
 BUILTIN_DECIDER_LAUNCHERS: dict[str, LlmLauncherSpec] = {
-    "ay": LlmLauncherSpec(
-        name="ay",
-        protocol="ay_print",
-        executable="ay",
-        default_model=DEFAULT_AUTO_DECIDE_MODEL,
-        stdin_prompt=False,
-        builtin=True,
-    ),
     "claude": LlmLauncherSpec(
         name="claude",
         protocol="claude_print",
         executable="claude",
         default_model=None,
         stdin_prompt=True,
+        builtin=True,
+    ),
+    "codex": LlmLauncherSpec(
+        name="codex",
+        protocol="codex_exec",
+        executable="codex",
+        default_model=None,
+        stdin_prompt=True,
+        builtin=True,
+    ),
+    "agy": LlmLauncherSpec(
+        name="agy",
+        protocol="ay_print",
+        executable="agy",
+        default_model=None,
+        stdin_prompt=False,
+        builtin=True,
+    ),
+    "ay": LlmLauncherSpec(
+        name="ay",
+        protocol="ay_print",
+        executable="ay",
+        default_model=LEGACY_AY_DEFAULT_MODEL,
+        stdin_prompt=False,
         builtin=True,
     ),
     "ai-round": LlmLauncherSpec(
@@ -89,14 +106,6 @@ BUILTIN_DECIDER_LAUNCHERS: dict[str, LlmLauncherSpec] = {
         name="ai-agent",
         protocol="claude_print",
         executable="ai-agent",
-        default_model=None,
-        stdin_prompt=True,
-        builtin=True,
-    ),
-    "codex": LlmLauncherSpec(
-        name="codex",
-        protocol="codex_exec",
-        executable="codex",
         default_model=None,
         stdin_prompt=True,
         builtin=True,
@@ -350,8 +359,8 @@ def parse_commander_config_text(
         _opt_nonempty_str(llm_tbl, "decider_launcher", section="llm", config_path=config_path)
         or DEFAULT_DECIDER_LAUNCHER
     )
-    if decider_launcher not in launchers:
-        valid = ", ".join(sorted(launchers))
+    if decider_launcher != "auto" and decider_launcher not in launchers:
+        valid = ", ".join(["auto", *sorted(launchers)])
         raise CliError(
             "INVALID_CONFIG",
             f"[llm].decider_launcher {decider_launcher!r} in {config_path} is not registered.",
@@ -464,6 +473,7 @@ def resolve_decider_selection(
     stored_model: str | None = None,
     cli_effort: str | None = None,
     env: Mapping[str, str] | None = None,
+    executable_resolver: Callable[[str], str | None] | None = None,
 ) -> tuple[LlmLauncherSpec, str | None, str | None, str]:
     """Resolve effective script-mode launcher, model, effort, and launcher source."""
     env_map = env if env is not None else os.environ
@@ -483,16 +493,27 @@ def resolve_decider_selection(
         chosen_name = cfg.decider_launcher
         source = "config" if cfg.exists else "default"
 
-    spec = launchers.get(chosen_name)
-    if spec is None:
-        valid = ", ".join(sorted(launchers))
-        raise CliError(
-            "INVALID_LAUNCHER",
-            f"Unknown decider launcher {chosen_name!r}.",
-            f"Choose one of: {valid}, or register `[llm.launchers.{chosen_name}]` in "
-            f"{cfg.config_path}.",
-            exit_code=EXIT_USAGE,
-        )
+    if chosen_name == "auto":
+        detected: str | None = None
+        if executable_resolver is not None:
+            for cand_name in AUTO_DECIDER_CANDIDATES:
+                cand_spec = launchers.get(cand_name)
+                if cand_spec is not None and executable_resolver(cand_spec.executable):
+                    detected = cand_name
+                    break
+        spec = launchers[detected or "claude"]
+        source = "auto"
+    else:
+        spec = launchers.get(chosen_name)
+        if spec is None:
+            valid = ", ".join(["auto", *sorted(launchers)])
+            raise CliError(
+                "INVALID_LAUNCHER",
+                f"Unknown decider launcher {chosen_name!r}.",
+                f"Choose one of: {valid}, or register `[llm.launchers.{chosen_name}]` in "
+                f"{cfg.config_path}.",
+                exit_code=EXIT_USAGE,
+            )
 
     clean_cli_model = (
         cli_model.strip() if isinstance(cli_model, str) and cli_model.strip() else None
@@ -510,7 +531,7 @@ def resolve_decider_selection(
     )
     stale_ay_default = (
         spec.name != "ay"
-        and clean_stored_model == DEFAULT_AUTO_DECIDE_MODEL
+        and clean_stored_model == LEGACY_AY_DEFAULT_MODEL
         and clean_stored_launcher != spec.name
     )
     stored_for_other_launcher = (
@@ -676,22 +697,22 @@ def render_default_config_toml() -> str:
         "# unknown sections). Override path via HCMD_CONFIG_PATH.\n\n"
         "[llm]\n"
         "# Non-interactive (-p / script-mode) launcher used by the 10-minute auto-decider.\n"
-        '# Built-in launchers: "ay", "claude", "ai-round", "ai-best", "ai-agent", "codex".\n'
-        '# decider_launcher = "claude"\n'
-        'decider_launcher = "ay"\n'
-        "# Optional model/effort override for the decider launcher (omit for default).\n"
+        '# "auto" probes installed CLIs in order: claude -> codex -> agy -> ay.\n'
+        '# Built-in: "auto", "claude", "codex", "agy", "ay", "ai-round", "ai-best", "ai-agent".\n'
+        'decider_launcher = "auto"\n'
+        "# Optional model/effort override for the decider launcher (omit for launcher default).\n"
         '# decider_model = "sonnet"\n'
         '# decider_effort = "medium"\n'
         "decider_timeout_seconds = 120\n\n"
         "# Default launcher used by `hcmd rotate` when --launcher / HCMD_ROTATE_LAUNCHER\n"
         "# and previous handoff state do not specify one.\n"
-        'rotate_launcher = "ai-agent"\n'
-        '# rotate_model = "gemini-4-hydrogen-medium"\n'
+        'rotate_launcher = "claude"\n'
+        '# rotate_model = "sonnet"\n'
         '# rotate_effort = "medium"\n\n'
         "# Register custom script-mode (-p) launchers or override built-in defaults:\n"
         "# [llm.launchers.claude-haiku]\n"
         '# protocol = "claude_print"\n'
-        '# executable = "ai-round"\n'
+        '# executable = "claude"\n'
         '# default_model = "haiku"\n'
         '# extra_args = ["--max-turns", "1"]\n'
         "#\n"
@@ -704,6 +725,7 @@ def render_default_config_toml() -> str:
 
 
 __all__ = [
+    "AUTO_DECIDER_CANDIDATES",
     "BUILTIN_DECIDER_LAUNCHERS",
     "CommanderConfig",
     "DEFAULT_DECIDER_LAUNCHER",

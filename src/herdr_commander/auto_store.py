@@ -24,6 +24,7 @@ from .models import (
     DEFAULT_AUTO_USER_COOLDOWN,
     EXIT_DOMAIN,
     EXIT_USAGE,
+    LEGACY_AY_DEFAULT_MODEL,
     VALID_DECISION_CATEGORIES,
     VALID_DECISION_STATUSES,
     VALID_EFFORT_LEVELS,
@@ -769,14 +770,14 @@ class AutoStore:
             raise CliError(
                 "INVALID_MODEL",
                 "--decide-model cannot be whitespace.",
-                f"Pass a model slug such as `{DEFAULT_AUTO_DECIDE_MODEL}`.",
+                "Pass a model slug such as `sonnet`, or omit for the launcher default.",
                 exit_code=EXIT_USAGE,
             )
         if decide_launcher is not None and decide_launcher != "" and not decide_launcher.strip():
             raise CliError(
                 "INVALID_LAUNCHER",
                 "--launcher cannot be whitespace.",
-                "Pass a registered launcher name such as `claude`, `ay`, or `ai-round`.",
+                "Pass a registered launcher name such as `claude`, `codex`, `agy`, or `auto`.",
                 exit_code=EXIT_USAGE,
             )
         if wake_policy is not None and wake_policy not in VALID_WAKE_POLICIES:
@@ -843,7 +844,7 @@ class AutoStore:
                         decide_launcher is not None
                         and new_decide_launcher not in (None, "ay")
                         and cur["decide_launcher"] != new_decide_launcher
-                        and cur_decide_model == DEFAULT_AUTO_DECIDE_MODEL
+                        and cur_decide_model == LEGACY_AY_DEFAULT_MODEL
                     ):
                         new_decide_model = ""
                     else:

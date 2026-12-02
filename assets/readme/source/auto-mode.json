@@ -77,10 +77,10 @@
       "id": "llm_decider",
       "type": "cloud",
       "label": "1-Shot LLM Decider",
-      "sublabel": "ay --print 1-shot",
+      "sublabel": "claude / codex / custom -p",
       "sources": [
-        { "path": "src/herdr_commander/auto_decider.py", "line": 893, "end_line": 925, "label": "batch + ay call" },
-        { "path": "src/herdr_commander/herdr_client.py", "line": 904, "end_line": 936, "label": "invoke_ay_decider" }
+        { "path": "src/herdr_commander/auto_decider.py", "line": 945, "end_line": 985, "label": "batch + decider call" },
+        { "path": "src/herdr_commander/herdr_client.py", "line": 904, "end_line": 936, "label": "invoke_llm_decider" }
       ]
     },
     {

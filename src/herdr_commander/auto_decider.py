@@ -23,10 +23,11 @@ from .herdr_client import (
     invoke_llm_decider,
     load_custom_decider_policy,
     notify_hermes,
+    resolve_executable,
     workspace_close,
 )
 from .models import (
-    DEFAULT_AUTO_DECIDE_MODEL,
+    LEGACY_AY_DEFAULT_MODEL,
     VALID_DECIDER_ACTIONS,
     AutoDecideResult,
     AutoModeConfig,
@@ -755,6 +756,7 @@ def run_auto_decide_cycle(
         cli_model=model_override,
         stored_model=config.decide_model,
         env=env,
+        executable_resolver=lambda exe: resolve_executable(exe, env),
     )
     cmd_ws, cmd_cwd = (
         (self_workspace_id, None) if self_workspace_id else store.get_commander_identity()
@@ -959,7 +961,7 @@ def run_auto_decide_cycle(
         raw_envelope = ay_runner(
             prompt=prompt,
             schema_path=schema_path,
-            model=resolved_model or DEFAULT_AUTO_DECIDE_MODEL,
+            model=resolved_model or LEGACY_AY_DEFAULT_MODEL,
             cwd=batches_dir,
             timeout_seconds=cmd_cfg.decider_timeout_seconds,
             env=env,

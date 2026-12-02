@@ -1034,7 +1034,7 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
     ]
     if result.config is not None:
         cfg = result.config
-        eff_launcher = result.decider_launcher or cfg.decide_launcher or "ay"
+        eff_launcher = result.decider_launcher or cfg.decide_launcher or "auto"
         eff_model = (
             result.effective_decide_model
             if result.effective_decide_model is not None

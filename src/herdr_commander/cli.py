@@ -1269,8 +1269,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--launcher",
         default=None,
         help=(
-            "Registered script-mode LLM launcher for the 10-minute decider "
-            "(e.g. claude, ay, ai-round)"
+            "Script-mode LLM launcher for the 10-minute decider "
+            "(auto, claude, codex, agy, ay, or custom)"
         ),
     )
     p_auto_on.add_argument(
@@ -1585,7 +1585,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto_enable.add_argument(
         "--decide-model",
         default=None,
-        help="Model slug for 1-shot `ay --print` decider (default: gemini-4-hydrogen-medium)",
+        help="Optional model slug override for the 1-shot LLM decider (default: launcher default)",
     )
     p_auto_enable.add_argument(
         "--max-auto-accept",
@@ -1629,7 +1629,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto_decide.add_argument(
         "--launcher",
         default=None,
-        help="Override registered script-mode LLM launcher (e.g. claude, ay, ai-round)",
+        help=(
+            "Override script-mode LLM launcher for the 1-shot decider "
+            "(auto, claude, codex, agy, ay, or custom)"
+        ),
     )
     p_auto_decide.add_argument(
         "--model",
@@ -3721,6 +3724,7 @@ def _dispatch_auto(
             stored_launcher=db_cfg.decide_launcher,
             stored_model=db_cfg.decide_model,
             env=env,
+            executable_resolver=lambda exe: resolve_executable(exe, env),
         )
         launcher_rows = tuple(
             {
@@ -3799,6 +3803,7 @@ def _dispatch_auto(
                 stored_launcher=db_cfg.decide_launcher,
                 stored_model=db_cfg.decide_model,
                 env=env,
+                executable_resolver=lambda exe: resolve_executable(exe, env),
             )
             eff_launcher = spec.name
             eff_launcher_source = eff_src

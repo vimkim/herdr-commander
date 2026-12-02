@@ -394,7 +394,7 @@ class StoreMigrationAndRebindTests(unittest.TestCase):
             self.assertEqual(cfg.wake_policy, "urgent-only")
             self.assertFalse(cfg.auto_decide_enabled)
             self.assertEqual(cfg.decide_interval_seconds, 600)
-            self.assertEqual(cfg.decide_model, "gemini-4-hydrogen-medium")
+            self.assertEqual(cfg.decide_model, "")
             self.assertEqual(cfg.user_cooldown_seconds, 300)
             self.assertEqual(cfg.max_consecutive_auto_accept, 5)
             self.assertTrue(cfg.notify_enabled)
@@ -1700,7 +1700,11 @@ class SubprocessWrappersAndCliTests(unittest.TestCase):
             }
             store = AutoStore(resolve_auto_db_path(state_dir))
             store.ensure_schema()
-            # Default DB has `decide_model='gemini-4-hydrogen-medium'` and `decide_launcher=None`.
+            # Default DB leaves decide_model empty so launcher default applies cleanly,
+            # and even if a legacy ay model slug was persisted with decide_launcher=None,
+            # switching config to `claude` does not leak it.
+            self.assertEqual(store.get_config().decide_model, "")
+            store.update_config(decide_model="gemini-4-hydrogen-medium")
             self.assertEqual(store.get_config().decide_model, "gemini-4-hydrogen-medium")
 
             snap = _single_worker_snap(

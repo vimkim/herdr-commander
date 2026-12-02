@@ -897,6 +897,7 @@ def evaluate_auto_doctor(
                 stored_launcher=auto_cfg.decide_launcher if auto_cfg is not None else None,
                 stored_model=auto_cfg.decide_model if auto_cfg is not None else None,
                 env=env,
+                executable_resolver=lambda exe: resolve_executable(exe, env),
             )
             decider_bin = resolve_executable(decider_spec.executable, env)
             checks.append(
@@ -916,8 +917,13 @@ def evaluate_auto_doctor(
                         None
                         if decider_bin
                         else (
-                            f"Ensure `{decider_spec.executable}` is installed or update "
-                            f"{cmd_cfg.config_path}."
+                            "Install a supported CLI (claude, codex, agy, or ay) or configure "
+                            f"`[llm.launchers.<name>]` in {cmd_cfg.config_path}."
+                            if _src == "auto"
+                            else (
+                                f"Ensure `{decider_spec.executable}` is installed or update "
+                                f"{cmd_cfg.config_path}."
+                            )
                         )
                     ),
                 )
@@ -1121,10 +1127,11 @@ def run_auto_serve_cycle(
             stored_launcher=db_cfg.decide_launcher,
             stored_model=db_cfg.decide_model,
             env=env,
+            executable_resolver=lambda exe: resolve_executable(exe, env),
         )
         eff_launcher = spec.name
     except CliError:
-        eff_launcher = db_cfg.decide_launcher or "ay"
+        eff_launcher = db_cfg.decide_launcher or "auto"
         src = "default"
         eff_model = db_cfg.decide_model or None
 
