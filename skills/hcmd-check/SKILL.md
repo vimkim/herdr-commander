@@ -68,6 +68,18 @@ Run this 4-step reverse join when checking waiting items (`wait-for:<KEY>`) or w
    ```
    Include `unblock_action` (`REBASE_ENGINE`, `RERUN_OR_SYNC_TC`, `REBASE_ENGINE_AND_SYNC_TC`).
 
+### Unassigned PR Action Check (`my-cubrid-prs`)
+
+When no active workers changed, all workers have settled (`no_active_work`), or the user asks for additional/next work:
+
+1. Scan required PR actions with `--no-fallback` (prefer `--plain` or `--ready --compact --json`; skip cleanly on exit `75`):
+   ```bash
+   my-cubrid-prs action --kind required --no-fallback --plain
+   ```
+2. Subtract any PR/CBRD already covered by a live Space in `hcmd status --workers-only --with-tracker --json`.
+3. Surface a brief 1–3 line candidate list separating Space-dispatchable items (`ci_failed`, `unresolved_threads`, `ci_missing`, `changes_requested`, `lint_failed`, `ci_stalled`) from user-confirmation items (`draft_ready`, `no_reviewers`, `missing_review_request`, `merge_ready`).
+4. **Never auto-spawn new Spaces** from `hcmd-check` or `hcmd-auto` daemon ticks — only report candidates, or dispatch via `hcmd-init` when the user asks to assign additional work.
+
 ## 4. Output Format (Korean Decision-First Brief)
 
 Present only what needs action, keeping code, commands, paths, and identifiers verbatim:

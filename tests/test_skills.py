@@ -139,6 +139,29 @@ class SkillPackagingTests(unittest.TestCase):
             r"(?i)never.*duplicate.*foreground.*hcmd wait",
         )
 
+    def test_hcmd_init_and_check_document_my_cubrid_prs_action_policy(self) -> None:
+        init_text = (SKILL_ROOT / "hcmd-init" / "SKILL.md").read_text(encoding="utf-8")
+        for marker in (
+            "my-cubrid-prs",
+            "my-cubrid-prs action",
+            "--no-fallback",
+            "my-cubrid-prs show",
+            "ci_failed",
+            "unresolved_threads",
+            "draft_ready",
+            "APPROVED",
+        ):
+            self.assertIn(marker, init_text)
+
+        check_text = (SKILL_ROOT / "hcmd-check" / "SKILL.md").read_text(encoding="utf-8")
+        for marker in (
+            "my-cubrid-prs action",
+            "--no-fallback",
+            "Never auto-spawn new Spaces",
+            "hcmd-auto",
+        ):
+            self.assertIn(marker, check_text)
+
 
 if __name__ == "__main__":
     unittest.main()

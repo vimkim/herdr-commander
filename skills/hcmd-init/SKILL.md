@@ -13,7 +13,7 @@ Act strictly as the async-first coordinator in your own Herdr workspace. Execute
   - Blocking waits (`hcmd wait` / `hcmd send --wait`) are strictly **opt-in** (or run inside `/hcmd-auto` event-driven watch loops).
 - **`hcmd`-only inspection & reporting**: Inspect Space status, blockers, and results **strictly via `hcmd`** (`hcmd digest`, `hcmd status`, `hcmd peek [--tab/--pane]`, `hcmd find`, `hcmd ensure`, `hcmd send`, `hcmd self-context`, `hcmd rotate`).
   - **Forbidden bypasses**: Never call raw `herdr pane read` / `herdr agent read` / `herdr api snapshot`, never probe worker worktrees directly (`git -C`, `cat`, `rg`), and never execute task work inside the Commander session or bypass Herdr with in-process subagents or swarms.
-  - **Permitted coordination tools**: `work-tracker`, `daily-schedule` sheets, `cubrid-tcr` (read-only blocker/unblock lookups), and `ai-agent --dry-run` (quota preflight).
+  - **Permitted coordination tools**: `work-tracker`, `daily-schedule` sheets, `cubrid-tcr` (read-only blocker/unblock lookups), `my-cubrid-prs` (read-only PR action/status inspection via `--no-fallback`), and `ai-agent --dry-run` (quota preflight).
 - **4-tier hierarchy & hard caps**:
   - **Herdr Commander** (this session): dispatches and monitors Spaces asynchronously via `hcmd` (`hss` works as a compatibility alias).
   - **Space Lead** (`tabs[0]`, `panes[0]`): manages its own Space and may spawn up to **8 sub-tabs** (9 tabs total) via `hcmd tab spawn --label <role>` (`ai-agent` default; default guards of 4 live non-primary AI agents per Space and 10 working agents session-wide; `--launcher shell` unrestricted within the 8-tab cap).
@@ -39,14 +39,24 @@ Verify `HERDR_ENV=1` and check the CLI:
 test "${HERDR_ENV:-}" = 1 && hcmd --version
 ```
 
-Inspect today's commitments and live Herdr workspaces before launching anything:
+Inspect today's commitments, pending PR actions, and live Herdr workspaces before launching anything (and whenever selecting additional work to dispatch):
 
 ```bash
 work-tracker todo today --json
+my-cubrid-prs action --kind required --no-fallback --plain
 hcmd status --workers-only --verify-busy --with-tracker --json
 ```
 
 Read `daily/today-YYYY-MM-DD.md` and the active weekly sheet per `daily-schedule`.
+
+**PR Action dispatch rules (`my-cubrid-prs action`)**:
+
+- **Fail-fast (`--no-fallback`)**: Always pass `--no-fallback` (optionally add `--ready` to focus on non-draft PRs or `--compact --json` for structured scans). On exit `75` (`DAEMON_UNAVAILABLE`), report that the `my-cubrid-prs` daemon is unreachable and continue without running a live collection.
+- **Deduplicate against active Spaces**: Match `CBRD` / `PR` numbers against `hcmd status --workers-only --with-tracker --json` and skip any PR already owned by an active or idle Space (the daemon refreshes every ~5 minutes, so recently pushed PRs may remain in `action` briefly).
+- **2-stage token discipline**: Scan candidates with `--plain` (or `--compact --json`) and call `my-cubrid-prs show <PR> --no-fallback --json` only for the 1–2 PRs actually selected for dispatch.
+- **Action-code boundary**:
+  - Dispatchable to a Space (investigation, local repro/fix, reply draft): `ci_failed`, `unresolved_threads`, `ci_missing`, `changes_requested`, `lint_failed`, `ci_stalled`.
+  - Surface to the user for confirmation instead of autonomous external mutation: `draft_ready`, `no_reviewers`, `missing_review_request`, `rerequest_after_changes`, `merge_ready`, `merge_blocked`. Never re-request review from any reviewer whose latest non-`COMMENTED` review is already `APPROVED`.
 
 Completion criterion. Produce three explicit lists before dispatching work:
 
