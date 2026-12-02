@@ -568,11 +568,22 @@ def create_workspace_cubrid_pr(pr_number: str, *, timeout: float = 180.0) -> dic
     `--reuse` makes a retry after a timed-out first attempt converge on the existing
     review worktree instead of failing `ALREADY_EXISTS`. `--no-herdr` stops
     `cubrid-worktree` from adding the review as a tab of the ticket's implementation
-    Space; `hcmd ensure --pr` places the worktree in its own isolated
-    `<TICKET>-pr-<N>` Space (falling back to `PR-<N>` when the PR title has no ticket).
+    Space; `hcmd ensure --pr` uses `space_label` from `cubrid-worktree` verbatim when
+    present, falling back to `<TICKET>-pr-<N>`, then `PR-<N>`, for older versions.
     """
     raw = _run_subprocess(
         ["cubrid-worktree", "review", pr_number, "--reuse", "--no-herdr", "--json"],
+        timeout=timeout,
+        error_code="CUBRID_WORKTREE_FAILED",
+        fix="Verify `cubrid-worktree` and `gh` authentication, then retry.",
+    )
+    return _parse_cubrid_worktree_result(raw)
+
+
+def resolve_cubrid_pr_name(pr_number: str, *, timeout: float = 30.0) -> dict[str, Any]:
+    """Resolve canonical PR review worktree/Space naming via `cubrid-worktree name`."""
+    raw = _run_subprocess(
+        ["cubrid-worktree", "name", "--pr", pr_number, "--json"],
         timeout=timeout,
         error_code="CUBRID_WORKTREE_FAILED",
         fix="Verify `cubrid-worktree` and `gh` authentication, then retry.",
@@ -591,6 +602,7 @@ def _parse_cubrid_worktree_result(raw: str) -> dict[str, Any]:
             "pane_id": herdr_info.get("pane_id"),
             "cwd": data.get("path") or data.get("worktree_path"),
             "ticket": data.get("ticket"),
+            "space_label": data.get("space_label"),
         }
     except (ValueError, AttributeError) as exc:
         raise CliError(

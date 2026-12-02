@@ -156,6 +156,12 @@ class CreatePrFn(Protocol):
     def __call__(self, pr_number: str) -> dict[str, Any]: ...
 
 
+class ResolvePrNameFn(Protocol):
+    """Callback matching `herdr_client.resolve_cubrid_pr_name`."""
+
+    def __call__(self, pr_number: str) -> dict[str, Any]: ...
+
+
 class RunPaneFn(Protocol):
     """Callback matching `herdr_client.pane_run`."""
 
@@ -766,6 +772,7 @@ def execute_ensure(
     run_pane: RunPaneFn,
     start_agent: StartAgentFn,
     env: Mapping[str, str],
+    resolve_pr_name: ResolvePrNameFn | None = None,
     select_backend: SelectBackendFn | None = None,
     trust_workspace: TrustWorkspaceFn | None = None,
     read_pane: ReadPaneFn | None = None,
@@ -788,19 +795,40 @@ def execute_ensure(
         predicted_agent = resolve_backend_agent(select_backend())
 
     if dry_run:
+        dry_label = plan.label
+        dry_cwd = plan.cwd
+        dry_agent_name = plan.agent_name
+        if (
+            plan.workspace_action == "create_cubrid_pr"
+            and plan.pr_number is not None
+            and resolve_pr_name is not None
+        ):
+            try:
+                preview = resolve_pr_name(plan.pr_number)
+            except CliError:
+                preview = {}
+            if preview:
+                dry_label = _resolve_pr_space_label(
+                    plan, preview.get("ticket"), preview.get("space_label")
+                )
+                preview_cwd = preview.get("cwd")
+                if isinstance(preview_cwd, str) and preview_cwd:
+                    dry_cwd = os.path.normpath(os.path.abspath(preview_cwd))
+                if spec.launches_agent and dry_label != plan.label:
+                    dry_agent_name = sanitize_agent_name(dry_label)
         return EnsureResult(
             dry_run=True,
             workspace_action=plan.workspace_action,
             agent_action=plan.agent_action,
             launcher=plan.launcher,
             workspace_id=plan.existing_workspace_id,
-            label=plan.label,
+            label=dry_label,
             tab_id=None,
             pane_id=plan.existing_pane_id,
-            cwd=plan.cwd,
+            cwd=dry_cwd,
             agent_kind=predicted_agent,
             agent_status=None,
-            agent_name=plan.agent_name,
+            agent_name=dry_agent_name,
         )
 
     created_meta: dict[str, Any] = {}
@@ -903,16 +931,24 @@ def execute_ensure(
     return _build_ensure_result(plan, settled, agent_action="launch")
 
 
-def _resolve_pr_space_label(plan: EnsurePlan, review_ticket: Any) -> str:
-    """Return `<TICKET>-pr-<N>` when review metadata has a ticket, else `plan.label`.
+def _resolve_pr_space_label(
+    plan: EnsurePlan,
+    review_ticket: Any,
+    review_space_label: Any = None,
+) -> str:
+    """Return canonical PR review Space label, preferring `cubrid-worktree` `space_label`.
 
-    Preserves an explicit `--label` override when `plan.label` differs from the
-    default `PR-<N>` placeholder derived at plan time.
+    Precedence: explicit `--label` override -> verbatim `review_space_label` ->
+    `<TICKET>-pr-<N>` derived from `review_ticket` -> `plan.label` (`PR-<N>`).
     """
     assert plan.pr_number is not None
     default_label = f"PR-{plan.pr_number}"
     if plan.label and plan.label != default_label:
         return plan.label
+    if isinstance(review_space_label, str):
+        clean_space_label = review_space_label.strip()
+        if clean_space_label:
+            return clean_space_label
     if isinstance(review_ticket, str):
         clean_ticket = review_ticket.strip().upper()
         if clean_ticket:
@@ -953,7 +989,7 @@ def _ensure_isolated_pr_space(
             continue
         if os.path.normpath(os.path.abspath(pane.cwd)) == norm_cwd:
             return {"workspace_id": space.workspace_id, "cwd": norm_cwd}
-    space_label = _resolve_pr_space_label(plan, review.get("ticket"))
+    space_label = _resolve_pr_space_label(plan, review.get("ticket"), review.get("space_label"))
     created = dict(create_cwd(space_label, norm_cwd))
     created.setdefault("cwd", norm_cwd)
     created.setdefault("label", space_label)

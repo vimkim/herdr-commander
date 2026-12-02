@@ -12,7 +12,10 @@ from unittest.mock import patch
 
 from test_orchestrate import _append_workspace, load_fixture
 
-from herdr_commander.herdr_client import create_workspace_cubrid_pr
+from herdr_commander.herdr_client import (
+    create_workspace_cubrid_pr,
+    resolve_cubrid_pr_name,
+)
 from herdr_commander.models import CliError
 from herdr_commander.orchestrate import (
     execute_ensure,
@@ -354,16 +357,30 @@ class EnsurePrIsolationTests(unittest.TestCase):
         def fake_run(args: Sequence[str], **_kw: object) -> str:
             calls.append(list(args))
             return json.dumps(
-                {"data": {"path": REVIEW_CWD, "ticket": "CBRD-28281", "reused": True}}
+                {
+                    "data": {
+                        "path": REVIEW_CWD,
+                        "ticket": "CBRD-28281",
+                        "space_label": "CBRD-28281-pr-8493",
+                        "reused": True,
+                    }
+                }
             )
 
         with patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run):
             meta = create_workspace_cubrid_pr("8493")
+            name_meta = resolve_cubrid_pr_name("8493")
         self.assertEqual(
-            calls, [["cubrid-worktree", "review", "8493", "--reuse", "--no-herdr", "--json"]]
+            calls,
+            [
+                ["cubrid-worktree", "review", "8493", "--reuse", "--no-herdr", "--json"],
+                ["cubrid-worktree", "name", "--pr", "8493", "--json"],
+            ],
         )
         self.assertEqual(meta["cwd"], REVIEW_CWD)
+        self.assertEqual(meta["space_label"], "CBRD-28281-pr-8493")
         self.assertIsNone(meta["workspace_id"])
+        self.assertEqual(name_meta["space_label"], "CBRD-28281-pr-8493")
 
     def test_creates_isolated_pr_space_instead_of_returning_caller_lead_pane(self) -> None:
         before = _ticket_space_snapshot()
@@ -505,6 +522,87 @@ class EnsurePrIsolationTests(unittest.TestCase):
             )
         self.assertEqual(err.exception.code, "ENSURE_SPACE_MISSING")
         self.assertIn("CBRD-28281-pr-8493", err.exception.message)
+
+    def test_space_label_present_wins_over_ticket_derivation(self) -> None:
+        before = _ticket_space_snapshot()
+        created = _with_pr_space(before, label="APIS-1087-pr-8493")
+        launched = _with_pr_space(before, label="APIS-1087-pr-8493", agent_kind="claude")
+        created_spaces: list[tuple[str, str]] = []
+        started_names: list[str] = []
+
+        def create_cwd(label: str, cwd: str) -> dict:
+            created_spaces.append((label, cwd))
+            return {"workspace_id": "w8", "tab_id": "w8:t1", "pane_id": "w8:p1", "cwd": cwd}
+
+        _plan, result, started = _ensure_pr(
+            [before, created, launched],
+            review_meta={
+                "cwd": REVIEW_CWD,
+                "ticket": "CBRD-28281",
+                "space_label": "APIS-1087-pr-8493",
+            },
+            create_cwd=create_cwd,
+            started_names=started_names,
+        )
+        self.assertEqual(created_spaces, [("APIS-1087-pr-8493", REVIEW_CWD)])
+        self.assertEqual(started, ["w8:p1"])
+        self.assertEqual(started_names, ["apis-1087-pr-8493"])
+        self.assertEqual(result.label, "APIS-1087-pr-8493")
+        self.assertEqual(result.agent_name, "apis-1087-pr-8493")
+
+    def test_dry_run_resolves_pr_space_label_via_naming_command_and_falls_back_gracefully(
+        self,
+    ) -> None:
+        before = _ticket_space_snapshot()
+        plan = plan_ensure(
+            parse_snapshot(before, self_workspace_id="w7", path_exists=lambda _p: True),
+            label=None,
+            cwd=None,
+            ticket=None,
+            pr_number="8493",
+            launcher_name="claude",
+        )
+        resolved = execute_ensure(
+            plan,
+            client=SnapshotSequence([before]),
+            create_cwd=lambda *_a: self.fail("dry_run must not create Space"),
+            create_ticket=lambda *_a, **_kw: self.fail("dry_run must not create ticket"),
+            create_pr=lambda *_a: self.fail("dry_run must not call create_pr"),
+            resolve_pr_name=lambda _pr: {
+                "cwd": REVIEW_CWD,
+                "ticket": "CBRD-28281",
+                "space_label": "CBRD-28281-pr-8493",
+            },
+            run_pane=lambda *_a: None,
+            start_agent=lambda *_a, **_kw: self.fail("dry_run must not start agent"),
+            env={},
+            self_workspace_id="w7",
+            dry_run=True,
+        )
+        self.assertTrue(resolved.dry_run)
+        self.assertEqual(resolved.label, "CBRD-28281-pr-8493")
+        self.assertEqual(resolved.agent_name, "cbrd-28281-pr-8493")
+        self.assertEqual(resolved.cwd, REVIEW_CWD)
+
+        def fail_name(_pr: str) -> dict:
+            raise CliError("CUBRID_WORKTREE_FAILED", "unsupported", "upgrade cubrid-worktree")
+
+        fallback = execute_ensure(
+            plan,
+            client=SnapshotSequence([before]),
+            create_cwd=lambda *_a: self.fail("dry_run must not create Space"),
+            create_ticket=lambda *_a, **_kw: self.fail("dry_run must not create ticket"),
+            create_pr=lambda *_a: self.fail("dry_run must not call create_pr"),
+            resolve_pr_name=fail_name,
+            run_pane=lambda *_a: None,
+            start_agent=lambda *_a, **_kw: self.fail("dry_run must not start agent"),
+            env={},
+            self_workspace_id="w7",
+            dry_run=True,
+        )
+        self.assertTrue(fallback.dry_run)
+        self.assertEqual(fallback.label, "PR-8493")
+        self.assertEqual(fallback.agent_name, "pr-8493")
 
     def test_reuses_unlabelled_space_already_running_in_review_worktree(self) -> None:
         # A review worktree named after its ticket carries no `pr-N` token, so only the
