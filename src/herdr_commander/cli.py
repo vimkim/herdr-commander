@@ -80,12 +80,9 @@ from .herdr_client import (
     agent_start,
     ai_agent_select_backend,
     commit_pending_cursor,
-    create_workspace_cubrid_pr,
-    create_workspace_cubrid_ticket,
     create_workspace_cwd,
     delete_digest_cursor,
     ensure_trusted_workspace,
-    fetch_work_tracker_items,
     has_pending_cursor,
     load_digest_cursor,
     load_handoff_state,
@@ -95,7 +92,6 @@ from .herdr_client import (
     record_self_context_parse_result,
     resolve_auto_audit_path,
     resolve_auto_state_path,
-    resolve_cubrid_pr_name,
     resolve_cursor_path,
     resolve_cursor_scope,
     resolve_executable,
@@ -177,7 +173,6 @@ from .snapshot import (
     collect_live_agent_names,
     collect_workspace_panes,
     compute_find_recommendation,
-    correlate_work_tracker,
     count_session_working_agents,
     evaluate_should_rotate,
     filter_spaces,
@@ -206,12 +201,12 @@ Exit codes:
 
 Examples:
   hcmd digest --json
-  hcmd status --workers-only --verify-busy --with-tracker
+  hcmd status --workers-only --verify-busy
   hcmd status --plain --fields number,workspace_id,attention,label
   hcmd find --label my-repo --cwd ~/gh/my-repo --verify-busy --json
   hcmd peek w1 --lines 40
   hcmd peek w1 --tab review --lines 60
-  hcmd ensure --ticket CBRD-10002 --on-existing fail --launcher ai-agent --json
+  hcmd ensure --cwd ~/gh/my-repo --label my-repo --on-existing fail --launcher ai-agent --json
   hcmd send w1 --prompt "Summarize findings in tab 1." --json
   hcmd wait --until blocked,done --timeout 300 --verify-busy --json  # opt-in only
 """
@@ -278,7 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show only blocked, done, shell, or idle workspaces",
     )
-    p_status.add_argument("--workspace", help="Filter to one workspace ID, label, or ticket")
+    p_status.add_argument("--workspace", help="Filter to one workspace ID or label")
     p_status.add_argument(
         "--verify-busy",
         action="store_true",
@@ -288,11 +283,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--all-tabs",
         action="store_true",
         help="Include full tab inventory in human and JSON output",
-    )
-    p_status.add_argument(
-        "--with-tracker",
-        action="store_true",
-        help="Correlate workspaces with open work-tracker items",
     )
     p_status.add_argument(
         "--sort",
@@ -309,15 +299,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_find = subparsers.add_parser(
         "find",
         parents=[common],
-        help=(
-            "Check whether existing workspaces already match a name, label, cwd/pwd, ticket, or PR"
-        ),
+        help="Check whether existing workspaces already match a name, label, cwd/pwd, or PR",
     )
     p_find.add_argument(
         "query",
         nargs="?",
         default=None,
-        help="Optional free-form name, label, path, ticket, or workspace ID to match",
+        help="Optional free-form name, label, path, or workspace ID to match",
     )
     p_find.add_argument("--name", help="Match workspace label, agent name, or directory basename")
     p_find.add_argument("--label", help="Match workspace label")
@@ -327,17 +315,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="cwd",
         help="Match primary or sub-pane working directory (or parent directory)",
     )
-    p_find.add_argument("--ticket", help="Match CUBRID JIRA ticket key (e.g. CBRD-10002)")
-    p_find.add_argument("--pr", help="Match CUBRID PR number (e.g. 1234)")
+    p_find.add_argument("--pr", help="Match PR number (e.g. 1234)")
     p_find.add_argument(
         "--verify-busy",
         action="store_true",
         help="Inspect Claude detection buffer on matched workspaces to flag busy_bg",
-    )
-    p_find.add_argument(
-        "--with-tracker",
-        action="store_true",
-        help="Correlate matched workspaces with open work-tracker items",
     )
     p_find.add_argument(
         "--include-self",
@@ -412,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Bound each peek snippet to at most N characters (default under --compact: 1500)",
     )
-    p_digest.add_argument("--workspace", help="Digest one workspace ID, label, or ticket")
+    p_digest.add_argument("--workspace", help="Digest one workspace ID or label")
     p_digest.add_argument(
         "--include-self",
         action="store_true",
@@ -424,13 +406,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         default=True,
         help="Skip Claude detection-buffer check for background busy panes",
-    )
-    p_digest.add_argument(
-        "--no-tracker",
-        dest="with_tracker",
-        action="store_false",
-        default=True,
-        help="Skip work-tracker correlation",
     )
     p_digest.add_argument(
         "--peek-lines",
@@ -453,7 +428,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Read recent output from a workspace pane (default: first-tab pane)",
     )
-    p_peek.add_argument("target", help="Workspace ID, label, or ticket key")
+    p_peek.add_argument("target", help="Workspace ID or label")
     p_peek.add_argument(
         "--tab",
         default=None,
@@ -490,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=",".join(DEFAULT_WAIT_STATES),
         help="Comma-separated target states (default: blocked,done)",
     )
-    p_wait.add_argument("--workspace", help="Watch only one workspace ID, label, or ticket")
+    p_wait.add_argument("--workspace", help="Watch only one workspace ID or label")
     p_wait.add_argument(
         "--all-workspaces",
         action="store_true",
@@ -630,11 +605,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="recent-unwrapped",
         help="Herdr read source for embedded digest (default: recent-unwrapped)",
     )
-    p_wait.add_argument(
-        "--with-tracker",
-        action="store_true",
-        help="Correlate watched workspaces with open work-tracker items for embedded digest",
-    )
 
     p_ensure = subparsers.add_parser(
         "ensure",
@@ -646,11 +616,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--cwd",
         "--pwd",
         dest="cwd",
-        help="Existing directory for a non-CUBRID workspace (alias: --pwd)",
+        help="Existing directory for the workspace (alias: --pwd)",
     )
-    p_ensure.add_argument("--ticket", help="CUBRID JIRA ticket key (e.g. CBRD-10002)")
-    p_ensure.add_argument("--pr", help="CUBRID PR number for review worktree")
-    p_ensure.add_argument("--base", help="Base ref for `cubrid-worktree create --base`")
     p_ensure.add_argument(
         "--on-existing",
         choices=VALID_ON_EXISTING_POLICIES,
@@ -664,7 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ensure.add_argument(
         "--reuse",
         metavar="TARGET",
-        help="Explicitly reuse an existing workspace ID, label, or ticket and ensure its agent",
+        help="Explicitly reuse an existing workspace ID or label and ensure its agent",
     )
     p_ensure.add_argument(
         "--new",
@@ -715,7 +682,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Safely send a prompt to a workspace's first-tab agent",
     )
-    p_send.add_argument("target", help="Workspace ID, label, or ticket key")
+    p_send.add_argument("target", help="Workspace ID or label")
     p_send.add_argument(
         "--prompt",
         required=True,
@@ -730,17 +697,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_send.add_argument(
-        "--tracker",
-        default=None,
-        metavar="ID",
-        help="Optional work-tracker ID included in the --kickoff envelope",
-    )
-    p_send.add_argument(
         "--context",
         action="append",
         default=[],
         metavar="TEXT",
-        help="Repeatable guardrail note (shared locks, sibling ownership) for --kickoff",
+        help=(
+            "Repeatable guardrail or metadata note (shared locks, issue/tracker IDs) for --kickoff"
+        ),
     )
     p_send.add_argument(
         "--wait",
@@ -784,12 +747,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--auto-policy",
         default=None,
         help="Optional policy label (e.g. standing-approved) recorded with --auto-action",
-    )
-    p_send.add_argument(
-        "--auto-tracker",
-        default=None,
-        metavar="ID",
-        help="Optional tracker ID recorded in `auto-audit.jsonl` with --auto-action",
     )
     p_send.add_argument(
         "--max-consecutive",
@@ -1527,7 +1484,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto_record.add_argument("--action", required=True, help="Action name (e.g. skip_blocklist)")
     p_auto_record.add_argument("--reason", required=True, help="Short trigger or skip reason")
     p_auto_record.add_argument("--outcome", required=True, help="Action outcome (e.g. sent)")
-    p_auto_record.add_argument("--tracker", default=None, help="Optional work-tracker ID")
     p_auto_record.add_argument("--pr", default=None, help="Optional PR number")
     p_auto_record.add_argument("--policy", default=None, help="Optional policy tag")
     p_auto_record.add_argument(
@@ -1668,7 +1624,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto_decide.add_argument(
         "--workspace",
         default=None,
-        help="Filter triage to a single workspace ID, label, or ticket",
+        help="Filter triage to a single workspace ID or label",
     )
     p_auto_decide.add_argument(
         "--launcher",
@@ -1680,13 +1636,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override 1-shot decider model slug",
     )
+    p_auto_decide.add_argument(
+        "--policy-file",
+        default=None,
+        help=(
+            "Optional custom policy Markdown file path "
+            "(default: HCMD_DECIDER_POLICY_FILE or ~/.config/herdr-commander/decider-policy.md)"
+        ),
+    )
 
     p_auto_pause = auto_sub.add_parser(
         "pause",
         parents=[common],
         help="Pause autonomous auto-decider actions for a Space",
     )
-    p_auto_pause.add_argument("workspace", help="Workspace ID, binding key, label, or ticket")
+    p_auto_pause.add_argument("workspace", help="Workspace ID, binding key, or label")
     p_auto_pause.add_argument(
         "--reason",
         default="manual_pause",
@@ -1698,7 +1662,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Resume autonomous auto-decider actions for a paused Space and reset its breaker",
     )
-    p_auto_resume.add_argument("workspace", help="Workspace ID, binding key, label, or ticket")
+    p_auto_resume.add_argument("workspace", help="Workspace ID, binding key, or label")
     p_auto_resume.add_argument(
         "--reason",
         default="manual_resume",
@@ -1721,9 +1685,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec_add.add_argument("--workspace", default=None, help="Associated workspace ID (e.g. w1)")
     p_dec_add.add_argument("--label", default=None, help="Associated workspace label")
     p_dec_add.add_argument("--cwd", default=None, help="Associated working directory")
-    p_dec_add.add_argument("--ticket", default=None, help="Associated JIRA key (e.g. CBRD-12345)")
     p_dec_add.add_argument("--pr", default=None, help="Associated PR number")
-    p_dec_add.add_argument("--tracker", type=int, default=None, help="Associated work-tracker ID")
     p_dec_add.add_argument(
         "--category",
         choices=sorted(VALID_DECISION_CATEGORIES),
@@ -2042,14 +2004,6 @@ def _dispatch(
         _record_commander_identity(env, spaces=spaces)
         if ns.verify_busy:
             spaces = verify_agent_busy(spaces, client.read_detection)
-        warnings: list[str] = []
-        if ns.with_tracker:
-            items, warn = fetch_work_tracker_items()
-            if warn:
-                warnings.append(warn)
-                if mode.fmt != "json":
-                    sys.stderr.write(f"Warning: {warn}\n")
-            spaces = correlate_work_tracker(spaces, items)
         filtered = filter_spaces(
             spaces,
             workers_only=bool(ns.workers_only),
@@ -2062,7 +2016,6 @@ def _dispatch(
             mode,
             include_tabs=bool(ns.all_tabs),
             fields=fields,
-            warnings=warnings,
         )
 
     if cmd == "find":
@@ -2075,24 +2028,15 @@ def _dispatch(
             name=ns.name,
             label=ns.label,
             cwd=ns.cwd,
-            ticket=ns.ticket,
             pr_number=ns.pr,
             include_self=bool(ns.include_self),
             include_deleted=bool(ns.include_deleted),
             panes_by_workspace=panes_by_workspace,
         )
-        warnings: list[str] = []
         if result.matches:
             matched_spaces = [m.space for m in result.matches]
             if ns.verify_busy:
                 matched_spaces = verify_agent_busy(matched_spaces, client.read_detection)
-            if ns.with_tracker:
-                items, warn = fetch_work_tracker_items()
-                if warn:
-                    warnings.append(warn)
-                    if mode.fmt != "json":
-                        sys.stderr.write(f"Warning: {warn}\n")
-                matched_spaces = correlate_work_tracker(matched_spaces, items)
             updated_matches = tuple(
                 replace(match, space=space)
                 for match, space in zip(result.matches, matched_spaces, strict=True)
@@ -2102,7 +2046,7 @@ def _dispatch(
                 matches=updated_matches,
                 recommendation=compute_find_recommendation(updated_matches),
             )
-        return format_find(result, mode, warnings=warnings)
+        return format_find(result, mode)
 
     if cmd == "digest":
         if ns.commit_cursor:
@@ -2196,13 +2140,6 @@ def _dispatch(
         _record_commander_identity(env, spaces=spaces)
         if ns.verify_busy:
             spaces = verify_agent_busy(spaces, client.read_detection)
-        if ns.with_tracker:
-            items, warn = fetch_work_tracker_items()
-            if warn:
-                warnings.append(warn)
-                if mode.fmt != "json":
-                    sys.stderr.write(f"Warning: {warn}\n")
-            spaces = correlate_work_tracker(spaces, items)
         filtered = filter_spaces(
             spaces,
             workers_only=not bool(ns.include_self),
@@ -2298,10 +2235,7 @@ def _dispatch(
             spaces,
             label=ns.label,
             cwd=ns.cwd,
-            ticket=ns.ticket,
-            pr_number=ns.pr,
             launcher_name=ns.launcher,
-            base_ref=ns.base,
             on_existing=ns.on_existing,
             force_new=bool(ns.new),
             reuse_target=ns.reuse,
@@ -2315,9 +2249,6 @@ def _dispatch(
             plan,
             client=client,
             create_cwd=create_workspace_cwd,
-            create_ticket=create_workspace_cubrid_ticket,
-            create_pr=create_workspace_cubrid_pr,
-            resolve_pr_name=resolve_cubrid_pr_name,
             run_pane=pane_run,
             start_agent=agent_start,
             env=env,
@@ -2339,13 +2270,13 @@ def _dispatch(
                 "Pass e.g. `--timeout 120`.",
                 exit_code=EXIT_USAGE,
             )
-        if (ns.tracker is not None or ns.context) and not ns.kickoff:
+        if ns.context and not ns.kickoff:
             raise CliError(
                 "INVALID_FLAGS",
-                "--tracker and --context require --kickoff.",
+                "--context requires --kickoff.",
                 (
                     "Add `--kickoff` for initial Space Lead dispatch, "
-                    "or omit `--tracker`/`--context` for plain follow-ups."
+                    "or omit `--context` for plain follow-ups."
                 ),
                 exit_code=EXIT_USAGE,
             )
@@ -2355,7 +2286,6 @@ def _dispatch(
                 ns.auto_reason,
                 ns.auto_pr,
                 ns.auto_policy,
-                ns.auto_tracker,
                 ns.max_consecutive,
                 ns.max_pr_sync,
             )
@@ -2363,7 +2293,7 @@ def _dispatch(
             raise CliError(
                 "INVALID_FLAGS",
                 (
-                    "--auto-reason, --auto-pr, --auto-policy, --auto-tracker, "
+                    "--auto-reason, --auto-pr, --auto-policy, "
                     "--max-consecutive, and --max-pr-sync require --auto-action."
                 ),
                 "Pass `--auto-action dispatch_followup` (or omit the `--auto-*` flags).",
@@ -2406,7 +2336,6 @@ def _dispatch(
                         action=ns.auto_action,
                         reason=ns.auto_reason or "auto_dispatch",
                         outcome="blocked",
-                        tracker_id=ns.auto_tracker or ns.tracker,
                         pr_number=ns.auto_pr,
                         policy=ns.auto_policy,
                         enforce=True,
@@ -2425,7 +2354,6 @@ def _dispatch(
                             action=ns.auto_action,
                             reason=ns.auto_reason or "auto_dispatch",
                             outcome="blocked",
-                            tracker_id=ns.auto_tracker or ns.tracker,
                             pr_number=ns.auto_pr,
                             policy=ns.auto_policy,
                             enforce=True,
@@ -2444,7 +2372,6 @@ def _dispatch(
             space=space,
             kickoff=bool(ns.kickoff),
             commander_workspace_id=self_workspace_id,
-            tracker_id=ns.tracker,
             context_notes=ns.context,
         )
         result = execute_send(
@@ -2470,7 +2397,6 @@ def _dispatch(
                         action=ns.auto_action,
                         reason=ns.auto_reason or "auto_dispatch",
                         outcome="sent",
-                        tracker_id=ns.auto_tracker or ns.tracker,
                         pr_number=ns.auto_pr,
                         policy=ns.auto_policy,
                         enforce=True,
@@ -2680,7 +2606,7 @@ def _dispatch(
         open_decisions = auto_store.list_decisions(status="open", limit=50)
         merged_decisions: list[str] = []
         for dec in open_decisions:
-            loc = dec.workspace_id or dec.label or dec.ticket
+            loc = dec.workspace_id or dec.label
             label_text = f"[#{dec.id} {loc}] {dec.summary}" if loc else f"[#{dec.id}] {dec.summary}"
             if label_text not in merged_decisions:
                 merged_decisions.append(label_text)
@@ -2916,13 +2842,6 @@ def _execute_wait_command(
         if cursor_warn and mode.fmt != "json":
             sys.stderr.write(f"Warning: {cursor_warn}\n")
 
-    tracker_items: list[dict[str, object]] = []
-    if ns.with_tracker:
-        loaded_items, warn = fetch_work_tracker_items()
-        if warn and mode.fmt != "json":
-            sys.stderr.write(f"Warning: {warn}\n")
-        tracker_items = loaded_items
-
     _record_commander_identity(env)
 
     result, next_cursor, wait_warnings = execute_wait_with_cursor(
@@ -2946,7 +2865,6 @@ def _execute_wait_command(
         peek_source=ns.source,
         max_peek_chars=ns.max_peek_chars,
         read_pane=getattr(client, "read_pane", None),
-        tracker_items=tracker_items,
         transitions_only=bool(ns.transitions_only),
         settle_window=float(ns.settle_window),
         wait_subtabs_done=bool(ns.wait_subtabs_done),
@@ -3930,7 +3848,6 @@ def _dispatch_auto(
                     action=ns.action,
                     reason=ns.reason,
                     outcome=ns.outcome,
-                    tracker_id=ns.tracker,
                     pr_number=ns.pr,
                     policy=ns.policy,
                     is_pr_sync=bool(ns.pr_sync),
@@ -4000,6 +3917,7 @@ def _dispatch_auto(
             launcher_override=ns.launcher,
             model_override=ns.model,
             self_workspace_id=self_ws,
+            policy_file=ns.policy_file,
         )
         return format_auto_decide(res, mode), EXIT_OK
 
@@ -4030,9 +3948,7 @@ def _dispatch_auto(
                 workspace_id=ns.workspace,
                 label=ns.label,
                 cwd=ns.cwd,
-                ticket=ns.ticket,
                 pr_number=ns.pr,
-                tracker_id=ns.tracker,
                 recommendation=ns.recommendation,
                 detail=ns.detail,
                 dedupe_key=ns.dedupe_key,

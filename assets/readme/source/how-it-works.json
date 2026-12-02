@@ -22,7 +22,7 @@
       "label": "Commander / CLI",
       "sublabel": "hcmd and hcmd-auto",
       "sources": [
-        { "path": "src/herdr_commander/cli.py", "line": 1794, "end_line": 1886, "label": "CLI entry points" }
+        { "path": "src/herdr_commander/cli.py", "line": 1751, "end_line": 1843, "label": "CLI entry points" }
       ]
     },
     {
@@ -31,8 +31,8 @@
       "label": "Snapshot & Role Gate",
       "sublabel": "tabs[0], panes[0], busy_bg",
       "sources": [
-        { "path": "src/herdr_commander/snapshot.py", "line": 203, "end_line": 260, "label": "First-tab parser" },
-        { "path": "src/herdr_commander/snapshot.py", "line": 493, "end_line": 530, "label": "Busy verification" }
+        { "path": "src/herdr_commander/snapshot.py", "line": 191, "end_line": 248, "label": "First-tab parser" },
+        { "path": "src/herdr_commander/snapshot.py", "line": 477, "end_line": 514, "label": "Busy verification" }
       ]
     },
     {
@@ -41,8 +41,8 @@
       "label": "Orchestrator",
       "sublabel": "ensure, send, wait, rotate",
       "sources": [
-        { "path": "src/herdr_commander/orchestrate.py", "line": 765, "end_line": 820, "label": "execute_ensure" },
-        { "path": "src/herdr_commander/orchestrate.py", "line": 1315, "end_line": 1370, "label": "execute_send" }
+        { "path": "src/herdr_commander/orchestrate.py", "line": 673, "end_line": 730, "label": "execute_ensure" },
+        { "path": "src/herdr_commander/orchestrate.py", "line": 1087, "end_line": 1140, "label": "execute_send" }
       ]
     },
     {
@@ -52,7 +52,7 @@
       "sublabel": "systemd + auto.db WAL",
       "sources": [
         { "path": "src/herdr_commander/auto_daemon.py", "line": 422, "end_line": 460, "label": "run_auto_daemon" },
-        { "path": "src/herdr_commander/auto_store.py", "line": 199, "end_line": 236, "label": "AutoStore WAL" }
+        { "path": "src/herdr_commander/auto_store.py", "line": 195, "end_line": 232, "label": "AutoStore WAL" }
       ]
     },
     {
@@ -70,18 +70,8 @@
       "label": "4-Tier Herdr Spaces",
       "sublabel": "Lead -> Tab -> Pane workers",
       "sources": [
-        { "path": "src/herdr_commander/orchestrate.py", "line": 2482, "end_line": 2530, "label": "execute_tab_spawn" },
-        { "path": "src/herdr_commander/orchestrate.py", "line": 2889, "end_line": 2930, "label": "execute_pane_spawn" }
-      ]
-    },
-    {
-      "id": "worktree_tools",
-      "type": "external",
-      "label": "Worktree & Tracker",
-      "sublabel": "cubrid-worktree, work-tracker",
-      "sources": [
-        { "path": "src/herdr_commander/herdr_client.py", "line": 481, "end_line": 570, "label": "Worktree adapters" },
-        { "path": "src/herdr_commander/herdr_client.py", "line": 873, "end_line": 910, "label": "Tracker fetch" }
+        { "path": "src/herdr_commander/orchestrate.py", "line": 2251, "end_line": 2300, "label": "execute_tab_spawn" },
+        { "path": "src/herdr_commander/orchestrate.py", "line": 2658, "end_line": 2700, "label": "execute_pane_spawn" }
       ]
     }
   ],
@@ -99,8 +89,7 @@
     { "id": "parser-to-sock", "from": "parser", "to": "herdr_socket", "label": "snapshot" },
     { "id": "orch-to-sock", "from": "orchestrator", "to": "herdr_socket", "label": "RPC / events", "variant": "emphasis" },
     { "id": "auto-to-sock", "from": "auto_daemon", "to": "herdr_socket", "label": "10m watch", "variant": "dashed" },
-    { "id": "sock-to-spaces", "from": "herdr_socket", "to": "spaces", "label": "prompts & status", "variant": "emphasis" },
-    { "id": "orch-to-tools", "from": "orchestrator", "to": "worktree_tools", "label": "ensure & match", "variant": "dashed" }
+    { "id": "sock-to-spaces", "from": "herdr_socket", "to": "spaces", "label": "prompts & status", "variant": "emphasis" }
   ],
   "cards": [
     {

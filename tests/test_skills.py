@@ -93,7 +93,7 @@ class SkillPackagingTests(unittest.TestCase):
             "hcmd-auto status --tail 0 --json",
             "hcmd-auto doctor --require-systemd --json",
             "--cooldown 300",
-            "cubrid pr merge",
+            "PR merge",
             "/close-gate",
             "hermes-notify",
             "hcmd-auto decide --dry-run",
@@ -156,28 +156,32 @@ class SkillPackagingTests(unittest.TestCase):
         ):
             self.assertIn(marker, status_text)
 
-    def test_hcmd_init_and_check_document_my_cubrid_prs_action_policy(self) -> None:
-        init_text = (SKILL_ROOT / "hcmd-init" / "SKILL.md").read_text(encoding="utf-8")
-        for marker in (
+    def test_skills_are_generic_and_free_of_domain_specific_tools(self) -> None:
+        forbidden = (
+            "cubrid-worktree",
+            "work-tracker",
+            "cubrid-tcr",
             "my-cubrid-prs",
-            "my-cubrid-prs action",
-            "--no-fallback",
-            "my-cubrid-prs show",
-            "ci_failed",
-            "unresolved_threads",
-            "draft_ready",
-            "APPROVED",
-        ):
-            self.assertIn(marker, init_text)
+            "cubrid-pr-flow",
+            "hornetmj",
+            "CBRD-",
+            "daily-schedule",
+            "--with-tracker",
+            "--ticket",
+        )
+        for skill_name in EXPECTED_SKILLS:
+            text = (SKILL_ROOT / skill_name / "SKILL.md").read_text(encoding="utf-8")
+            for token in forbidden:
+                self.assertNotIn(
+                    token,
+                    text,
+                    msg=f"Skill {skill_name} must remain generic (found {token!r})",
+                )
 
-        check_text = (SKILL_ROOT / "hcmd-check" / "SKILL.md").read_text(encoding="utf-8")
-        for marker in (
-            "my-cubrid-prs action",
-            "--no-fallback",
-            "Never auto-spawn new Spaces",
-            "hcmd-auto",
-        ):
-            self.assertIn(marker, check_text)
+        auto_on_text = (SKILL_ROOT / "hcmd-auto-on" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("HCMD_DECIDER_POLICY_FILE", auto_on_text)
+        self.assertIn("decider-policy.md", auto_on_text)
+        self.assertIn("--policy-file", auto_on_text)
 
 
 if __name__ == "__main__":

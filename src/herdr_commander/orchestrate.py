@@ -64,7 +64,6 @@ from .models import (
 from .snapshot import (
     collect_live_agent_names,
     compute_find_recommendation,
-    correlate_work_tracker,
     count_session_working_agents,
     count_workspace_non_primary_agents,
     find_matching_spaces,
@@ -101,18 +100,6 @@ _OVERLAY_PATTERNS = (
 )
 
 
-_PR_REVIEW_SPACE_REASONS = frozenset({"pr_label_match", "pr_cwd_match"})
-_PR_LOCATE_REASONS = frozenset(
-    {
-        "label_exact",
-        "label_ci_exact",
-        "cwd_exact",
-        "foreground_cwd_exact",
-        "pr_label_match",
-        "pr_cwd_match",
-    }
-)
-
 _SUBMIT_NUDGE_KEY = "enter"
 _SUBMIT_WINDOW_CAP = 3.0
 _SUBMIT_MAX_NUDGES = 2
@@ -142,24 +129,6 @@ class CreateCwdFn(Protocol):
     """Callback matching `herdr_client.create_workspace_cwd`."""
 
     def __call__(self, label: str, cwd: str) -> dict[str, Any]: ...
-
-
-class CreateTicketFn(Protocol):
-    """Callback matching `herdr_client.create_workspace_cubrid_ticket`."""
-
-    def __call__(self, ticket: str, *, base: str | None = None) -> dict[str, Any]: ...
-
-
-class CreatePrFn(Protocol):
-    """Callback matching `herdr_client.create_workspace_cubrid_pr`."""
-
-    def __call__(self, pr_number: str) -> dict[str, Any]: ...
-
-
-class ResolvePrNameFn(Protocol):
-    """Callback matching `herdr_client.resolve_cubrid_pr_name`."""
-
-    def __call__(self, pr_number: str) -> dict[str, Any]: ...
 
 
 class RunPaneFn(Protocol):
@@ -491,10 +460,7 @@ def plan_ensure(
     *,
     label: str | None,
     cwd: str | None,
-    ticket: str | None,
-    pr_number: str | None,
     launcher_name: str,
-    base_ref: str | None = None,
     on_existing: str | None = None,
     force_new: bool = False,
     reuse_target: str | None = None,
@@ -537,15 +503,13 @@ def plan_ensure(
     clean_reuse = reuse_target.strip() if reuse_target and reuse_target.strip() else None
     existing: SpaceSnapshot | None = None
     norm_cwd: str | None = None
-    norm_ticket: str | None = None
-    norm_pr: str | None = None
     derived_label = ""
 
     if clean_reuse is not None:
-        if any((label, cwd, ticket, pr_number, base_ref)):
+        if any((label, cwd)):
             raise CliError(
                 "CONFLICTING_TARGET",
-                "--reuse cannot be combined with --label, --cwd, --ticket, --pr, or --base.",
+                "--reuse cannot be combined with --label or --cwd.",
                 "Pass `--reuse <workspace>` with `--launcher` only.",
                 exit_code=EXIT_USAGE,
             )
@@ -558,19 +522,12 @@ def plan_ensure(
             )
         existing = resolve_target(spaces, clean_reuse)
     else:
-        source_count = sum(1 for item in (cwd, ticket, pr_number) if item)
-        if source_count > 1:
-            raise CliError(
-                "CONFLICTING_TARGET",
-                "Specify at most one of --cwd, --ticket, or --pr.",
-                "Pass a single workspace source option.",
-                exit_code=EXIT_USAGE,
-            )
-        if source_count == 0 and not label:
+        if not cwd and not label:
             raise CliError(
                 "MISSING_TARGET",
-                "Specify --label, --cwd, --ticket, --pr, or --reuse.",
-                "Provide a target workspace or directory, e.g. `hcmd ensure --ticket CBRD-10002`.",
+                "Specify --label, --cwd, or --reuse.",
+                "Provide a target workspace or directory, "
+                "e.g. `hcmd ensure --cwd ~/gh/my-project --label my-project`.",
                 exit_code=EXIT_USAGE,
             )
 
@@ -580,43 +537,16 @@ def plan_ensure(
                 raise CliError(
                     "CWD_NOT_FOUND",
                     f"Target directory does not exist: {norm_cwd}",
-                    "Pass an existing directory to --cwd, or use --ticket for CUBRID worktrees.",
+                    "Pass an existing directory to `--cwd`.",
                     exit_code=EXIT_DOMAIN,
                 )
 
-        norm_ticket = ticket.strip().upper() if ticket else None
-        norm_pr = pr_number.strip().lstrip("#") if pr_number else None
-        if norm_pr and not norm_pr.isdigit():
-            raise CliError(
-                "INVALID_PR",
-                f"PR identifier must be a number, got {pr_number!r}.",
-                "Pass a numeric PR ID such as `--pr 1234`.",
-                exit_code=EXIT_USAGE,
-            )
-        if policy == "new" and (norm_ticket or norm_pr):
-            raise CliError(
-                "NEW_UNSUPPORTED_FOR_WORKTREE",
-                (
-                    "--new cannot be used with --ticket or --pr because CUBRID worktrees "
-                    "map 1:1 to a ticket or PR."
-                ),
-                (
-                    "Pass `--cwd <worktree-path> --label <new-label> --on-existing new` to open "
-                    "an additional workspace in that directory."
-                ),
-                exit_code=EXIT_USAGE,
-            )
-
-        derived_label = (
-            label or norm_ticket or (f"PR-{norm_pr}" if norm_pr else Path(norm_cwd).name)
-        )
+        derived_label = label or (Path(norm_cwd).name if norm_cwd else "")
         if policy == "fail":
             find_result = find_matching_spaces(
                 spaces,
                 label=derived_label,
                 cwd=norm_cwd,
-                ticket=norm_ticket,
-                pr_number=norm_pr,
                 include_self=False,
                 include_deleted=False,
                 panes_by_workspace=panes_by_workspace,
@@ -665,8 +595,6 @@ def plan_ensure(
                 spaces,
                 label=label,
                 cwd=norm_cwd,
-                ticket=norm_ticket,
-                pr_number=norm_pr,
                 include_self=False,
                 include_deleted=False,
                 panes_by_workspace=panes_by_workspace,
@@ -674,12 +602,6 @@ def plan_ensure(
                 realpath_fn=realpath_fn,
             )
             candidates = find_result.matches
-            if norm_pr:
-                # Reuse only a Space identified as this PR's review Space, never a ticket's
-                # implementation Space matched by other reasons.
-                candidates = tuple(
-                    m for m in candidates if _PR_REVIEW_SPACE_REASONS.intersection(m.match_reasons)
-                )
             first_exact = next((m for m in candidates if is_primary_exact_match(m)), None)
             existing = first_exact.space if first_exact is not None else None
 
@@ -723,9 +645,6 @@ def plan_ensure(
             ),
             label=existing.label,
             cwd=pane.cwd if pane and pane.cwd else norm_cwd,
-            ticket=norm_ticket or existing.ticket_key,
-            pr_number=norm_pr,
-            base_ref=base_ref,
             existing_workspace_id=existing.workspace_id,
             existing_pane_id=existing_pane_id,
             agent_name=(
@@ -737,23 +656,13 @@ def plan_ensure(
             effort=clean_effort,
         )
 
-    if norm_ticket:
-        workspace_action = "create_cubrid_ticket"
-    elif norm_pr:
-        workspace_action = "create_cubrid_pr"
-    else:
-        workspace_action = "create_cwd"
-
     return EnsurePlan(
-        workspace_action=workspace_action,
+        workspace_action="create_cwd",
         agent_action="launch" if spec.launches_agent else "none",
         launcher=spec.name,
         expected_agent=_single_agent(spec),
         label=derived_label,
         cwd=norm_cwd,
-        ticket=norm_ticket,
-        pr_number=norm_pr,
-        base_ref=base_ref,
         existing_workspace_id=None,
         existing_pane_id=None,
         agent_name=sanitize_agent_name(derived_label, existing_agent_names),
@@ -767,12 +676,9 @@ def execute_ensure(
     *,
     client: SnapshotClient,
     create_cwd: CreateCwdFn,
-    create_ticket: CreateTicketFn,
-    create_pr: CreatePrFn,
     run_pane: RunPaneFn,
     start_agent: StartAgentFn,
     env: Mapping[str, str],
-    resolve_pr_name: ResolvePrNameFn | None = None,
     select_backend: SelectBackendFn | None = None,
     trust_workspace: TrustWorkspaceFn | None = None,
     read_pane: ReadPaneFn | None = None,
@@ -795,58 +701,25 @@ def execute_ensure(
         predicted_agent = resolve_backend_agent(select_backend())
 
     if dry_run:
-        dry_label = plan.label
-        dry_cwd = plan.cwd
-        dry_agent_name = plan.agent_name
-        if (
-            plan.workspace_action == "create_cubrid_pr"
-            and plan.pr_number is not None
-            and resolve_pr_name is not None
-        ):
-            try:
-                preview = resolve_pr_name(plan.pr_number)
-            except CliError:
-                preview = {}
-            if preview:
-                dry_label = _resolve_pr_space_label(
-                    plan, preview.get("ticket"), preview.get("space_label")
-                )
-                preview_cwd = preview.get("cwd")
-                if isinstance(preview_cwd, str) and preview_cwd:
-                    dry_cwd = os.path.normpath(os.path.abspath(preview_cwd))
-                if spec.launches_agent and dry_label != plan.label:
-                    dry_agent_name = sanitize_agent_name(dry_label)
         return EnsureResult(
             dry_run=True,
             workspace_action=plan.workspace_action,
             agent_action=plan.agent_action,
             launcher=plan.launcher,
             workspace_id=plan.existing_workspace_id,
-            label=dry_label,
+            label=plan.label,
             tab_id=None,
             pane_id=plan.existing_pane_id,
-            cwd=dry_cwd,
+            cwd=plan.cwd,
             agent_kind=predicted_agent,
             agent_status=None,
-            agent_name=dry_agent_name,
+            agent_name=plan.agent_name,
         )
 
     created_meta: dict[str, Any] = {}
     if plan.workspace_action == "create_cwd":
         target_cwd = plan.cwd or os.getcwd()
         created_meta = create_cwd(plan.label, target_cwd)
-    elif plan.workspace_action == "create_cubrid_ticket":
-        assert plan.ticket is not None
-        created_meta = create_ticket(plan.ticket, base=plan.base_ref)
-    elif plan.workspace_action == "create_cubrid_pr":
-        assert plan.pr_number is not None
-        created_meta = _ensure_isolated_pr_space(
-            plan,
-            client=client,
-            create_pr=create_pr,
-            create_cwd=create_cwd,
-            self_workspace_id=self_workspace_id,
-        )
 
     raw_snap = client.snapshot()
     spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
@@ -857,20 +730,6 @@ def execute_ensure(
             "ENSURE_SPACE_MISSING",
             f"Could not locate ensured workspace {missing_label!r} in Herdr snapshot.",
             "Run `hcmd status` to inspect created workspaces.",
-        )
-    if plan.pr_number is not None and target_space.is_self:
-        raise CliError(
-            "ENSURE_TARGETS_CALLER",
-            (
-                f"`ensure --pr {plan.pr_number}` resolved to the caller's own Space "
-                f"{target_space.workspace_id} ({target_space.label}); refusing to return the "
-                "caller's pane as the review agent."
-            ),
-            "Run `hcmd status` and remove or rename the conflicting Space, then retry.",
-            details={
-                "workspace_id": target_space.workspace_id,
-                "pane_id": target_space.primary_pane.pane_id,
-            },
         )
 
     pane = target_space.primary_pane
@@ -931,74 +790,6 @@ def execute_ensure(
     return _build_ensure_result(plan, settled, agent_action="launch")
 
 
-def _resolve_pr_space_label(
-    plan: EnsurePlan,
-    review_ticket: Any,
-    review_space_label: Any = None,
-) -> str:
-    """Return canonical PR review Space label, preferring `cubrid-worktree` `space_label`.
-
-    Precedence: explicit `--label` override -> verbatim `review_space_label` ->
-    `<TICKET>-pr-<N>` derived from `review_ticket` -> `plan.label` (`PR-<N>`).
-    """
-    assert plan.pr_number is not None
-    default_label = f"PR-{plan.pr_number}"
-    if plan.label and plan.label != default_label:
-        return plan.label
-    if isinstance(review_space_label, str):
-        clean_space_label = review_space_label.strip()
-        if clean_space_label:
-            return clean_space_label
-    if isinstance(review_ticket, str):
-        clean_ticket = review_ticket.strip().upper()
-        if clean_ticket:
-            return f"{clean_ticket}-pr-{plan.pr_number}"
-    return plan.label or default_label
-
-
-def _ensure_isolated_pr_space(
-    plan: EnsurePlan,
-    *,
-    client: SnapshotClient,
-    create_pr: CreatePrFn,
-    create_cwd: CreateCwdFn,
-    self_workspace_id: str | None,
-) -> dict[str, Any]:
-    """Create or reuse the PR review worktree and bind it to its own review Space.
-
-    The review Space is one whose primary pane (`tabs[0]`/`panes[0]`) runs in the
-    review worktree. A ticket's implementation Space and the caller's own Space are
-    never reused, so a review prompt can never reach an implementation lead pane.
-    """
-    assert plan.pr_number is not None
-    review = create_pr(plan.pr_number)
-    review_cwd = review.get("cwd")
-    if not isinstance(review_cwd, str) or not review_cwd:
-        raise CliError(
-            "CUBRID_WORKTREE_FAILED",
-            f"`cubrid-worktree review {plan.pr_number}` did not report the review worktree path.",
-            "Run `cubrid-worktree list --json` to locate the review worktree, then retry.",
-            details={"pr_number": plan.pr_number},
-        )
-    norm_cwd = os.path.normpath(os.path.abspath(review_cwd))
-    for space in parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id):
-        if space.is_self or space.deleted_hint:
-            continue
-        pane = space.primary_pane
-        if pane is None or not pane.cwd:
-            continue
-        if os.path.normpath(os.path.abspath(pane.cwd)) == norm_cwd:
-            return {"workspace_id": space.workspace_id, "cwd": norm_cwd}
-    space_label = _resolve_pr_space_label(plan, review.get("ticket"), review.get("space_label"))
-    created = dict(create_cwd(space_label, norm_cwd))
-    created.setdefault("cwd", norm_cwd)
-    created.setdefault("label", space_label)
-    raw_ticket = review.get("ticket")
-    if isinstance(raw_ticket, str) and raw_ticket.strip():
-        created.setdefault("ticket", raw_ticket.strip().upper())
-    return created
-
-
 def _locate_ensured_space(
     spaces: Sequence[SpaceSnapshot],
     plan: EnsurePlan,
@@ -1011,28 +802,16 @@ def _locate_ensured_space(
                 return space
     cwd = created_meta.get("cwd") or plan.cwd
     norm_cwd = os.path.normpath(os.path.abspath(cwd)) if isinstance(cwd, str) and cwd else None
-    ticket = created_meta.get("ticket") or plan.ticket
-    norm_ticket = ticket.upper() if isinstance(ticket, str) and ticket else None
     raw_label = created_meta.get("label")
     lookup_label = raw_label if isinstance(raw_label, str) and raw_label else (plan.label or None)
-    is_pr = plan.pr_number is not None
     found = find_matching_spaces(
         spaces,
         label=lookup_label,
         cwd=norm_cwd,
-        # A PR's ticket names its implementation Space; never fall back onto it or onto
-        # the caller's own Space for a review.
-        ticket=None if is_pr else norm_ticket,
-        pr_number=plan.pr_number,
-        include_self=not is_pr,
+        include_self=True,
         include_deleted=True,
     )
     matches = found.matches
-    if is_pr:
-        # `lookup_label` may carry `<TICKET>-pr-<N>`, which makes `find_matching_spaces`
-        # emit `ticket_exact` for the ticket's implementation Space; require a PR/cwd/label
-        # match so a review never falls back onto the implementation Space.
-        matches = tuple(m for m in matches if _PR_LOCATE_REASONS.intersection(m.match_reasons))
     return matches[0].space if matches else None
 
 
@@ -1198,7 +977,6 @@ def build_commander_kickoff_envelope(
     *,
     space: SpaceSnapshot,
     commander_workspace_id: str | None = None,
-    tracker_id: str | None = None,
     context_notes: Sequence[str] = (),
 ) -> str:
     """Build the minimal 6-10 line kickoff envelope prepended by `hcmd send --kickoff`."""
@@ -1219,13 +997,10 @@ def build_commander_kickoff_envelope(
             "close `tabs[0]`."
         ),
         (
-            "Boundaries: Perform external mutations (GitHub/JIRA/push/merge) only when "
-            "explicitly authorized in the Objective or user reply."
+            "Boundaries: Perform external mutations (git push, PR merge, issue tracker updates) "
+            "only when explicitly authorized in the Objective or user reply."
         ),
     ]
-    clean_tracker = tracker_id.strip() if tracker_id else ""
-    if clean_tracker:
-        lines.append(f"Tracker: {clean_tracker}")
     for note in context_notes:
         clean_note = note.strip()
         if clean_note:
@@ -1244,7 +1019,6 @@ def compose_send_prompt(
     space: SpaceSnapshot,
     kickoff: bool = False,
     commander_workspace_id: str | None = None,
-    tracker_id: str | None = None,
     context_notes: Sequence[str] = (),
 ) -> str:
     """Return raw `prompt` unchanged unless `kickoff=True`, which prepends the envelope."""
@@ -1260,7 +1034,6 @@ def compose_send_prompt(
     envelope = build_commander_kickoff_envelope(
         space=space,
         commander_workspace_id=commander_workspace_id,
-        tracker_id=tracker_id,
         context_notes=context_notes,
     )
     return f"{envelope}\n\n{prompt}"
@@ -1509,7 +1282,6 @@ def execute_wait_with_cursor(
     peek_source: str = "recent-unwrapped",
     max_peek_chars: int | None = None,
     read_pane: ReadPaneFn | None = None,
-    tracker_items: Sequence[dict[str, Any]] | None = None,
     debounce_seconds: float = 0.25,
     sleep_fn: Callable[[float], None] = time.sleep,
     transitions_only: bool = False,
@@ -1549,8 +1321,6 @@ def execute_wait_with_cursor(
             spaces = verify_agent_busy(spaces, client.read_detection)
             if include_subtabs or stop_when_idle:
                 spaces = verify_subtabs_agent_busy(raw_snap, spaces, client.read_detection)
-        if tracker_items:
-            spaces = correlate_work_tracker(spaces, tracker_items)
         watched, matched = match_wait_targets(
             spaces,
             until=until_set,
@@ -4331,19 +4101,6 @@ def _normalize_pr_number(pr: str | int | None) -> str | None:
     return str(int(cleaned))
 
 
-def _normalize_tracker_id(tracker_id: int | str | None) -> int | str | None:
-    if tracker_id is None:
-        return None
-    if isinstance(tracker_id, int):
-        return tracker_id
-    cleaned = str(tracker_id).strip().lstrip("#").strip()
-    if not cleaned:
-        return None
-    if cleaned.isdigit():
-        return int(cleaned)
-    return _sanitize_audit_text(cleaned)
-
-
 def _iso_now(now: float | None = None) -> str:
     ts = now if now is not None else time.time()
     return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
@@ -4442,7 +4199,6 @@ def apply_auto_record(
     action: str,
     reason: str,
     outcome: str,
-    tracker_id: int | str | None = None,
     pr_number: str | int | None = None,
     policy: str | None = None,
     is_pr_sync: bool = False,
@@ -4475,7 +4231,6 @@ def apply_auto_record(
     clean_outcome = _sanitize_audit_text(outcome, default="recorded")
     clean_policy = _sanitize_audit_text(policy) if policy else None
     norm_pr = _normalize_pr_number(pr_number)
-    norm_tracker = _normalize_tracker_id(tracker_id)
 
     effective_pr_sync = bool(is_pr_sync or clean_action == "dispatch_pr_sync")
     if effective_pr_sync and norm_pr is None:
@@ -4546,8 +4301,6 @@ def apply_auto_record(
                 "outcome": "blocked",
                 "consecutive": prev_space.consecutive,
             }
-            if norm_tracker is not None:
-                trip_audit["tracker_id"] = norm_tracker
             if norm_pr is not None and prev_pr is not None:
                 trip_audit["pr"] = int(norm_pr)
                 trip_audit["pr_sync_count"] = prev_pr.sync_count
@@ -4611,8 +4364,6 @@ def apply_auto_record(
         "ts": ts_iso,
         "workspace_id": ws,
     }
-    if norm_tracker is not None:
-        audit_entry["tracker_id"] = norm_tracker
     audit_entry.update(
         {
             "action": clean_action,

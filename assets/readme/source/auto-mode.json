@@ -22,8 +22,8 @@
       "label": "hcmd-auto CLI & Skills",
       "sublabel": "on / off / status",
       "sources": [
-        { "path": "src/herdr_commander/cli.py", "line": 1880, "end_line": 1886, "label": "main_auto" },
-        { "path": "src/herdr_commander/cli.py", "line": 3382, "end_line": 3484, "label": "on and off handlers" }
+        { "path": "src/herdr_commander/cli.py", "line": 1837, "end_line": 1843, "label": "main_auto" },
+        { "path": "src/herdr_commander/cli.py", "line": 3295, "end_line": 3400, "label": "on and off handlers" }
       ]
     },
     {
@@ -42,8 +42,8 @@
       "label": "auto.db (SQLite WAL)",
       "sublabel": "flags, decisions, state",
       "sources": [
-        { "path": "src/herdr_commander/auto_store.py", "line": 199, "end_line": 236, "label": "AutoStore WAL init" },
-        { "path": "src/herdr_commander/auto_store.py", "line": 725, "end_line": 755, "label": "update_config" }
+        { "path": "src/herdr_commander/auto_store.py", "line": 195, "end_line": 232, "label": "AutoStore WAL init" },
+        { "path": "src/herdr_commander/auto_store.py", "line": 715, "end_line": 745, "label": "update_config" }
       ]
     },
     {
@@ -70,7 +70,7 @@
       "label": "0-Token Pre-Filters",
       "sublabel": "busy, 300s cooldown, hash",
       "sources": [
-        { "path": "src/herdr_commander/auto_decider.py", "line": 800, "end_line": 938, "label": "pre-filter gate" }
+        { "path": "src/herdr_commander/auto_decider.py", "line": 763, "end_line": 890, "label": "pre-filter gate" }
       ]
     },
     {
@@ -79,18 +79,18 @@
       "label": "1-Shot LLM Decider",
       "sublabel": "ay --print 1-shot",
       "sources": [
-        { "path": "src/herdr_commander/auto_decider.py", "line": 940, "end_line": 966, "label": "batch + ay call" },
-        { "path": "src/herdr_commander/herdr_client.py", "line": 948, "end_line": 980, "label": "invoke_ay_decider" }
+        { "path": "src/herdr_commander/auto_decider.py", "line": 893, "end_line": 925, "label": "batch + ay call" },
+        { "path": "src/herdr_commander/herdr_client.py", "line": 904, "end_line": 936, "label": "invoke_ay_decider" }
       ]
     },
     {
       "id": "hard_stops",
       "type": "security",
       "label": "Python Hard Stops",
-      "sublabel": "cubrid pr merge & /close-gate",
+      "sublabel": "PR merge & /close-gate",
       "sources": [
-        { "path": "src/herdr_commander/auto_decider.py", "line": 319, "end_line": 365, "label": "enforce_hard_stops" },
-        { "path": "src/herdr_commander/auto_decider.py", "line": 978, "end_line": 1000, "label": "post-LLM enforcement" }
+        { "path": "src/herdr_commander/auto_decider.py", "line": 307, "end_line": 355, "label": "enforce_hard_stops" },
+        { "path": "src/herdr_commander/auto_decider.py", "line": 936, "end_line": 960, "label": "post-LLM enforcement" }
       ]
     },
     {
@@ -99,8 +99,8 @@
       "label": "hermes-notify",
       "sublabel": "Discord alert + Space pause",
       "sources": [
-        { "path": "src/herdr_commander/auto_decider.py", "line": 1034, "end_line": 1040, "label": "escalation handler" },
-        { "path": "src/herdr_commander/herdr_client.py", "line": 1032, "end_line": 1065, "label": "notify_hermes" }
+        { "path": "src/herdr_commander/auto_decider.py", "line": 991, "end_line": 1010, "label": "escalation handler" },
+        { "path": "src/herdr_commander/herdr_client.py", "line": 988, "end_line": 1020, "label": "notify_hermes" }
       ]
     }
   ],
@@ -137,7 +137,7 @@
       "title": "Deterministic Guardrails",
       "items": [
         "0 LLM calls when busy_bg, 300s cooldown, draft text, or same hash",
-        "Python blocks cubrid pr merge and unverified workspace close"
+        "Python blocks PR merge and unverified workspace close"
       ]
     }
   ]

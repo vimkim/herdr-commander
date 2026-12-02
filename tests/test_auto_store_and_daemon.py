@@ -4,6 +4,7 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -160,11 +161,11 @@ def _make_snapshot(
     ws_id: str = "w1",
     pane_id: str = "w1:p1",
     tab_id: str = "w1:t1",
-    label: str = "CBRD-27858-fix",
+    label: str = "feat-auth-fix",
     status: str = "working",
     include_worker: bool = True,
 ) -> dict:
-    work_dir = tmp_dir / "repo-27858"
+    work_dir = tmp_dir / "repo-auth"
     work_dir.mkdir(parents=True, exist_ok=True)
     cmd_dir = tmp_dir / "commander"
     cmd_dir.mkdir(parents=True, exist_ok=True)
@@ -432,12 +433,13 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 tmp_path,
                 ws_id="w1",
                 pane_id="w1:p1",
-                label="CBRD-27858-fix",
+                label="feat-auth-fix",
                 status="blocked",
             )
             spaces1 = parse_snapshot(snap_blocked, self_workspace_id="w4")
             bkey = binding_key_for_space(next(s for s in spaces1 if not s.is_self))
-            self.assertEqual(bkey, "ticket:CBRD-27858")
+            expected_bkey = f"cwd:{os.path.normpath(os.path.abspath(tmp_path / 'repo-auth'))}"
+            self.assertEqual(bkey, expected_bkey)
 
             res1 = store.sync_live_spaces(
                 spaces1,
@@ -466,7 +468,7 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 ws_id="w99",
                 pane_id="w99:p7",
                 tab_id="w99:t7",
-                label="CBRD-27858-fix",
+                label="feat-auth-fix",
                 status="working",
             )
             res_up = store.sync_live_spaces(
@@ -478,7 +480,7 @@ class AutoStoreSqliteTests(unittest.TestCase):
 
             open_decs = store.list_decisions(status="open")
             self.assertEqual([d.id for d in open_decs], [manual.id])
-            self.assertEqual(open_decs[0].binding_key, "ticket:CBRD-27858")
+            self.assertEqual(open_decs[0].binding_key, expected_bkey)
 
             # Direct ws ID shift from w1 -> w100 without intermediate close also counts rebind.
             snap_direct = _make_snapshot(
@@ -486,7 +488,7 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 ws_id="w100",
                 pane_id="w100:p1",
                 tab_id="w100:t1",
-                label="CBRD-27858-fix",
+                label="feat-auth-fix",
                 status="working",
             )
             res_direct = store.sync_live_spaces(
@@ -500,13 +502,13 @@ class AutoStoreSqliteTests(unittest.TestCase):
             self.assertIn("w100", cb_spaces)
             self.assertEqual(cb_spaces["w100"].consecutive, 1)
 
-    def test_sync_clears_stale_ticket_pr_and_rekeys_renamed_non_cubrid_space(self) -> None:
+    def test_sync_clears_stale_pr_and_rekeys_colliding_space(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            cb_dir = tmp_path / "CBRD-27874"
+            shared_dir = tmp_path / "shared-repo"
             dev2_dir = tmp_path / "dev2.vimkim.dev"
             cmd_dir = tmp_path / "commander"
-            cb_dir.mkdir(parents=True, exist_ok=True)
+            shared_dir.mkdir(parents=True, exist_ok=True)
             dev2_dir.mkdir(parents=True, exist_ok=True)
             cmd_dir.mkdir(parents=True, exist_ok=True)
 
@@ -517,7 +519,7 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 wg_label: str,
                 wg_cwd: Path,
                 *,
-                tf_label: str = "CBRD-27874-pr-8838",
+                tf_label: str = "feat-pr-8838",
                 include_wg: bool = True,
             ) -> dict:
                 workspaces = [
@@ -567,8 +569,8 @@ class AutoStoreSqliteTests(unittest.TestCase):
                         "pane_id": "w_tf:p1",
                         "tab_id": "w_tf:t1",
                         "workspace_id": "w_tf",
-                        "cwd": str(cb_dir),
-                        "foreground_cwd": str(cb_dir),
+                        "cwd": str(shared_dir),
+                        "foreground_cwd": str(shared_dir),
                         "focused": False,
                         "agent": "claude",
                         "agent_status": "idle",
@@ -642,13 +644,13 @@ class AutoStoreSqliteTests(unittest.TestCase):
                     "agents": [],
                 }
 
-            # w_tf first claims ticket:CBRD-27874, then keeps it after -pr-8838 rename.
+            # w_tf first claims cwd:{shared_dir}, then keeps it after -pr-8838 rename.
             store.sync_live_spaces(
                 parse_snapshot(
                     make_multi_snap(
                         "dev2.vimkim.dev",
                         dev2_dir,
-                        tf_label="CBRD-27874",
+                        tf_label="shared-repo",
                         include_wg=False,
                     ),
                     self_workspace_id="w4",
@@ -679,14 +681,15 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 now=950.0,
             )
 
-            # w_tf owns ticket:CBRD-27874, so w_wg gets ticket:CBRD-27874#ws:w_wg.
+            # w_tf owns cwd:{shared_dir}, so w_wg gets cwd:{shared_dir}#ws:w_wg.
             store.sync_live_spaces(
-                parse_snapshot(make_multi_snap("CBRD-27874", cb_dir), self_workspace_id="w4"),
+                parse_snapshot(make_multi_snap("shared-repo", shared_dir), self_workspace_id="w4"),
                 now=1000.0,
             )
             b_wg_init = store.get_space_binding_by_ws("w_wg")
             assert b_wg_init is not None
-            self.assertEqual(b_wg_init.binding_key, "ticket:CBRD-27874#ws:w_wg")
+            shared_bkey = f"cwd:{os.path.normpath(os.path.abspath(shared_dir))}"
+            self.assertEqual(b_wg_init.binding_key, f"{shared_bkey}#ws:w_wg")
             store.set_space_paused("w_wg", paused=True, reason="manual_pause", now=1005.0)
             store.add_decision(
                 summary="Deploy dev2 change?",
@@ -695,18 +698,16 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 now=1006.0,
             )
 
-            # w_wg gets mislabeled CBRD-27874-pr-8838 while cd'd to dev2.vimkim.dev.
+            # w_wg gets mislabeled feat-pr-8838 while cd'd to dev2.vimkim.dev.
             store.sync_live_spaces(
-                parse_snapshot(
-                    make_multi_snap("CBRD-27874-pr-8838", dev2_dir), self_workspace_id="w4"
-                ),
+                parse_snapshot(make_multi_snap("feat-pr-8838", dev2_dir), self_workspace_id="w4"),
                 now=1010.0,
             )
             b_wg_mid = store.get_space_binding_by_ws("w_wg")
             assert b_wg_mid is not None
             self.assertEqual(b_wg_mid.pr_number, "8838")
 
-            # Manual rename restores dev2.vimkim.dev; binding re-keys and clears stale ticket/pr.
+            # Manual rename restores dev2.vimkim.dev; binding re-keys and clears stale pr_number.
             res_fixed = store.sync_live_spaces(
                 parse_snapshot(
                     make_multi_snap("dev2.vimkim.dev", dev2_dir), self_workspace_id="w4"
@@ -719,14 +720,13 @@ class AutoStoreSqliteTests(unittest.TestCase):
             expected_bkey = f"cwd:{os.path.normpath(os.path.abspath(dev2_dir))}"
             self.assertEqual(b_wg_fixed.binding_key, expected_bkey)
             self.assertEqual(b_wg_fixed.label, "dev2.vimkim.dev")
-            self.assertIsNone(b_wg_fixed.ticket)
             self.assertIsNone(b_wg_fixed.pr_number)
             self.assertTrue(b_wg_fixed.paused)
             decs = store.list_decisions(status="open")
             self.assertEqual(len(decs), 1)
             self.assertEqual(decs[0].binding_key, expected_bkey)
 
-    def test_sync_clears_stale_pr_when_ticket_space_drops_pr_suffix(self) -> None:
+    def test_sync_clears_stale_pr_when_space_drops_pr_suffix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             store = AutoStore(resolve_auto_db_path(tmp_path / "state"))
@@ -736,7 +736,7 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 tmp_path,
                 ws_id="w1",
                 pane_id="w1:p1",
-                label="CBRD-27874",
+                label="feat-auth",
                 status="working",
             )
             store.sync_live_spaces(parse_snapshot(snap_init, self_workspace_id="w4"), now=990.0)
@@ -745,29 +745,136 @@ class AutoStoreSqliteTests(unittest.TestCase):
                 tmp_path,
                 ws_id="w1",
                 pane_id="w1:p1",
-                label="CBRD-27874-pr-8838",
+                label="feat-auth-pr-8838",
                 status="working",
             )
             store.sync_live_spaces(parse_snapshot(snap_pr, self_workspace_id="w4"), now=1000.0)
             b1 = store.get_space_binding_by_ws("w1")
             assert b1 is not None
-            self.assertEqual(b1.binding_key, "ticket:CBRD-27874")
-            self.assertEqual(b1.ticket, "CBRD-27874")
+            expected_bkey = f"cwd:{os.path.normpath(os.path.abspath(tmp_path / 'repo-auth'))}"
+            self.assertEqual(b1.binding_key, expected_bkey)
             self.assertEqual(b1.pr_number, "8838")
 
-            snap_ticket = _make_snapshot(
+            snap_plain = _make_snapshot(
                 tmp_path,
                 ws_id="w1",
                 pane_id="w1:p1",
-                label="CBRD-27874",
+                label="feat-auth",
                 status="working",
             )
-            store.sync_live_spaces(parse_snapshot(snap_ticket, self_workspace_id="w4"), now=1010.0)
+            store.sync_live_spaces(parse_snapshot(snap_plain, self_workspace_id="w4"), now=1010.0)
             b2 = store.get_space_binding_by_ws("w1")
             assert b2 is not None
-            self.assertEqual(b2.binding_key, "ticket:CBRD-27874")
-            self.assertEqual(b2.ticket, "CBRD-27874")
+            self.assertEqual(b2.binding_key, expected_bkey)
             self.assertIsNone(b2.pr_number)
+
+    def test_legacy_auto_db_columns_are_tolerated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = resolve_auto_db_path(tmp_path / "state")
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE space_bindings (
+                    binding_key TEXT PRIMARY KEY,
+                    workspace_id TEXT,
+                    pane_id TEXT,
+                    label TEXT,
+                    cwd TEXT,
+                    ticket TEXT,
+                    pr_number TEXT,
+                    attention TEXT,
+                    agent_kind TEXT,
+                    agent_status TEXT,
+                    subtabs_working INTEGER NOT NULL DEFAULT 0,
+                    subtabs_blocked INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dedupe_key TEXT,
+                    binding_key TEXT,
+                    workspace_id TEXT,
+                    label TEXT,
+                    cwd TEXT,
+                    ticket TEXT,
+                    pr_number TEXT,
+                    category TEXT NOT NULL DEFAULT 'decision',
+                    summary TEXT NOT NULL,
+                    recommendation TEXT,
+                    detail TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    resolution_note TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    resolved_at REAL,
+                    last_reported_at REAL
+                );
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    ts_epoch REAL NOT NULL,
+                    workspace_id TEXT,
+                    ticket TEXT,
+                    pr_number TEXT,
+                    tracker_id TEXT,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    consecutive INTEGER,
+                    pr_sync_count INTEGER,
+                    policy TEXT,
+                    raw_json TEXT NOT NULL
+                );
+                INSERT INTO space_bindings (
+                    binding_key, workspace_id, label, cwd, ticket, pr_number,
+                    last_seen_at, updated_at
+                ) VALUES (
+                    'cwd:/tmp/legacy', 'w1', 'legacy-space', '/tmp/legacy', 'OLD-1', '42',
+                    100.0, 100.0
+                );
+                INSERT INTO decisions (
+                    dedupe_key, binding_key, workspace_id, ticket,
+                    category, summary, created_at, updated_at
+                ) VALUES (
+                    'legacy:1', 'cwd:/tmp/legacy', 'w1', 'OLD-1',
+                    'decision', 'Legacy question?', 100.0, 100.0
+                );
+                INSERT INTO audit_log (
+                    ts, ts_epoch, workspace_id, ticket, tracker_id,
+                    action, reason, outcome, raw_json
+                ) VALUES (
+                    '2026-01-01T00:00:00Z', 100.0, 'w1', 'OLD-1', '#99',
+                    'legacy_act', 'legacy_reason', 'ok', '{}'
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            snap = _make_snapshot(tmp_path, ws_id="w1", pane_id="w1:p1", label="feat-auth-fix")
+            store.sync_live_spaces(parse_snapshot(snap, self_workspace_id="w4"), now=200.0)
+            added = store.add_decision(summary="New question?", workspace_id="w1", now=201.0)
+            open_decs = store.list_decisions(status="open")
+            self.assertEqual({d.summary for d in open_decs}, {"Legacy question?", "New question?"})
+            self.assertGreater(added.id, 0)
+
+            def _mut(state):
+                next_st, aud, rec, _err = apply_auto_record(
+                    state,
+                    workspace_id="w1",
+                    action="dispatch_followup",
+                    reason="legacy_ok",
+                    outcome="sent",
+                    now=202.0,
+                )
+                return next_st, aud, rec
+
+            store.mutate_auto_state(_mut)
 
 
 class AutoDaemonAndCliTests(unittest.TestCase):
@@ -831,7 +938,7 @@ class AutoDaemonAndCliTests(unittest.TestCase):
             self.assertEqual(rc_live, 0)
             report_text = resolve_latest_report_path(state_dir).read_text(encoding="utf-8")
             self.assertIn("Pending Decisions (2)", report_text)
-            self.assertIn("Agent blocked in CBRD-27858-fix", report_text)
+            self.assertIn("Agent blocked in feat-auth-fix", report_text)
             self.assertIn("Allow deployment to staging", report_text)
             self.assertTrue(resolve_reports_log_path(state_dir).exists())
 
@@ -925,8 +1032,6 @@ class AutoDaemonAndCliTests(unittest.TestCase):
                     "Confirm deploy target?",
                     "--workspace",
                     "w1",
-                    "--ticket",
-                    "CBRD-27858",
                     "--recommendation",
                     "staging",
                     "--json",

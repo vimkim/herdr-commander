@@ -20,7 +20,7 @@
   </picture>
 </p>
 
-`hcmd` connects to the Herdr Unix socket (`HerdrSocketClient`) and resolves `tabs[0]` and `panes[0]` in layout order for every Space rather than assuming `t1` or `number == 1`. Before launching or sending prompts, `snapshot.py` verifies `busy_bg` state from Claude and Antigravity detection buffers while `orchestrate.py` enforces 4-tier spawning limits and correlates open `work-tracker` items. Separate `hcmd-auto` subcommands toggle SQLite configuration in `auto.db` and start or stop the user-level `systemd` watcher daemon.
+`hcmd` connects to the Herdr Unix socket (`HerdrSocketClient`) and resolves `tabs[0]` and `panes[0]` in layout order for every Space rather than assuming `t1` or `number == 1`. Before launching or sending prompts, `snapshot.py` verifies `busy_bg` state from Claude and Antigravity detection buffers while `orchestrate.py` enforces 4-tier spawning limits and pre-launch duplicate checks. Separate `hcmd-auto` subcommands toggle SQLite configuration in `auto.db` and start or stop the user-level `systemd` watcher daemon.
 
 ## Quickstart
 
@@ -75,7 +75,7 @@ Script-mode (`-p`) LLM launchers (`ay`, `claude`, `ai-round`, `ai-best`, `ai-age
 | `hcmd auto pause <ws>` / `resume <ws>` | | Pause a single Space or resume it and reset its circuit-breaker counter |
 | `hcmd auto decision list` / `resolve <id>` | | Inspect or resolve sticky human decisions stored in WAL SQLite |
 
-Before invoking the configured script-mode LLM decider (`ay --print`, `claude -p`, `ai-round -p`, `codex exec`, or custom `argv_json`) on any 10-minute tick, `auto_decider.py` runs 0-token pre-filters: `verify_agent_busy` for Claude and Antigravity (`busy_bg`), a 300-second user activity cooldown, non-empty prompt-buffer detection, paused/excluded/circuit-breaker checks, and a normalized 40-line SHA-256 content-hash check. When zero candidates qualify, the daemon skips the LLM call completely. After the LLM returns JSON, Python hard stops deterministically convert any PR merge instruction into `escalate_merge`, block workspace closure unless `/close-gate` passed with zero `HOLD` items, pause the Space, record a sticky decision in `auto.db`, and enqueue a `hermes-notify` alert.
+Before invoking the configured script-mode LLM decider (`ay --print`, `claude -p`, `ai-round -p`, `codex exec`, or custom `argv_json`) on any 10-minute tick, `auto_decider.py` runs 0-token pre-filters: `verify_agent_busy` for Claude and Antigravity (`busy_bg`), a 300-second user activity cooldown, non-empty prompt-buffer detection, paused/excluded/circuit-breaker checks, and a normalized 40-line SHA-256 content-hash check. When zero candidates qualify, the daemon skips the LLM call completely. After the LLM returns JSON, Python hard stops deterministically convert any PR merge instruction into `escalate_merge`, block workspace closure unless `/close-gate` passed with zero `HOLD` items, pause the Space, record a sticky decision in `auto.db`, and enqueue a `hermes-notify` alert. You can append project- or host-specific standing guidance without modifying the repo by placing Markdown in `~/.config/herdr-commander/decider-policy.md` (or setting `HCMD_DECIDER_POLICY_FILE`, or passing `--policy-file` to `hcmd-auto decide`); custom rules can never override the PR merge or `/close-gate` hard stops.
 
 First-time host setup for the `systemd --user` service unit:
 
@@ -94,10 +94,10 @@ All commands accept `--json`, `--plain`, `--no-color`, and `--socket PATH`. Unde
 
 ```bash
 hcmd digest --since-last --compact --json
-hcmd status --workers-only --verify-busy --with-tracker --json
-hcmd find --ticket CBRD-10002 --verify-busy --json
-hcmd ensure --ticket CBRD-10002 --on-existing fail --launcher ai-agent --json
-hcmd send w1 --kickoff --tracker "#1124" --prompt "Objective: run unit tests." --json
+hcmd status --workers-only --verify-busy --json
+hcmd find --label my-project --cwd ~/gh/my-project --verify-busy --json
+hcmd ensure --cwd ~/gh/my-project --label my-project --on-existing fail --launcher ai-agent --json
+hcmd send w1 --kickoff --context "Repo: my-project" --prompt "Objective: run unit tests." --json
 hcmd peek w1 --lines 60
 hcmd self-context --rotate-ctx 20 --rotate-tokens 60k --json
 hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
@@ -133,11 +133,11 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, and `formatters.py
 | --- | --- |
 | [`src/herdr_commander/models.py`](./src/herdr_commander/models.py) | Domain dataclasses, attention order, exit codes, and `CliError` |
 | [`src/herdr_commander/config.py`](./src/herdr_commander/config.py) | TOML config loader (`~/.config/herdr-commander/config.toml`) and registered `-p`/script-mode LLM launchers |
-| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix socket RPC/event client and subprocess adapters (`herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, script-mode LLM launchers, `hermes-notify`) |
+| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix socket RPC/event client and subprocess adapters (`herdr`, `herdr-next-to-current`, `ai-agent`, script-mode LLM launchers, `hermes-notify`), trust config, and policy loader |
 | [`src/herdr_commander/auto_store.py`](./src/herdr_commander/auto_store.py) | WAL-mode SQLite store (`auto.db`), reboot rebinding, cooldowns, sticky decisions, audit log, and circuit breaker |
-| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-token pre-filters, 1-shot script-mode LLM decider, Python hard stops (`cubrid pr merge`, `/close-gate`), and escalation handler |
+| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-token pre-filters, 1-shot script-mode LLM decider, Python hard stops (PR merge, `/close-gate`), and escalation handler |
 | [`src/herdr_commander/auto_daemon.py`](./src/herdr_commander/auto_daemon.py) | `systemd --user` control, socket event watcher, 10-minute report writer, shell dashboard, and prerequisite doctor |
-| [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | Pure snapshot parsing, `tabs[0]` / `panes[0]` resolution, role checks, `busy_bg` detection, and tracker correlation |
+| [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | Pure snapshot parsing, `tabs[0]` / `panes[0]` resolution, role checks, `busy_bg` detection, and workspace matching |
 | [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | Pure planning and execution for `ensure`, `send`, `wait`, `tab`, `pane`, and `rotate` |
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | Output mode detection and `human`, `plain`, and `json` renderers |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` and `hcmd-auto` CLI entry points |

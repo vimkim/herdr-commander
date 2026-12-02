@@ -78,7 +78,6 @@ def extract_pr_hint(label: str | None = None, cwd: str | None = None) -> str | N
 def compute_space_binding_key(
     *,
     pr_number: str | None = None,
-    ticket: str | None = None,
     cwd: str | None = None,
     label: str | None = None,
     workspace_id: str | None = None,
@@ -86,8 +85,6 @@ def compute_space_binding_key(
     """Compute a stable natural key for a workspace across Herdr/host restarts."""
     if pr_number and str(pr_number).strip().lstrip("#").isdigit():
         return f"pr:{int(str(pr_number).strip().lstrip('#'))}"
-    if ticket and ticket.strip():
-        return f"ticket:{ticket.strip().upper()}"
     if cwd and cwd.strip():
         norm_cwd = os.path.normpath(os.path.abspath(os.path.expanduser(cwd.strip())))
         return f"cwd:{norm_cwd}"
@@ -104,7 +101,6 @@ def binding_key_for_space(space: SpaceSnapshot) -> str:
     pr_num = extract_pr_hint(space.label, cwd)
     return compute_space_binding_key(
         pr_number=pr_num,
-        ticket=space.ticket_key,
         cwd=cwd,
         label=space.label,
         workspace_id=space.workspace_id,
@@ -281,9 +277,7 @@ class AutoStore:
                     pane_id TEXT,
                     label TEXT,
                     cwd TEXT,
-                    ticket TEXT,
                     pr_number TEXT,
-                    tracker_id INTEGER,
                     attention TEXT,
                     agent_kind TEXT,
                     agent_status TEXT,
@@ -301,9 +295,7 @@ class AutoStore:
                     workspace_id TEXT,
                     label TEXT,
                     cwd TEXT,
-                    ticket TEXT,
                     pr_number TEXT,
-                    tracker_id INTEGER,
                     category TEXT NOT NULL DEFAULT 'decision',
                     summary TEXT NOT NULL,
                     recommendation TEXT,
@@ -357,7 +349,6 @@ class AutoStore:
                     ts_epoch REAL NOT NULL,
                     workspace_id TEXT,
                     pr_number TEXT,
-                    tracker_id INTEGER,
                     action TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     outcome TEXT NOT NULL,
@@ -627,17 +618,16 @@ class AutoStore:
                     conn.execute(
                         """
                         INSERT INTO audit_log (
-                            ts, ts_epoch, workspace_id, pr_number, tracker_id,
+                            ts, ts_epoch, workspace_id, pr_number,
                             action, reason, outcome, consecutive, pr_sync_count,
                             policy, raw_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             str(audit_entry.get("ts") or ""),
                             now,
                             audit_entry.get("workspace_id"),
                             audit_entry.get("pr"),
-                            audit_entry.get("tracker_id"),
                             str(audit_entry.get("action") or ""),
                             str(audit_entry.get("reason") or ""),
                             str(audit_entry.get("outcome") or ""),
@@ -920,9 +910,7 @@ class AutoStore:
             workspace_id=row["workspace_id"],
             label=row["label"],
             cwd=row["cwd"],
-            ticket=row["ticket"],
             pr_number=row["pr_number"],
-            tracker_id=row["tracker_id"],
             category=str(row["category"]),
             summary=str(row["summary"]),
             recommendation=row["recommendation"],
@@ -945,9 +933,7 @@ class AutoStore:
             pane_id=row["pane_id"],
             label=row["label"],
             cwd=row["cwd"],
-            ticket=row["ticket"],
             pr_number=row["pr_number"],
-            tracker_id=row["tracker_id"],
             attention=row["attention"],
             agent_kind=row["agent_kind"],
             agent_status=row["agent_status"],
@@ -999,9 +985,7 @@ class AutoStore:
         workspace_id: str | None = None,
         label: str | None = None,
         cwd: str | None = None,
-        ticket: str | None = None,
         pr_number: str | None = None,
-        tracker_id: int | None = None,
         recommendation: str | None = None,
         detail: str | None = None,
         dedupe_key: str | None = None,
@@ -1026,7 +1010,6 @@ class AutoStore:
             )
         norm_pr = _norm_pr(pr_number)
         norm_cwd = _norm_cwd(cwd)
-        norm_ticket = ticket.strip().upper() if ticket and ticket.strip() else None
         clean_ws = workspace_id.strip() if workspace_id and workspace_id.strip() else None
         clean_label = label.strip() if label and label.strip() else None
         clean_dedupe = dedupe_key.strip() if dedupe_key and dedupe_key.strip() else None
@@ -1036,22 +1019,18 @@ class AutoStore:
             with self._write_tx(conn):
                 if binding_key is None and clean_ws:
                     bound = conn.execute(
-                        "SELECT * FROM space_bindings WHERE workspace_id = ? LIMIT 1",
+                        "SELECT binding_key, label, cwd, pr_number "
+                        "FROM space_bindings WHERE workspace_id = ? LIMIT 1",
                         (clean_ws,),
                     ).fetchone()
                     if bound is not None:
                         binding_key = str(bound["binding_key"])
                         clean_label = clean_label or bound["label"]
                         norm_cwd = norm_cwd or bound["cwd"]
-                        norm_ticket = norm_ticket or bound["ticket"]
                         norm_pr = norm_pr or bound["pr_number"]
-                        tracker_id = tracker_id if tracker_id is not None else bound["tracker_id"]
-                if binding_key is None and any(
-                    (norm_pr, norm_ticket, norm_cwd, clean_label, clean_ws)
-                ):
+                if binding_key is None and any((norm_pr, norm_cwd, clean_label, clean_ws)):
                     binding_key = compute_space_binding_key(
                         pr_number=norm_pr,
-                        ticket=norm_ticket,
                         cwd=norm_cwd,
                         label=clean_label,
                         workspace_id=clean_ws,
@@ -1060,7 +1039,7 @@ class AutoStore:
                 existing = None
                 if clean_dedupe is not None:
                     existing = conn.execute(
-                        "SELECT * FROM decisions WHERE dedupe_key = ? AND status = 'open' LIMIT 1",
+                        "SELECT id FROM decisions WHERE dedupe_key = ? AND status = 'open' LIMIT 1",
                         (clean_dedupe,),
                     ).fetchone()
                 if existing is not None:
@@ -1071,9 +1050,7 @@ class AutoStore:
                             workspace_id = COALESCE(?, workspace_id),
                             label = COALESCE(?, label),
                             cwd = COALESCE(?, cwd),
-                            ticket = COALESCE(?, ticket),
                             pr_number = COALESCE(?, pr_number),
-                            tracker_id = COALESCE(?, tracker_id),
                             category = ?,
                             summary = ?,
                             recommendation = COALESCE(?, recommendation),
@@ -1086,9 +1063,7 @@ class AutoStore:
                             clean_ws,
                             clean_label,
                             norm_cwd,
-                            norm_ticket,
                             norm_pr,
-                            tracker_id,
                             category,
                             clean_summary,
                             recommendation.strip() if recommendation else None,
@@ -1105,9 +1080,9 @@ class AutoStore:
                         """
                         INSERT INTO decisions (
                             dedupe_key, binding_key, workspace_id, label, cwd,
-                            ticket, pr_number, tracker_id, category, summary,
+                            pr_number, category, summary,
                             recommendation, detail, status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
                         """,
                         (
                             clean_dedupe,
@@ -1115,9 +1090,7 @@ class AutoStore:
                             clean_ws,
                             clean_label,
                             norm_cwd,
-                            norm_ticket,
                             norm_pr,
-                            tracker_id,
                             category,
                             clean_summary,
                             recommendation.strip() if recommendation else None,
@@ -1342,13 +1315,10 @@ class AutoStore:
                     if r["workspace_id"] and str(r["workspace_id"]).strip()
                 }
                 by_pr: dict[str, list[sqlite3.Row]] = {}
-                by_ticket: dict[str, list[sqlite3.Row]] = {}
                 by_cwd: dict[str, list[sqlite3.Row]] = {}
                 for r in existing_rows:
                     if r["pr_number"] and str(r["pr_number"]).strip():
                         by_pr.setdefault(str(r["pr_number"]), []).append(r)
-                    if r["ticket"] and str(r["ticket"]).strip():
-                        by_ticket.setdefault(str(r["ticket"]), []).append(r)
                     if r["cwd"] and str(r["cwd"]).strip():
                         by_cwd.setdefault(str(r["cwd"]), []).append(r)
 
@@ -1383,8 +1353,6 @@ class AutoStore:
                     disambig_bkey = f"{base_bkey}#ws:{space.workspace_id}"
                     cwd = _norm_cwd(space.primary_pane.cwd if space.primary_pane else None)
                     pr_num = extract_pr_hint(space.label, cwd)
-                    ticket = space.ticket_key.upper() if space.ticket_key else None
-                    tracker_id = space.work_item_ids[0] if space.work_item_ids else None
                     pane_id = space.primary_pane.pane_id if space.primary_pane else None
                     agent_kind = space.primary_pane.agent_kind if space.primary_pane else None
                     agent_status = (
@@ -1400,8 +1368,6 @@ class AutoStore:
                     ]
                     if pr_num:
                         candidates.extend(by_pr.get(pr_num, ()))
-                    if ticket:
-                        candidates.extend(by_ticket.get(ticket, ()))
                     if cwd:
                         candidates.extend(by_cwd.get(cwd, ()))
 
@@ -1416,12 +1382,15 @@ class AutoStore:
                         if str(prev["workspace_id"] or "") == space.workspace_id:
                             old_bkey = effective_bkey
                             old_prefix = old_bkey.split(":", 1)[0]
-                            if (
-                                old_prefix in {"ticket", "pr"}
-                                and ticket is None
-                                and pr_num is None
+                            should_rekey = (
+                                old_prefix == "pr" and pr_num is None and cwd is not None
+                            ) or (
+                                old_prefix == "cwd"
+                                and "#ws:" in old_bkey
                                 and cwd is not None
-                            ):
+                                and base_bkey != old_bkey.split("#ws:", 1)[0]
+                            )
+                            if should_rekey:
                                 base_row = by_bkey.get(base_bkey)
                                 base_owner_live = (
                                     base_row is not None
@@ -1606,9 +1575,6 @@ class AutoStore:
                     )
 
                     has_identity = bool(space.label.strip()) or cwd is not None
-                    eff_ticket = (
-                        ticket if has_identity else (prev["ticket"] if prev is not None else None)
-                    )
                     eff_pr_num = (
                         pr_num
                         if has_identity
@@ -1618,19 +1584,17 @@ class AutoStore:
                     conn.execute(
                         """
                         INSERT INTO space_bindings (
-                            binding_key, workspace_id, pane_id, label, cwd, ticket,
-                            pr_number, tracker_id, attention, agent_kind, agent_status,
+                            binding_key, workspace_id, pane_id, label, cwd,
+                            pr_number, attention, agent_kind, agent_status,
                             subtabs_working, subtabs_blocked, last_seen_at, updated_at,
                             was_focused, last_user_activity_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(binding_key) DO UPDATE SET
                             workspace_id = excluded.workspace_id,
                             pane_id = excluded.pane_id,
                             label = excluded.label,
                             cwd = COALESCE(excluded.cwd, space_bindings.cwd),
-                            ticket = excluded.ticket,
                             pr_number = excluded.pr_number,
-                            tracker_id = COALESCE(excluded.tracker_id, space_bindings.tracker_id),
                             attention = excluded.attention,
                             agent_kind = excluded.agent_kind,
                             agent_status = excluded.agent_status,
@@ -1650,9 +1614,7 @@ class AutoStore:
                             pane_id,
                             space.label,
                             cwd,
-                            eff_ticket,
                             eff_pr_num,
-                            tracker_id,
                             space.attention,
                             agent_kind,
                             agent_status,
@@ -1704,9 +1666,9 @@ class AutoStore:
                                 """
                                 INSERT INTO decisions (
                                     dedupe_key, binding_key, workspace_id, label, cwd,
-                                    ticket, pr_number, tracker_id, category, summary,
+                                    pr_number, category, summary,
                                     detail, status, created_at, updated_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'blocked', ?, ?, 'open', ?, ?)
+                                ) VALUES (?, ?, ?, ?, ?, ?, 'blocked', ?, ?, 'open', ?, ?)
                                 """,
                                 (
                                     blocked_key,
@@ -1714,9 +1676,7 @@ class AutoStore:
                                     space.workspace_id,
                                     space.label,
                                     cwd,
-                                    eff_ticket,
                                     eff_pr_num,
-                                    tracker_id,
                                     summary,
                                     detail,
                                     ts,
@@ -2058,13 +2018,13 @@ class AutoStore:
         return self._row_to_binding(row) if row is not None else None
 
     def resolve_space_binding(self, selector: str) -> SpaceBindingRecord:
-        """Resolve a Space binding by workspace ID, binding key, label, or ticket."""
+        """Resolve a Space binding by workspace ID, binding key, or label."""
         clean = selector.strip()
         if not clean:
             raise CliError(
                 "INVALID_TARGET",
                 "Workspace selector cannot be empty.",
-                "Pass a workspace ID (e.g. w1), binding key, label, or ticket key.",
+                "Pass a workspace ID (e.g. w1), binding key, or label.",
                 exit_code=EXIT_USAGE,
             )
         bindings = self.list_space_bindings(live_only=False)
@@ -2073,7 +2033,6 @@ class AutoStore:
             (lambda b: b.binding_key == clean, "binding key"),
             (lambda b: (b.label or "") == clean, "label"),
             (lambda b: (b.label or "").lower() == clean.lower(), "label"),
-            (lambda b: (b.ticket or "").upper() == clean.upper(), "ticket"),
         ):
             matches = [b for b in bindings if matcher(b)]
             live_matches = [b for b in matches if b.workspace_id is not None]
@@ -2351,17 +2310,16 @@ class AutoStore:
                 conn.execute(
                     """
                     INSERT INTO audit_log (
-                        ts, ts_epoch, workspace_id, pr_number, tracker_id,
+                        ts, ts_epoch, workspace_id, pr_number,
                         action, reason, outcome, consecutive, pr_sync_count,
                         policy, raw_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(payload["ts"]),
                         ts,
                         ws_str,
                         payload.get("pr"),
-                        payload.get("tracker_id"),
                         action,
                         reason,
                         outcome,

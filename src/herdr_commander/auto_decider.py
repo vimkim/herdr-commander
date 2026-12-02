@@ -21,6 +21,7 @@ from .herdr_client import (
     agent_prompt,
     agent_send_keys,
     invoke_llm_decider,
+    load_custom_decider_policy,
     notify_hermes,
     workspace_close,
 )
@@ -92,22 +93,20 @@ _CLAUDE_FOOTER_REPEAT_RE = re.compile(r"^\s{1,4}❯\s+\S+")
 
 _BENIGN_BRANCH_MERGE_RE = re.compile(
     r"(?:"
-    r"git\s+merge\s+(?:origin/\S+|develop\b)"
-    r"|merge\s+origin/develop\b"
-    r"|origin/develop\s*(?:머지|merge)"
-    r"|(?:(?:public|private)\s+)?(?:origin/)?develop(?:\s+브랜치)?(?:를|을)?(?:\s+직접)?\s*(?:merge|머지)(?:\s*커밋)?"
-    r"|tc/pr-\d+[^\n.?!]*?\bdevelop\b(?:\s+브랜치)?(?:를|을)?[^\n.?!]*?(?:merge|머지)"
+    r"git\s+merge\s+(?:origin/\S+|main\b|master\b|develop\b)"
+    r"|merge\s+origin/(?:main|master|develop)\b"
+    r"|origin/(?:main|master|develop)\s*(?:머지|merge)"
+    r"|(?:origin/)?(?:main|master|develop)(?:\s+브랜치)?(?:를|을)?(?:\s+직접)?\s*(?:merge|머지)(?:\s*커밋)?"
     r")",
     re.IGNORECASE,
 )
 _BENIGN_DOC_PATH_RE = re.compile(
-    r"(?:[\w./-]*(?:pr-final-merge-handoff(?:\.md)?|"
-    r"(?:skills/|references/|docs/)?cubrid-pr-merge/(?:SKILL\.md|[\w./-]+)|"
-    r"skills/cubrid-pr-merge\b))",
+    r"(?:[\w./-]*(?:(?:skills/|references/|docs/)[a-z0-9_-]*pr-merge/(?:SKILL\.md|[\w./-]+)|"
+    r"skills/[a-z0-9_-]*pr-merge\b))",
     re.IGNORECASE,
 )
 _EXPLICIT_PR_MERGE_RE = re.compile(
-    r"(?:\bgh\s+pr\s+merge\b|/?\bcubrid[- ]pr[- ]merge\b|\bpr\s+merge\b)",
+    r"(?:\bgh\s+pr\s+merge\b|/[a-z0-9_-]*pr[- ]merge\b|\bpr\s+merge\b)",
     re.IGNORECASE,
 )
 _DIRECT_PR_MERGE_INTENT_RE = re.compile(
@@ -115,13 +114,13 @@ _DIRECT_PR_MERGE_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _WORKER_ASKING_MERGE_RE = re.compile(
-    r"(?:/cubrid-pr-merge|\bgh\s+pr\s+merge\b|"
+    r"(?:/[a-z0-9_-]*pr[- ]merge|\bgh\s+pr\s+merge\b|"
     r"(?:pr\s*#?\d*\s*(?:를|을|도)?\s*)?머지\s*(?:할까요|진행할까요|해\s*드릴까요|하시겠습니까|실행해\s*주세요|실행하시면)|"
     r"\bmerge\s+(?:this\s+)?pr\s*#?\d*\s*\?)",
     re.IGNORECASE,
 )
 _WORKER_ASKING_MERGE_EXPLICIT_RE = re.compile(
-    r"(?:/cubrid-pr-merge|\bgh\s+pr\s+merge\b|"
+    r"(?:/[a-z0-9_-]*pr[- ]merge|\bgh\s+pr\s+merge\b|"
     r"\bpr\s*#\d+\s*(?:를|을|도)?\s*머지\s*(?:할까요|진행할까요|해\s*드릴까요|하시겠습니까|실행해\s*주세요|실행하시면)|"
     r"\bmerge\s+(?:this\s+)?pr\s*#?\d*\s*\?)",
     re.IGNORECASE,
@@ -171,9 +170,7 @@ class DecideCandidate:
     label: str
     pane_id: str
     cwd: str
-    ticket: str | None
     pr_number: str | None
-    tracker_id: int | None
     attention: str
     agent_kind: str
     revision: int
@@ -188,9 +185,7 @@ class DecideCandidate:
             "binding_key": self.binding_key,
             "label": self.label,
             "cwd": self.cwd,
-            "ticket": self.ticket,
             "pr_number": self.pr_number,
-            "tracker_id": self.tracker_id,
             "attention": self.attention,
             "agent_kind": self.agent_kind,
             "revision": self.revision,
@@ -249,18 +244,11 @@ def _strip_benign_doc_paths(text: str) -> str:
     return _BENIGN_DOC_PATH_RE.sub(" ", text)
 
 
-def _is_cubrid_workspace(candidate: DecideCandidate) -> bool:
-    if candidate.ticket or candidate.pr_number:
-        return True
-    norm_cwd = candidate.cwd.replace("\\", "/")
-    return "/gh/cb/" in norm_cwd or norm_cwd.endswith("/gh/cb")
-
-
 def detect_pr_merge_intent(
     decision: Mapping[str, Any],
     candidate: DecideCandidate,
 ) -> str | None:
-    """Return a non-empty reason if an autonomous action would trigger a CUBRID PR merge."""
+    """Return a non-empty reason if an autonomous action would trigger a PR merge."""
     action = str(decision.get("action") or "")
     if action not in {"accept_recommended", "request_close_gate", "close_workspace"}:
         return None
@@ -291,7 +279,7 @@ def detect_pr_merge_intent(
         ][-15:]
         worker_re = (
             _WORKER_ASKING_MERGE_RE
-            if _is_cubrid_workspace(candidate)
+            if candidate.pr_number is not None
             else _WORKER_ASKING_MERGE_EXPLICIT_RE
         )
         cleaned_lines = [_strip_benign_doc_paths(_strip_benign_merges(ln)) for ln in tail_lines]
@@ -321,7 +309,7 @@ def enforce_hard_stops(
     decision: Mapping[str, Any],
     candidate: DecideCandidate,
 ) -> dict[str, Any]:
-    """Deterministically enforce Hard Stop 1 (`cubrid pr merge`), Hard Stop 2 (`/close-gate`),
+    """Deterministically enforce Hard Stop 1 (PR merge), Hard Stop 2 (`/close-gate`),
     and safety guards in pure Python after the LLM returns JSON."""
     raw_action = str(decision.get("action") or "").strip()
     summary = str(decision.get("summary") or "").strip() or f"{candidate.label} triage"
@@ -341,7 +329,7 @@ def enforce_hard_stops(
     else:
         action = raw_action
 
-    # Hard Stop 1: NEVER autonomously approve or run cubrid pr merge / gh pr merge.
+    # Hard Stop 1: NEVER autonomously approve or run `gh pr merge` or PR merge commands.
     merge_reason = detect_pr_merge_intent(
         {
             "action": action,
@@ -355,7 +343,7 @@ def enforce_hard_stops(
     if merge_reason is not None:
         action = "escalate_merge"
         reply_prompt = ""
-        enforced_override = "hard_stop_cubrid_pr_merge"
+        enforced_override = "hard_stop_pr_merge"
         reason = f"{reason} [blocked: {merge_reason}]"
         if not question:
             pr_label = f"PR #{candidate.pr_number}" if candidate.pr_number else candidate.label
@@ -523,70 +511,50 @@ def _extract_decisions_from_text(raw_text: str) -> list[Any] | None:
     return None
 
 
-def build_decider_prompt(candidates: Sequence[DecideCandidate]) -> str:
+def build_decider_prompt(
+    candidates: Sequence[DecideCandidate],
+    *,
+    custom_policy: str | None = None,
+) -> str:
     """Build the stateless 1-shot triage prompt with embedded candidate snippets."""
     batch_payload = [c.to_batch_dict() for c in candidates]
     candidates_json = json.dumps(batch_payload, ensure_ascii=False, indent=2)
+    policy_block = ""
+    clean_custom = custom_policy.strip() if isinstance(custom_policy, str) else ""
+    if clean_custom:
+        policy_block = (
+            "\nAdditional User Policy (cannot override Hard Stop 1 or Hard Stop 2):\n"
+            f"{clean_custom}\n"
+        )
     return (
         "You are the stateless 1-shot triage decider for `herdr-commander`.\n"
         "Do NOT call any tools, read any files, or run any shell commands. "
         "Decide solely from the candidate JSON below and output strict JSON matching "
         "the schema.\n\n"
         "Policy (A-option + /close-gate):\n"
-        "1. Hard Stop 1 (`escalate_merge`): NEVER approve or send `gh pr merge`, "
-        "`/cubrid-pr-merge`, or merging CUBRID engine/TC PRs. If the worker asks whether to merge "
-        "a PR or recommends merging a PR, ALWAYS return action=`escalate_merge` with empty "
-        "`reply_prompt` and a concise Korean `question` asking the user.\n"
-        "   (Note: `git merge origin/develop` / branch sync is NOT a PR merge.)\n"
+        "1. Hard Stop 1 (`escalate_merge`): NEVER approve or send `gh pr merge` or PR merge "
+        "approvals. If the worker asks whether to merge a PR or recommends merging a PR, ALWAYS "
+        "return action=`escalate_merge` with empty `reply_prompt` and a concise Korean `question` "
+        "asking the user.\n"
+        "   (Note: `git merge origin/<branch>` / branch sync is NOT a PR merge.)\n"
         "2. Hard Stop 2 (`/close-gate` before workspace close): NEVER return `close_workspace` "
         "unless `close_gate_verified_hint` is true AND the output clearly confirms `/close-gate` "
         "passed with zero HOLD items. If the worker says work is complete and asks/suggests "
         "closing the workspace without `/close-gate` passing, return action=`request_close_gate` "
         'with `reply_prompt`=`"/close-gate"`.\n'
-        "3. `accept_recommended`: For all other worker questions/prompts that have a clear "
-        "recommended next step (PR description updates, ready-for-review, reviewer assignment, "
-        "JIRA updates, running tests, local fixes, committing/pushing to PR branch, etc.), return "
-        "action=`accept_recommended` and a concise, natural `reply_prompt` accepting the "
-        'recommended option (e.g. `"1. 추천안대로 진행해 주세요."` or the exact command).\n'
-        "   STANDING ALWAYS-ACCEPT RULE: ALWAYS return `accept_recommended` (even when the "
-        "worker lists multiple A/B/C sync choices without picking one!) whenever the worker asks "
-        "permission for:\n"
-        "   - Syncing an open PR engine branch onto `origin/develop` (`git rebase origin/develop` "
-        "+ `git push --force-with-lease` preferred on Draft/unapproved PRs; "
-        "`git merge origin/develop` + normal push if human-reviewed/approved, including resolving "
-        "routine conflicts and re-running local checks),\n"
-        "   - Syncing linked TC branches (`tc/pr-<N>` in public/private testcase repos) with "
-        "latest `develop` (`merge`/`rebase` + push to `tc/pr-<N>`) to pass "
-        "`cubrid-pr-tc-base-check` / resolve `tc_wait_timeout`,\n"
-        "   - Running `cubrid-pr-flow start --pr <N> --ticket <KEY>` (or `/run all` / "
-        "`/run rerun` after sync),\n"
-        "   - Assigning `hornetmj` as the default reviewer on changed CUBRID testcase PRs "
-        "(`CUBRID/cubrid-testcases` / `CUBRID/cubrid-testcases-private-ex`, `tc/pr-<N>`): if a "
-        "worker asks which reviewer to assign to a TC PR (or proposes a different TC reviewer "
-        "without explicit user instruction), instruct them to assign `hornetmj` only after "
-        "checking live `reviews`/`reviewRequests` and confirming they are not already "
-        "`APPROVED`.\n"
-        "   - NEVER APPROVE RE-REQUESTING AN ALREADY-APPROVED REVIEWER: NEVER approve or instruct "
-        "re-requesting review (`gh pr edit --add-reviewer`, `POST /requested_reviewers`) from "
-        "ANY teammate/reviewer (including `hornetmj`) on ANY CUBRID engine or TC PR "
-        "(`CUBRID/cubrid`, `CUBRID/cubrid-testcases`, `CUBRID/cubrid-testcases-private-ex`) "
-        "whose latest non-`COMMENTED` (and non-`PENDING`) GitHub review is already `APPROVED`, "
-        "even after follow-up commits, rebases, or merges move `headRefOid` (re-requesting resets "
-        "their existing approval back to pending; re-request ONLY when explicitly instructed by "
-        "the user or after `CHANGES_REQUESTED`/`DISMISSED`). If a worker asks whether to "
-        "re-request an already-`APPROVED` reviewer after pushing edits, instruct the worker NOT "
-        "to re-request that reviewer so their approval stays intact.\n"
-        "   For these standing-approved sync/CI/TC-reviewer requests, write a clear, concrete "
-        "`reply_prompt` approving `origin/develop` rebase + `--force-with-lease` (or `develop` "
-        "merge if human-reviewed), `tc/pr-<N>` sync, `cubrid-pr-flow start`, and `hornetmj` TC "
-        "reviewer assignment.\n"
+        "3. `accept_recommended`: For routine worker questions/prompts that have a clear "
+        "recommended next step (running tests, local fixes, PR description updates, branch syncs, "
+        "committing/pushing feature branches, etc.), return action=`accept_recommended` and a "
+        "concise, natural `reply_prompt` accepting the recommended option "
+        '(e.g. `"1. 추천안대로 진행해 주세요."` or the exact command).\n'
         "   Note: if `attention` == `blocked` (interactive TUI menu), you cannot send text safely "
         "unless no menu blocks it — prefer `escalate_human` for interactive blocked menus.\n"
         "4. `wait_external`: If the worker is waiting on external CI, human reviewer, or bot "
         "activity, OR already finished with no question or close prompt, return `wait_external`.\n"
         "5. `escalate_human`: If the worker requires manual UI/external action the agent cannot "
-        "perform (e.g., creating Discord channels in UI) or offers no clear recommendation, "
-        "return `escalate_human` with a concise Korean `summary` and `question`.\n\n"
+        "perform or offers no clear recommendation, return `escalate_human` with a concise "
+        "Korean `summary` and `question`.\n"
+        f"{policy_block}\n"
         "Return EXACTLY one decision item per candidate `workspace_id`.\n\n"
         f"Candidates JSON:\n{candidates_json}\n"
     )
@@ -666,7 +634,6 @@ def _record_decider_audit(
     reason: str,
     outcome: str,
     pr_number: str | None = None,
-    tracker_id: int | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> None:
     entry: dict[str, Any] = {
@@ -680,8 +647,6 @@ def _record_decider_audit(
     }
     if pr_number:
         entry["pr"] = pr_number
-    if tracker_id is not None:
-        entry["tracker_id"] = tracker_id
     if extra:
         entry.update(extra)
     store.record_audit_entry(
@@ -717,9 +682,7 @@ def _escalate_with_sticky_and_notify(
         workspace_id=candidate.workspace_id,
         label=candidate.label,
         cwd=candidate.cwd,
-        ticket=candidate.ticket,
         pr_number=candidate.pr_number,
-        tracker_id=candidate.tracker_id,
         recommendation=recommended_option or question,
         detail=question,
         dedupe_key=dedupe_key,
@@ -742,7 +705,6 @@ def _escalate_with_sticky_and_notify(
             summary=summary,
             question=question or summary,
             pr_number=candidate.pr_number,
-            ticket=candidate.ticket,
             env=env,
         )
         notify_status = str(res.get("status") or ("sent" if res.get("ok") else "error"))
@@ -756,7 +718,6 @@ def _escalate_with_sticky_and_notify(
         reason=reason[:160],
         outcome="escalated",
         pr_number=candidate.pr_number,
-        tracker_id=candidate.tracker_id,
         extra={"decision_id": rec.id, "notify": notify_status},
     )
     return rec.id, notify_status
@@ -773,6 +734,8 @@ def run_auto_decide_cycle(
     launcher_override: str | None = None,
     model_override: str | None = None,
     self_workspace_id: str | None = None,
+    policy_file: str | Path | None = None,
+    custom_policy: str | None = None,
     llm_runner: Callable[..., dict[str, Any]] | None = None,
     ay_runner: Callable[..., dict[str, Any]] | None = None,
     notify_fn: Callable[..., dict[str, Any]] = notify_hermes,
@@ -874,13 +837,8 @@ def run_auto_decide_cycle(
                     binding_key=bkey,
                     label=space.label,
                     cwd=pane.cwd,
-                    ticket=space.ticket_key,
                     pr_number=(binding.pr_number if binding else None)
                     or extract_pr_hint(space.label, pane.cwd),
-                    tracker_id=(
-                        (space.work_item_ids[0] if space.work_item_ids else None)
-                        or (binding.tracker_id if binding else None)
-                    ),
                     dedupe_hash="cb",
                     notify_fn=notify_fn,
                     env=env,
@@ -930,9 +888,6 @@ def run_auto_decide_cycle(
             continue
 
         pr_num = (binding.pr_number if binding else None) or extract_pr_hint(space.label, pane.cwd)
-        tracker_id = (space.work_item_ids[0] if space.work_item_ids else None) or (
-            binding.tracker_id if binding else None
-        )
         candidates.append(
             DecideCandidate(
                 workspace_id=space.workspace_id,
@@ -940,9 +895,7 @@ def run_auto_decide_cycle(
                 label=space.label,
                 pane_id=pane.pane_id,
                 cwd=pane.cwd,
-                ticket=space.ticket_key,
                 pr_number=pr_num,
-                tracker_id=tracker_id,
                 attention=space.attention,
                 agent_kind=pane.agent_kind,
                 revision=pane.revision,
@@ -996,7 +949,12 @@ def run_auto_decide_cycle(
     )
     _prune_old_batches(batches_dir)
 
-    prompt = build_decider_prompt(candidates)
+    if custom_policy is not None:
+        resolved_policy: str | None = custom_policy.strip() or None
+    else:
+        resolved_policy, _ = load_custom_decider_policy(env, explicit_path=policy_file)
+
+    prompt = build_decider_prompt(candidates, custom_policy=resolved_policy)
     if ay_runner is not None:
         raw_envelope = ay_runner(
             prompt=prompt,
@@ -1078,7 +1036,6 @@ def run_auto_decide_cycle(
                 reason=enforced["reason"][:160],
                 outcome="wait_external",
                 pr_number=candidate.pr_number,
-                tracker_id=candidate.tracker_id,
             )
             results.append(
                 _to_action_record(
@@ -1149,7 +1106,6 @@ def run_auto_decide_cycle(
                 reason=recheck_error or "pre_dispatch_abort",
                 outcome="aborted",
                 pr_number=candidate.pr_number,
-                tracker_id=candidate.tracker_id,
             )
             results.append(
                 _to_action_record(
@@ -1175,7 +1131,6 @@ def run_auto_decide_cycle(
                     reason=exc.message[:160],
                     outcome="error",
                     pr_number=candidate.pr_number,
-                    tracker_id=candidate.tracker_id,
                 )
                 results.append(
                     _to_action_record(
@@ -1198,7 +1153,6 @@ def run_auto_decide_cycle(
                 reason=enforced["reason"][:160],
                 outcome="closed",
                 pr_number=candidate.pr_number,
-                tracker_id=candidate.tracker_id,
             )
             results.append(
                 _to_action_record(
@@ -1229,9 +1183,7 @@ def run_auto_decide_cycle(
                 binding_key=candidate.binding_key,
                 label=candidate.label,
                 cwd=candidate.cwd,
-                ticket=candidate.ticket,
                 pr_number=candidate.pr_number,
-                tracker_id=candidate.tracker_id,
                 dedupe_hash=candidate.content_hash[:8],
                 notify_fn=notify_fn,
                 env=env,
@@ -1274,7 +1226,6 @@ def run_auto_decide_cycle(
                 reason=exc.message[:160],
                 outcome="send_error",
                 pr_number=candidate.pr_number,
-                tracker_id=candidate.tracker_id,
             )
             results.append(
                 _to_action_record(
@@ -1335,9 +1286,7 @@ def _trip_circuit_breaker_and_escalate(
     binding_key: str,
     label: str,
     cwd: str,
-    ticket: str | None,
     pr_number: str | None,
-    tracker_id: int | None,
     dedupe_hash: str,
     notify_fn: Callable[..., dict[str, Any]],
     env: Mapping[str, str],
@@ -1350,9 +1299,7 @@ def _trip_circuit_breaker_and_escalate(
         label=label,
         pane_id="",
         cwd=cwd,
-        ticket=ticket,
         pr_number=pr_number,
-        tracker_id=tracker_id,
         attention="done",
         agent_kind="agy",
         revision=0,
@@ -1397,7 +1344,6 @@ def _record_cb_step(
         action=mapped_action,
         reason=f"{action}:{reason[:120]}",
         outcome="sent",
-        tracker_id=str(candidate.tracker_id) if candidate.tracker_id is not None else None,
         pr_number=candidate.pr_number,
         policy="auto-decider-a",
         is_pr_sync=False,

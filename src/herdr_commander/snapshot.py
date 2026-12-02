@@ -26,7 +26,6 @@ from .models import (
     WorkspaceTabInfo,
 )
 
-TICKET_PATTERN = re.compile(r"\b(CBRD-\d+)\b", re.IGNORECASE)
 _DECORATED_PREFIX = re.compile(r"^\d+\s+[▶!✓○?—]\s+")
 _DECORATED_SUFFIX = re.compile(r"\s+\[t\d+\]$")
 
@@ -91,17 +90,6 @@ _VALID_RAW_STATUSES = frozenset({"working", "blocked", "done", "idle", "unknown"
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences from terminal text."""
     return _ANSI_ESCAPE_RE.sub("", text)
-
-
-def extract_ticket_key(*candidates: str | None) -> str | None:
-    """Extract the first CBRD-NNNNN ticket token from candidate strings."""
-    for candidate in candidates:
-        if not candidate:
-            continue
-        match = TICKET_PATTERN.search(candidate)
-        if match:
-            return match.group(1).upper()
-    return None
 
 
 def _normalize_status(value: Any) -> str:
@@ -342,8 +330,6 @@ def parse_snapshot(
         deleted_hint = "(deleted)" in label.lower() or (
             primary_pane is not None and bool(primary_pane.cwd) and not primary_pane.cwd_exists
         )
-        cwd_name = Path(primary_pane.cwd).name if primary_pane and primary_pane.cwd else None
-        ticket_key = extract_ticket_key(label, cwd_name)
         attention = _compute_attention(primary_pane, deleted_hint)
 
         result.append(
@@ -359,8 +345,6 @@ def parse_snapshot(
                 primary_pane=primary_pane,
                 sub_tabs=sub_tabs,
                 attention=attention,
-                ticket_key=ticket_key,
-                work_item_ids=(),
                 tabs=tab_summaries,
             )
         )
@@ -565,65 +549,13 @@ def has_non_empty_prompt_buffer(
     return False, ""
 
 
-def correlate_work_tracker(
-    spaces: Sequence[SpaceSnapshot],
-    items: Sequence[dict[str, Any]],
-    *,
-    home_dir: str | None = None,
-) -> list[SpaceSnapshot]:
-    """Attach matching work-tracker item IDs to each SpaceSnapshot."""
-    if not items:
-        return list(spaces)
-    normalized_home = os.path.normpath(os.path.abspath(home_dir or str(Path.home())))
-
-    updated: list[SpaceSnapshot] = []
-    for space in spaces:
-        pane_cwd = (
-            os.path.normpath(os.path.abspath(space.primary_pane.cwd))
-            if space.primary_pane and space.primary_pane.cwd
-            else None
-        )
-        matched_ids: list[int] = []
-        for item in items:
-            item_id = item.get("id")
-            if not isinstance(item_id, int):
-                continue
-            item_workdir = item.get("workdir")
-            norm_workdir = (
-                os.path.normpath(os.path.abspath(item_workdir))
-                if isinstance(item_workdir, str) and item_workdir
-                else None
-            )
-            item_ticket = extract_ticket_key(
-                item.get("title") if isinstance(item.get("title"), str) else None,
-                Path(norm_workdir).name if norm_workdir else None,
-            )
-
-            cwd_match = (
-                pane_cwd is not None
-                and norm_workdir is not None
-                and pane_cwd == norm_workdir
-                and not (pane_cwd == normalized_home and space.ticket_key != item_ticket)
-            )
-            ticket_match = (
-                space.ticket_key is not None
-                and item_ticket is not None
-                and space.ticket_key == item_ticket
-            )
-            if cwd_match or ticket_match:
-                matched_ids.append(item_id)
-
-        updated.append(replace(space, work_item_ids=tuple(matched_ids)))
-    return updated
-
-
 def resolve_target(spaces: Sequence[SpaceSnapshot], selector: str) -> SpaceSnapshot:
-    """Resolve a workspace selector by ID, exact label, case-insensitive label, or ticket key."""
+    """Resolve a workspace selector by ID, exact label, or case-insensitive label."""
     if not selector:
         raise CliError(
             "INVALID_TARGET",
             "Workspace selector cannot be empty.",
-            "Pass a workspace ID (e.g. w1), workspace label, or ticket key (e.g. CBRD-10001).",
+            "Pass a workspace ID (e.g. w1) or workspace label.",
         )
 
     by_id = [s for s in spaces if s.workspace_id == selector]
@@ -651,18 +583,6 @@ def resolve_target(spaces: Sequence[SpaceSnapshot], selector: str) -> SpaceSnaps
             f"Multiple workspaces match label {selector!r} (case-insensitive).",
             "Pass an exact workspace ID instead.",
             details={"candidates": [s.workspace_id for s in by_ci_label]},
-        )
-
-    ticket = selector.upper()
-    by_ticket = [s for s in spaces if s.ticket_key == ticket]
-    if len(by_ticket) == 1:
-        return by_ticket[0]
-    if len(by_ticket) > 1:
-        raise CliError(
-            "SPACE_AMBIGUOUS",
-            f"Multiple workspaces match ticket {ticket}.",
-            "Pass an exact workspace ID or full workspace label.",
-            details={"candidates": [s.workspace_id for s in by_ticket]},
         )
 
     raise CliError(
@@ -1167,7 +1087,6 @@ _PRIMARY_EXACT_REASONS = frozenset(
         "cwd_exact",
         "foreground_cwd_exact",
         "cwd_basename_exact",
-        "ticket_exact",
         "pr_label_match",
         "pr_cwd_match",
         "pr_agent_name_match",
@@ -1270,7 +1189,6 @@ def find_matching_spaces(
     name: str | None = None,
     label: str | None = None,
     cwd: str | None = None,
-    ticket: str | None = None,
     pr_number: str | None = None,
     include_self: bool = False,
     include_deleted: bool = False,
@@ -1278,23 +1196,21 @@ def find_matching_spaces(
     home_dir: str | None = None,
     realpath_fn: Callable[[str], str] = os.path.realpath,
 ) -> FindResult:
-    """Find existing Herdr workspaces matching name, label, cwd/pwd, ticket, or PR."""
+    """Find existing Herdr workspaces matching name, label, cwd/pwd, or PR."""
     clean_query = _clean_opt(query)
     clean_name = _clean_opt(name)
     clean_label = _clean_opt(label)
     clean_cwd = _clean_opt(cwd)
-    clean_ticket = _clean_opt(ticket)
     clean_pr = _clean_opt(pr_number)
 
-    if not any((clean_query, clean_name, clean_label, clean_cwd, clean_ticket, clean_pr)):
+    if not any((clean_query, clean_name, clean_label, clean_cwd, clean_pr)):
         raise CliError(
             "MISSING_QUERY",
-            "Specify a query or at least one of --name, --label, --cwd/--pwd, --ticket, or --pr.",
+            "Specify a query or at least one of --name, --label, --cwd/--pwd, or --pr.",
             "Example: `hcmd find --label my-repo --cwd ~/gh/my-repo --json`.",
             exit_code=EXIT_USAGE,
         )
 
-    norm_ticket = clean_ticket.upper() if clean_ticket else None
     norm_pr = clean_pr.lstrip("#") if clean_pr else None
     if norm_pr is not None and not norm_pr.isdigit():
         raise CliError(
@@ -1346,9 +1262,6 @@ def find_matching_spaces(
                 add_reason("label_ci_exact")
             elif len(clean_label) >= 2 and clean_label.lower() in space.label.lower():
                 add_reason("label_contains")
-            label_ticket = extract_ticket_key(clean_label)
-            if label_ticket is not None and space.ticket_key == label_ticket:
-                add_reason("ticket_exact")
 
         for term in (clean_name, clean_query):
             if term is None:
@@ -1371,9 +1284,6 @@ def find_matching_spaces(
                 add_reason("cwd_basename_exact")
                 if pane:
                     add_pane(pane.pane_id)
-            term_ticket = extract_ticket_key(term)
-            if term_ticket is not None and space.ticket_key == term_ticket:
-                add_reason("ticket_exact")
             if len(term) >= 2:
                 if (
                     "label_exact" not in reasons
@@ -1432,14 +1342,6 @@ def find_matching_spaces(
                     add_reason("sub_pane_cwd_exact")
                     add_pane(sp.pane_id)
 
-        if norm_ticket is not None:
-            if space.ticket_key == norm_ticket:
-                add_reason("ticket_exact")
-            elif norm_ticket.lower() in space.label.lower() or (
-                pane is not None and norm_ticket.lower() in pane.cwd.lower()
-            ):
-                add_reason("ticket_contains")
-
         if norm_pr is not None:
             if _matches_pr_token(space.label, norm_pr):
                 add_reason("pr_label_match")
@@ -1474,7 +1376,6 @@ def find_matching_spaces(
             0 if m.match_strength == "exact" else 1,
             0 if is_primary_exact_match(m) else 1,
             0 if "label_exact" in m.match_reasons else 1,
-            0 if (norm_ticket is not None and m.space.label.upper() == norm_ticket) else 1,
             -len(m.match_reasons),
             m.space.number,
             m.space.workspace_id,
@@ -1487,7 +1388,6 @@ def find_matching_spaces(
             name=clean_name,
             label=clean_label,
             cwd=norm_cwd,
-            ticket=norm_ticket,
             pr_number=norm_pr,
             include_self=include_self,
             include_deleted=include_deleted,

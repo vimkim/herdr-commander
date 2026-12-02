@@ -20,7 +20,7 @@
   </picture>
 </p>
 
-`hcmd`는 Herdr Unix 소켓(`HerdrSocketClient`)에 연결한 뒤 각 Space의 첫 번째 탭을 `t1`이나 `number == 1`로 가정하지 않고 레이아웃 순서의 `tabs[0]`과 `panes[0]`으로 해석합니다. 작업을 띄우거나 프롬프트를 보내기 전에 `snapshot.py`가 Claude와 Antigravity 감지 버퍼에서 `busy_bg` 상태를 확인하고, `orchestrate.py`가 4계층 생성 제한과 `work-tracker` 연동을 처리합니다. 별도 진입점인 `hcmd-auto`는 `auto.db` 설정을 바꾸고 사용자 단위 `systemd` 감시 데몬을 켜고 끕니다.
+`hcmd`는 Herdr Unix 소켓(`HerdrSocketClient`)에 연결한 뒤 각 Space의 첫 번째 탭을 `t1`이나 `number == 1`로 가정하지 않고 레이아웃 순서의 `tabs[0]`과 `panes[0]`으로 해석합니다. 작업을 띄우거나 프롬프트를 보내기 전에 `snapshot.py`가 Claude와 Antigravity 감지 버퍼에서 `busy_bg` 상태를 확인하고, `orchestrate.py`가 4계층 생성 제한과 사전 중복 검사를 처리합니다. 별도 진입점인 `hcmd-auto`는 `auto.db` 설정을 바꾸고 사용자 단위 `systemd` 감시 데몬을 켜고 끕니다.
 
 ## 빠른 시작
 
@@ -75,7 +75,7 @@ hcmd-auto down   # 별칭: hcmd-auto off
 | `hcmd auto pause <ws>` / `resume <ws>` | | 특정 Space만 일시정지하거나 재개하면서 circuit-breaker 카운터 초기화 |
 | `hcmd auto decision list` / `resolve <id>` | | WAL SQLite에 남아 있는 사람 확인 대기 항목 조회 및 해결 처리 |
 
-10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`ay --print`, `claude -p`, `ai-round -p`, `codex exec`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다.
+10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`ay --print`, `claude -p`, `ai-round -p`, `codex exec`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다. 저장소 코드를 수정하지 않고 개인·프로젝트별 추가 판단 기준을 넣으려면 `~/.config/herdr-commander/decider-policy.md` 파일을 두거나(`HCMD_DECIDER_POLICY_FILE` 환경 변수 또는 `hcmd-auto decide --policy-file` 지원), 다만 추가 정책으로도 PR 머지·`/close-gate` 하드 스톱은 우회할 수 없습니다.
 
 새 호스트에서 `systemd --user` 서비스 유닛을 처음 등록할 때는 아래 순서를 한 번 실행합니다.
 
@@ -94,10 +94,10 @@ hcmd-auto on
 
 ```bash
 hcmd digest --since-last --compact --json
-hcmd status --workers-only --verify-busy --with-tracker --json
-hcmd find --ticket CBRD-10002 --verify-busy --json
-hcmd ensure --ticket CBRD-10002 --on-existing fail --launcher ai-agent --json
-hcmd send w1 --kickoff --tracker "#1124" --prompt "Objective: run unit tests." --json
+hcmd status --workers-only --verify-busy --json
+hcmd find --label my-project --cwd ~/gh/my-project --verify-busy --json
+hcmd ensure --cwd ~/gh/my-project --label my-project --on-existing fail --launcher ai-agent --json
+hcmd send w1 --kickoff --context "Repo: my-project" --prompt "Objective: run unit tests." --json
 hcmd peek w1 --lines 60
 hcmd self-context --rotate-ctx 20 --rotate-tokens 60k --json
 hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
@@ -133,11 +133,11 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 | --- | --- |
 | [`src/herdr_commander/models.py`](./src/herdr_commander/models.py) | 도메인 데이터클래스, attention 정렬 순서, 종료 코드, `CliError` |
 | [`src/herdr_commander/config.py`](./src/herdr_commander/config.py) | TOML 설정 로더(`~/.config/herdr-commander/config.toml`) 및 `-p`/스크립트 모드 LLM 런처 레지스트리 |
-| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix 소켓 RPC/이벤트 클라이언트 및 `herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, 스크립트 모드 LLM 런처, `hermes-notify` 어댑터 |
+| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix 소켓 RPC/이벤트 클라이언트 및 `herdr`, `herdr-next-to-current`, `ai-agent`, 스크립트 모드 LLM 런처, `hermes-notify` 어댑터, 신뢰 설정·정책 로더 |
 | [`src/herdr_commander/auto_store.py`](./src/herdr_commander/auto_store.py) | WAL 모드 SQLite 저장소(`auto.db`), 재부팅 후 키 재결합, 쿨다운, sticky decision, 감사 로그, circuit breaker |
-| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-토큰 사전 필터, 1-shot 스크립트 모드 LLM 판단기, Python 하드 스톱(`cubrid pr merge`, `/close-gate`), 에스컬레이션 처리 |
+| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-토큰 사전 필터, 1-shot 스크립트 모드 LLM 판단기, Python 하드 스톱(PR 머지, `/close-gate`), 에스컬레이션 처리 |
 | [`src/herdr_commander/auto_daemon.py`](./src/herdr_commander/auto_daemon.py) | `systemd --user` 서비스 제어, 소켓 이벤트 감시 루프, 10분 리포트 생성기, 셸 대시보드, doctor 점검 |
-| [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | 스냅샷 파싱, `tabs[0]`/`panes[0]` 해석, 계층 권한 검사, `busy_bg` 판별, `work-tracker` 매칭 |
+| [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | 스냅샷 파싱, `tabs[0]`/`panes[0]` 해석, 계층 권한 검사, `busy_bg` 판별, 워크스페이스 매칭 |
 | [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | `ensure`, `send`, `wait`, `tab`, `pane`, `rotate` 순수 계획 및 실행 |
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | 출력 모드 판별 및 `human`, `plain`, `json` 포매터 |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` 및 `hcmd-auto` CLI 진입점 |

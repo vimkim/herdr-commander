@@ -58,8 +58,6 @@ STATUS_FIELDS: tuple[str, ...] = (
     "primary_tab_id",
     "pane_id",
     "sub_tabs",
-    "ticket_key",
-    "work_item_ids",
     "cwd",
     "focused",
     "is_self",
@@ -72,7 +70,6 @@ DEFAULT_PLAIN_FIELDS: tuple[str, ...] = (
     "attention",
     "agent_kind",
     "sub_tabs",
-    "ticket_key",
     "label",
     "cwd",
 )
@@ -202,8 +199,6 @@ def _extract_field(space: SpaceSnapshot, field: str) -> str:
         "primary_tab_id": space.primary_tab_id or "-",
         "pane_id": pane.pane_id if pane else "-",
         "sub_tabs": _sub_tab_badge(space),
-        "ticket_key": space.ticket_key or "-",
-        "work_item_ids": ",".join(str(i) for i in space.work_item_ids) or "-",
         "cwd": pane.cwd if pane and pane.cwd else "-",
         "focused": "true" if space.focused else "false",
         "is_self": "true" if space.is_self else "false",
@@ -291,17 +286,15 @@ def format_status(
         return "No matching Herdr workspaces."
 
     lines: list[str] = []
-    has_tracker = any(space.work_item_ids for space in spaces)
     header_parts = [
         f"{'#':>2}",
         f"{'WS':<5}",
         f"{'ATTN':<8}",
         f"{'AGENT':<9}",
         f"{'SUBTABS':<14}",
+        f"{'WORKSPACE':<24}",
+        "CWD",
     ]
-    if has_tracker:
-        header_parts.append(f"{'TRACKER':<10}")
-    header_parts.extend([f"{'WORKSPACE':<24}", "CWD"])
     header = "  ".join(header_parts)
     lines.append(f"{_ANSI_DIM}{header}{_ANSI_RESET}" if mode.color else header)
 
@@ -319,11 +312,9 @@ def format_status(
             attn_text,
             f"{agent_str:<9}",
             f"{_sub_tab_badge(space):<14}",
+            f"{label_str:<24}",
+            cwd_str,
         ]
-        if has_tracker:
-            wt = ",".join(f"#{i}" for i in space.work_item_ids) if space.work_item_ids else "-"
-            row_parts.append(f"{wt:<10}")
-        row_parts.extend([f"{label_str:<24}", cwd_str])
         lines.append("  ".join(row_parts))
 
         if include_tabs and len(space.tabs) > 1:
@@ -378,7 +369,6 @@ def format_find(
         f"Found {len(result.matches)} existing workspace(s) "
         f"(recommendation: {result.recommendation}):"
     ]
-    has_tracker = any(match.space.work_item_ids for match in result.matches)
     header_parts = [
         f"{'WS':<5}",
         f"{'MATCH':<7}",
@@ -386,10 +376,10 @@ def format_find(
         f"{'AGENT':<9}",
         f"{'TAB':<7}",
         f"{'PANE':<7}",
+        f"{'LABEL':<22}",
+        f"{'CWD':<28}",
+        "REASONS",
     ]
-    if has_tracker:
-        header_parts.append(f"{'TRACKER':<10}")
-    header_parts.extend([f"{'LABEL':<22}", f"{'CWD':<28}", "REASONS"])
     header = "  ".join(header_parts)
     lines.append(f"{_ANSI_DIM}{header}{_ANSI_RESET}" if mode.color else header)
 
@@ -409,11 +399,10 @@ def format_find(
             f"{agent_str:<9}",
             f"{space.primary_tab_id or '-':<7}",
             f"{pane.pane_id if pane else '-':<7}",
+            f"{label_str:<22}",
+            f"{cwd_str:<28}",
+            ",".join(match.match_reasons),
         ]
-        if has_tracker:
-            wt = ",".join(f"#{i}" for i in space.work_item_ids) if space.work_item_ids else "-"
-            row_parts.append(f"{wt:<10}")
-        row_parts.extend([f"{label_str:<22}", f"{cwd_str:<28}", ",".join(match.match_reasons)])
         lines.append("  ".join(row_parts))
 
     lines.append("")
@@ -473,8 +462,6 @@ def format_digest(
                 space.attention,
                 pane.agent_kind or "shell" if pane else "-",
                 _sub_tab_badge(space),
-                space.ticket_key or "-",
-                ",".join(str(i) for i in space.work_item_ids) or "-",
                 space.label,
                 str(len(entry.peeks)),
             ]
@@ -526,13 +513,12 @@ def format_digest(
         if pane and pane.effective_status == "busy_bg":
             agent_str = f"{agent_str}(bg)"
         attn_text = _colorize(f"{space.attention:<8}", space.attention, mode)
-        tracker_str = ",".join(f"#{i}" for i in space.work_item_ids) if space.work_item_ids else "-"
         cwd_str = _shorten_path(pane.cwd) if pane else "-"
         reason_suffix = f"  [{entry.change_reason}]" if entry.change_reason else ""
         lines.append("")
         lines.append(
             f"{space.workspace_id:<5}  {attn_text}  {agent_str:<9}  "
-            f"{_sub_tab_badge(space):<14}  {tracker_str:<10}  {space.label:<24}  {cwd_str}"
+            f"{_sub_tab_badge(space):<14}  {space.label:<24}  {cwd_str}"
             f"{reason_suffix}"
         )
         for peek in entry.peeks:
@@ -1082,7 +1068,7 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
     lines.append(f"Open decisions ({len(result.open_decisions)}):")
     if result.open_decisions:
         for dec in result.open_decisions:
-            loc = dec.label or dec.workspace_id or dec.ticket or "-"
+            loc = dec.label or dec.workspace_id or "-"
             lines.append(f"  #{dec.id} [{dec.category}] ({loc}) {dec.summary}")
     else:
         lines.append("  (none)")
@@ -1292,7 +1278,7 @@ def format_auto_decision(
                     d.status,
                     d.category,
                     d.workspace_id or "-",
-                    d.label or d.ticket or d.pr_number or "-",
+                    d.label or d.pr_number or "-",
                     d.summary,
                 )
             )
@@ -1302,7 +1288,7 @@ def format_auto_decision(
         return "No matching open decisions updated."
     lines = [f"Decision(s) {action} ({len(decisions)}):"]
     for d in decisions:
-        loc = d.workspace_id or d.label or d.ticket or "-"
+        loc = d.workspace_id or d.label or "-"
         note = f" ({d.resolution_note})" if d.resolution_note else ""
         lines.append(f"  #{d.id} [{d.status}/{d.category}] ({loc}) {d.summary}{note}")
     return "\n".join(lines)
@@ -1325,7 +1311,7 @@ def format_auto_decision_list(decisions: Sequence[DecisionRecord], mode: OutputM
                     d.status,
                     d.category,
                     d.workspace_id or "-",
-                    d.pr_number or d.ticket or d.label or "-",
+                    d.pr_number or d.label or "-",
                     d.summary,
                 )
             )
@@ -1335,7 +1321,7 @@ def format_auto_decision_list(decisions: Sequence[DecisionRecord], mode: OutputM
         return "Pending Decisions (0): none."
     lines = [f"Pending Decisions ({len(decisions)}):"]
     for d in decisions:
-        loc_parts = [p for p in (d.workspace_id, d.label, d.ticket) if p]
+        loc_parts = [p for p in (d.workspace_id, d.label) if p]
         if d.pr_number:
             loc_parts.append(f"PR#{d.pr_number}")
         loc = " / ".join(loc_parts) if loc_parts else "-"
@@ -1361,7 +1347,7 @@ def format_auto_report(result: AutoReportResult, mode: OutputMode) -> str:
                         str(d.id),
                         d.category,
                         d.workspace_id or "-",
-                        d.label or d.ticket or "-",
+                        d.label or "-",
                         d.summary,
                     )
                 )
@@ -1374,7 +1360,7 @@ def format_auto_report(result: AutoReportResult, mode: OutputMode) -> str:
                         sp.workspace_id or "-",
                         sp.attention or "unknown",
                         sp.label or "-",
-                        sp.ticket or sp.pr_number or "-",
+                        sp.pr_number or "-",
                         "subtabs_blocked" if sp.subtabs_blocked else "-",
                     )
                 )
@@ -1409,7 +1395,7 @@ def format_auto_report(result: AutoReportResult, mode: OutputMode) -> str:
     ]
     if result.open_decisions:
         for d in result.open_decisions:
-            loc_parts = [p for p in (d.workspace_id, d.label, d.ticket) if p]
+            loc_parts = [p for p in (d.workspace_id, d.label) if p]
             if d.pr_number:
                 loc_parts.append(f"PR#{d.pr_number}")
             loc = " / ".join(loc_parts) if loc_parts else "-"
@@ -1428,8 +1414,6 @@ def format_auto_report(result: AutoReportResult, mode: OutputMode) -> str:
     if live_spaces:
         for sp in live_spaces:
             tags: list[str] = []
-            if sp.ticket:
-                tags.append(sp.ticket)
             if sp.pr_number:
                 tags.append(f"PR#{sp.pr_number}")
             if sp.subtabs_working:

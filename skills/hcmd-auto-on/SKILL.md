@@ -1,6 +1,6 @@
 ---
 name: hcmd-auto-on
-description: Turn ON persistent background hcmd-auto monitoring and 10-minute 1-shot LLM auto-decider (`hcmd auto on` / `hcmd-auto on`), configured via registered script-mode launchers in `~/.config/herdr-commander/config.toml`, with 0-token pre-filters, hard stops, and `hermes-notify` alerts. Stays ON across sessions until `hcmd auto down` (`/hcmd-auto-off`). Pair with `/hcmd-auto-serve` when you also want a live 10-minute screen-printing monitor session.
+description: Turn ON persistent background hcmd-auto monitoring and 10-minute 1-shot LLM auto-decider (`hcmd auto on` / `hcmd-auto on`), configured via registered script-mode launchers in `~/.config/herdr-commander/config.toml`, with 0-token pre-filters, PR merge and `/close-gate` hard stops, and `hermes-notify` alerts. Stays ON across sessions until `hcmd auto down` (`/hcmd-auto-off`). Pair with `/hcmd-auto-serve` when you also want a live 10-minute screen-printing monitor session.
 ---
 
 # Herdr Auto ON (`hcmd-auto-on`)
@@ -38,15 +38,15 @@ Activate only when the user explicitly requests turning persistent autonomous mo
   - **5-minute (`300s`) User Input Cooldown & Prompt Buffer Guard**: skips Spaces with unsent draft text (`❯ ...` / `> ...`) or recent manual user focus/input within `--cooldown 300` seconds.
   - **Content-Hash Dedupe**: normalizes the trailing ~40 pane lines (stripping ANSI/statuslines) and skips unchanged hashes (`0` LLM tokens when 0 candidates qualify).
 - **A-Option Policy + Deterministic Python Hard Stops**:
-  - **Hard Stop 1 — `cubrid pr merge`**: NEVER autonomously approve or send `gh pr merge`, `/cubrid-pr-merge`, or PR merge approvals (`escalate_merge`, enforced deterministically in Python).
+  - **Hard Stop 1 — PR merge**: NEVER autonomously approve or send `gh pr merge` or PR merge approvals (`escalate_merge`, enforced deterministically in Python).
   - **Hard Stop 2 — `/close-gate` before workspace close**: NEVER close a workspace unless `/close-gate` passed with zero `HOLD` items (`request_close_gate` -> `/close-gate` first; `close_workspace` only after verified pass).
-  - **All other clear recommendations**: `accept_recommended` (PR body updates, ready-for-review, reviewers, JIRA updates, tests, local edits), re-verifying live pane state and circuit breaker immediately before dispatch.
-  - **Standing Always-Accept (`develop` sync, `cubrid-pr-flow start`, default TC reviewer)**: ALWAYS return `accept_recommended` (even when multiple A/B/C sync options are listed) for `origin/develop` `rebase` + `git push --force-with-lease` (Draft/unapproved PRs) or `develop` merge (human-reviewed PRs), `tc/pr-<N>` sync with latest `develop`, `cubrid-pr-flow start --pr <N> --ticket <KEY>` (or `/run all` / `/run rerun` after sync), and assigning `hornetmj` as the default reviewer on changed `tc/pr-<N>` PRs (check live `reviews`/`reviewRequests` first and **never** re-request review from any reviewer — including `hornetmj` — on any CUBRID engine or TC PR whose latest non-`COMMENTED` review is already `APPROVED`, even after follow-up edits/syncs move `headRefOid`; only re-request on explicit user instruction or after `CHANGES_REQUESTED`/`DISMISSED`).
+  - **All other clear recommendations**: `accept_recommended` (tests, local fixes, PR descriptions, branch syncs, feature-branch commits/pushes), re-verifying live pane state and circuit breaker immediately before dispatch.
+  - **Optional Local Policy File**: Place host- or project-specific standing instructions in `~/.config/herdr-commander/decider-policy.md` (or set `HCMD_DECIDER_POLICY_FILE`, or pass `--policy-file` to `hcmd-auto decide`). Custom rules are appended to the 1-shot decider prompt and cannot override Hard Stop 1 or Hard Stop 2.
 - **Push Alerts (`hermes-notify`)**:
-  - `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist a sticky decision in `auto.db`, pause that Space only, and best-effort enqueue a Discord alert via `hermes-notify enqueue --flush --json`.
+  - `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist a sticky decision in `auto.db`, pause that Space only, and best-effort enqueue an alert via `hermes-notify enqueue --flush --json`.
 - **Control Commands**:
-  - `hcmd-auto decide --dry-run [--launcher <name>] [--workspace <ws>] --json` (read-only preview of pre-filters, LLM decisions, and hard stops)
-  - `hcmd-auto decide [--launcher <name>] [--workspace <ws>] --json` (run one immediate 1-shot decider pass)
+  - `hcmd-auto decide --dry-run [--launcher <name>] [--workspace <ws>] [--policy-file <path>] --json` (read-only preview of pre-filters, LLM decisions, and hard stops)
+  - `hcmd-auto decide [--launcher <name>] [--workspace <ws>] [--policy-file <path>] --json` (run one immediate 1-shot decider pass)
   - `hcmd-auto config show --json` / `hcmd-auto config init` (inspect or initialize registered script-mode LLM launchers in `~/.config/herdr-commander/config.toml`)
   - `hcmd-auto pause <ws>` / `hcmd-auto resume <ws>` (pause or resume a single Space and reset its breaker)
   - `hcmd-auto down --watch-only --json` (or `off --watch-only --json`: turn off LLM auto-decide while keeping 0-token watcher/reporter running)

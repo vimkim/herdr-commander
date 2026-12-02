@@ -119,26 +119,22 @@ class OrchestrateTests(unittest.TestCase):
         raw = load_fixture()
         spaces = parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
 
-        # Reuse running ay (agy) on CBRD-10001.
+        # Reuse running ay (agy) on api-server.
         plan_reuse = plan_ensure(
             spaces,
-            label=None,
+            label="api-server",
             cwd=None,
-            ticket="CBRD-10001",
-            pr_number=None,
             launcher_name="ay",
         )
         self.assertEqual(plan_reuse.workspace_action, "reuse")
         self.assertEqual(plan_reuse.agent_action, "reuse")
         self.assertEqual(plan_reuse.existing_workspace_id, "w1")
 
-        # Launch ay into existing empty shell workspace CBRD-10002.
+        # Launch ay into existing empty shell workspace cli-tools.
         plan_launch = plan_ensure(
             spaces,
-            label=None,
+            label="cli-tools",
             cwd=None,
-            ticket="cbrd-10002",
-            pr_number=None,
             launcher_name="ay",
         )
         self.assertEqual(plan_launch.workspace_action, "reuse")
@@ -149,26 +145,22 @@ class OrchestrateTests(unittest.TestCase):
         with self.assertRaises(CliError) as ctx:
             plan_ensure(
                 spaces,
-                label=None,
+                label="worker-docs",
                 cwd=None,
-                ticket="CBRD-10003",
-                pr_number=None,
                 launcher_name="codex",
             )
         self.assertEqual(ctx.exception.code, "OCCUPIED_BY_OTHER_AGENT")
 
-        # New ticket plan.
+        # New workspace plan.
         plan_new = plan_ensure(
             spaces,
-            label=None,
+            label="new-feature",
             cwd=None,
-            ticket="CBRD-10004",
-            pr_number=None,
             launcher_name="ai-best",
         )
-        self.assertEqual(plan_new.workspace_action, "create_cubrid_ticket")
+        self.assertEqual(plan_new.workspace_action, "create_cwd")
         self.assertEqual(plan_new.agent_action, "launch")
-        self.assertEqual(plan_new.label, "CBRD-10004")
+        self.assertEqual(plan_new.label, "new-feature")
 
     def test_execute_ensure_launches_and_waits_until_ready(self) -> None:
         snap0 = load_fixture()
@@ -181,9 +173,9 @@ class OrchestrateTests(unittest.TestCase):
             {
                 "agent": "agy",
                 "agent_status": "idle",
-                "cwd": "/home/user/gh/cb/CBRD-10002",
+                "cwd": "/home/user/gh/cli-tools",
                 "interactive_ready": True,
-                "name": "cb-10002",
+                "name": "cli-tools",
                 "pane_id": "w5:p1",
                 "revision": 505,
                 "tab_id": "w5:t1",
@@ -194,10 +186,8 @@ class OrchestrateTests(unittest.TestCase):
         spaces0 = parse_snapshot(snap0, path_exists=lambda _p: True)
         plan = plan_ensure(
             spaces0,
-            label=None,
+            label="cli-tools",
             cwd=None,
-            ticket="CBRD-10002",
-            pr_number=None,
             launcher_name="ay",
         )
         ran: list[tuple[str, str]] = []
@@ -205,8 +195,6 @@ class OrchestrateTests(unittest.TestCase):
             plan,
             client=FakeClient([snap0, snap1]),
             create_cwd=lambda _l, _c: {},
-            create_ticket=lambda _t, *, base=None: {},
-            create_pr=lambda _p: {},
             run_pane=lambda pid, cmd: ran.append((pid, cmd)),
             start_agent=lambda _name, _kind, _pane_id, _extra_args, *, timeout_ms=45000: {},
             env={},
@@ -275,9 +263,9 @@ class OrchestrateTests(unittest.TestCase):
         numeric = sanitize_agent_name("1234", set())
         self.assertTrue(numeric[0].isalpha())
 
-    def test_plan_ensure_force_new_for_cwd_and_rejects_worktrees(self) -> None:
+    def test_plan_ensure_force_new_for_cwd(self) -> None:
         raw = load_fixture()
-        spaces = parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
+        parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             resolved_dir = str(Path(tmpdir).resolve())
@@ -301,8 +289,6 @@ class OrchestrateTests(unittest.TestCase):
                 spaces_with_existing,
                 label="new-demo",
                 cwd=resolved_dir,
-                ticket=None,
-                pr_number=None,
                 launcher_name="ai-agent",
             )
             self.assertEqual(reused.workspace_action, "reuse")
@@ -313,29 +299,12 @@ class OrchestrateTests(unittest.TestCase):
                 spaces_with_existing,
                 label="new-demo",
                 cwd=resolved_dir,
-                ticket=None,
-                pr_number=None,
                 launcher_name="ai-agent",
                 force_new=True,
             )
             self.assertEqual(forced.workspace_action, "create_cwd")
             self.assertIsNone(forced.existing_workspace_id)
             self.assertEqual(forced.label, "new-demo")
-
-        for kwargs in (
-            {"ticket": "CBRD-10001", "pr_number": None},
-            {"ticket": None, "pr_number": "1234"},
-        ):
-            with self.assertRaises(CliError) as err:
-                plan_ensure(
-                    spaces,
-                    label=None,
-                    cwd=None,
-                    launcher_name="ai-agent",
-                    force_new=True,
-                    **kwargs,
-                )
-            self.assertEqual(err.exception.code, "NEW_UNSUPPORTED_FOR_WORKTREE")
 
     def test_plan_ensure_on_existing_fail_reuse_and_matcher_unification(self) -> None:
         raw = load_fixture()
@@ -346,10 +315,8 @@ class OrchestrateTests(unittest.TestCase):
         with self.assertRaises(CliError) as busy_err:
             plan_ensure(
                 spaces,
-                label=None,
+                label="worker-docs",
                 cwd=None,
-                ticket="CBRD-10003",
-                pr_number=None,
                 launcher_name="ai-agent",
                 on_existing="fail",
                 panes_by_workspace=panes_by_ws,
@@ -392,8 +359,6 @@ class OrchestrateTests(unittest.TestCase):
                     spaces_sub,
                     label=None,
                     cwd=str(sub_dir),
-                    ticket=None,
-                    pr_number=None,
                     launcher_name="ai-agent",
                     on_existing="fail",
                     panes_by_workspace=panes_sub,
@@ -409,15 +374,13 @@ class OrchestrateTests(unittest.TestCase):
         # on_existing="fail" proceeds to create when no workspace matches.
         fresh_plan = plan_ensure(
             spaces,
-            label=None,
+            label="fresh-task",
             cwd=None,
-            ticket="CBRD-10009",
-            pr_number=None,
             launcher_name="ai-agent",
             on_existing="fail",
             panes_by_workspace=panes_by_ws,
         )
-        self.assertEqual(fresh_plan.workspace_action, "create_cubrid_ticket")
+        self.assertEqual(fresh_plan.workspace_action, "create_cwd")
         self.assertEqual(fresh_plan.agent_action, "launch")
 
         # Partial substring label must NOT auto-reuse under "reuse", but DOES fail under "fail".
@@ -425,8 +388,6 @@ class OrchestrateTests(unittest.TestCase):
             spaces,
             label="demo",
             cwd=None,
-            ticket=None,
-            pr_number=None,
             launcher_name="shell",
             on_existing="reuse",
             panes_by_workspace=panes_by_ws,
@@ -438,8 +399,6 @@ class OrchestrateTests(unittest.TestCase):
                 spaces,
                 label="demo",
                 cwd=None,
-                ticket=None,
-                pr_number=None,
                 launcher_name="shell",
                 on_existing="fail",
                 panes_by_workspace=panes_by_ws,
@@ -451,8 +410,6 @@ class OrchestrateTests(unittest.TestCase):
             spaces,
             label=None,
             cwd=None,
-            ticket=None,
-            pr_number=None,
             launcher_name="ay",
             reuse_target="w5",
         )
@@ -463,10 +420,8 @@ class OrchestrateTests(unittest.TestCase):
         with self.assertRaises(CliError) as reuse_target_err:
             plan_ensure(
                 spaces,
-                label=None,
+                label="cli-tools",
                 cwd=None,
-                ticket="CBRD-10002",
-                pr_number=None,
                 launcher_name="ay",
                 reuse_target="w5",
             )
@@ -478,8 +433,6 @@ class OrchestrateTests(unittest.TestCase):
                 spaces,
                 label=None,
                 cwd=None,
-                ticket=None,
-                pr_number=None,
                 launcher_name="ay",
                 reuse_target="w5",
                 on_existing="new",
@@ -492,8 +445,6 @@ class OrchestrateTests(unittest.TestCase):
                 spaces,
                 label="demo",
                 cwd=None,
-                ticket=None,
-                pr_number=None,
                 launcher_name="shell",
                 on_existing="fail",
                 force_new=True,
@@ -571,393 +522,6 @@ def _append_workspace(
 
 class CliWiringRegressionTests(unittest.TestCase):
     _JSON_MODE = OutputMode(fmt="json", color=False, is_tty_stdout=False, is_tty_stderr=False)
-
-    def test_ensure_pr_codex_exercises_real_agent_start_signature(self) -> None:
-        snap0 = load_fixture()
-        snap1 = _append_workspace(
-            snap0,
-            workspace_id="w7",
-            label="PR-8539",
-            number=7,
-            tab_id="w7:t1",
-            pane_id="w7:p1",
-            cwd="/tmp/pr-8539",
-        )
-        snap2 = _append_workspace(
-            snap0,
-            workspace_id="w7",
-            label="PR-8539",
-            number=7,
-            tab_id="w7:t1",
-            pane_id="w7:p1",
-            cwd="/tmp/pr-8539",
-            agent_kind="codex",
-            agent_status="idle",
-            agent_name="pr-8539",
-            interactive_ready=True,
-        )
-
-        calls: list[list[str]] = []
-
-        def fake_run(args: Sequence[str], **_kwargs: object) -> str:
-            argv = list(args)
-            calls.append(argv)
-            if argv[0] == "cubrid-worktree":
-                return json.dumps(
-                    {"data": {"herdr": {"status": "skipped"}, "path": "/tmp/pr-8539"}}
-                )
-            if argv[:3] == ["herdr", "agent", "start"]:
-                return json.dumps({"result": {"agent": "codex"}})
-            raise AssertionError(f"Unexpected subprocess call: {argv}")
-
-        created_spaces: list[tuple[str, str]] = []
-
-        def fake_create_cwd(label: str, cwd: str) -> dict:
-            created_spaces.append((label, cwd))
-            return {"workspace_id": "w7", "tab_id": "w7:t1", "pane_id": "w7:p1", "cwd": cwd}
-
-        ns = build_parser().parse_args(["ensure", "--pr", "8539", "--launcher", "codex", "--json"])
-        with (
-            patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run),
-            patch("herdr_commander.cli.create_workspace_cwd", side_effect=fake_create_cwd),
-        ):
-            raw_out = _dispatch(
-                ns, FakeClient([snap0, snap0, snap1, snap2]), {}, "w4", self._JSON_MODE
-            )
-
-        # hcmd owns placement: an isolated PR-<N> Space when no ticket exists.
-        self.assertEqual(created_spaces, [("PR-8539", "/tmp/pr-8539")])
-        self.assertEqual(
-            calls,
-            [
-                ["cubrid-worktree", "review", "8539", "--reuse", "--no-herdr", "--json"],
-                [
-                    "herdr",
-                    "agent",
-                    "start",
-                    "pr-8539",
-                    "--kind",
-                    "codex",
-                    "--pane",
-                    "w7:p1",
-                    "--timeout",
-                    "45000",
-                    "--",
-                    "--profile",
-                    "local",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                ],
-            ],
-        )
-        payload = json.loads(raw_out)
-        self.assertTrue(payload["ok"])
-        data = payload["data"]
-        self.assertEqual(data["workspace_action"], "create_cubrid_pr")
-        self.assertEqual(data["agent_action"], "launch")
-        self.assertEqual(data["workspace_id"], "w7")
-        self.assertEqual(data["agent_kind"], "codex")
-        self.assertEqual(data["agent_name"], "pr-8539")
-
-    def test_ensure_pr_codex_with_ticket_uses_ticket_pr_label(self) -> None:
-        snap0 = load_fixture()
-        review_cwd = "/tmp/cb/CBRD-28539-pr-8539"
-        snap1 = _append_workspace(
-            snap0,
-            workspace_id="w7",
-            label="CBRD-28539-pr-8539",
-            number=7,
-            tab_id="w7:t1",
-            pane_id="w7:p1",
-            cwd=review_cwd,
-        )
-        snap2 = _append_workspace(
-            snap0,
-            workspace_id="w7",
-            label="CBRD-28539-pr-8539",
-            number=7,
-            tab_id="w7:t1",
-            pane_id="w7:p1",
-            cwd=review_cwd,
-            agent_kind="codex",
-            agent_status="idle",
-            agent_name="cbrd-28539-pr-8539",
-            interactive_ready=True,
-        )
-
-        calls: list[list[str]] = []
-
-        def fake_run(args: Sequence[str], **_kwargs: object) -> str:
-            argv = list(args)
-            calls.append(argv)
-            if argv[0] == "cubrid-worktree":
-                return json.dumps(
-                    {
-                        "data": {
-                            "herdr": {"status": "skipped"},
-                            "path": review_cwd,
-                            "ticket": "CBRD-28539",
-                        }
-                    }
-                )
-            if argv[:3] == ["herdr", "agent", "start"]:
-                return json.dumps({"result": {"agent": "codex"}})
-            raise AssertionError(f"Unexpected subprocess call: {argv}")
-
-        created_spaces: list[tuple[str, str]] = []
-
-        def fake_create_cwd(label: str, cwd: str) -> dict:
-            created_spaces.append((label, cwd))
-            return {"workspace_id": "w7", "tab_id": "w7:t1", "pane_id": "w7:p1", "cwd": cwd}
-
-        ns = build_parser().parse_args(["ensure", "--pr", "8539", "--launcher", "codex", "--json"])
-        with (
-            patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run),
-            patch("herdr_commander.cli.create_workspace_cwd", side_effect=fake_create_cwd),
-        ):
-            raw_out = _dispatch(
-                ns, FakeClient([snap0, snap0, snap1, snap2]), {}, "w4", self._JSON_MODE
-            )
-
-        self.assertEqual(created_spaces, [("CBRD-28539-pr-8539", review_cwd)])
-        self.assertEqual(
-            calls,
-            [
-                ["cubrid-worktree", "review", "8539", "--reuse", "--no-herdr", "--json"],
-                [
-                    "herdr",
-                    "agent",
-                    "start",
-                    "cbrd-28539-pr-8539",
-                    "--kind",
-                    "codex",
-                    "--pane",
-                    "w7:p1",
-                    "--timeout",
-                    "45000",
-                    "--",
-                    "--profile",
-                    "local",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                ],
-            ],
-        )
-        payload = json.loads(raw_out)
-        self.assertTrue(payload["ok"])
-        data = payload["data"]
-        self.assertEqual(data["workspace_action"], "create_cubrid_pr")
-        self.assertEqual(data["agent_action"], "launch")
-        self.assertEqual(data["workspace_id"], "w7")
-        self.assertEqual(data["label"], "CBRD-28539-pr-8539")
-        self.assertEqual(data["agent_kind"], "codex")
-        self.assertEqual(data["agent_name"], "cbrd-28539-pr-8539")
-
-    def test_ensure_pr_codex_prefers_worktree_space_label_and_dry_run_uses_name_cmd(
-        self,
-    ) -> None:
-        snap0 = load_fixture()
-        review_cwd = "/tmp/cb/CUSTOM-99-pr-8539"
-        snap1 = _append_workspace(
-            snap0,
-            workspace_id="w7",
-            label="CUSTOM-99-pr-8539",
-            number=7,
-            tab_id="w7:t1",
-            pane_id="w7:p1",
-            cwd=review_cwd,
-        )
-        snap2 = _append_workspace(
-            snap0,
-            workspace_id="w7",
-            label="CUSTOM-99-pr-8539",
-            number=7,
-            tab_id="w7:t1",
-            pane_id="w7:p1",
-            cwd=review_cwd,
-            agent_kind="codex",
-            agent_status="idle",
-            agent_name="custom-99-pr-8539",
-            interactive_ready=True,
-        )
-
-        dry_calls: list[list[str]] = []
-
-        def fake_dry_run(args: Sequence[str], **_kwargs: object) -> str:
-            argv = list(args)
-            dry_calls.append(argv)
-            if argv[:2] == ["cubrid-worktree", "name"]:
-                return json.dumps(
-                    {
-                        "data": {
-                            "path": "/tmp/cb/CBRD-28539-pr-8539",
-                            "ticket": "CBRD-28539",
-                            "space_label": "CBRD-28539-pr-8539",
-                        }
-                    }
-                )
-            raise AssertionError(f"Unexpected subprocess call: {argv}")
-
-        dry_ns = build_parser().parse_args(
-            ["ensure", "--pr", "8539", "--launcher", "codex", "--dry-run", "--json"]
-        )
-        with patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_dry_run):
-            dry_raw = _dispatch(dry_ns, FakeClient([snap0]), {}, "w4", self._JSON_MODE)
-        self.assertEqual(dry_calls, [["cubrid-worktree", "name", "--pr", "8539", "--json"]])
-        dry_data = json.loads(dry_raw)["data"]
-        self.assertTrue(dry_data["dry_run"])
-        self.assertEqual(dry_data["label"], "CBRD-28539-pr-8539")
-        self.assertEqual(dry_data["agent_name"], "cbrd-28539-pr-8539")
-
-        calls: list[list[str]] = []
-
-        def fake_run(args: Sequence[str], **_kwargs: object) -> str:
-            argv = list(args)
-            calls.append(argv)
-            if argv[0] == "cubrid-worktree":
-                return json.dumps(
-                    {
-                        "data": {
-                            "herdr": {"status": "skipped"},
-                            "path": review_cwd,
-                            "ticket": "CBRD-28539",
-                            "space_label": "CUSTOM-99-pr-8539",
-                        }
-                    }
-                )
-            if argv[:3] == ["herdr", "agent", "start"]:
-                return json.dumps({"result": {"agent": "codex"}})
-            raise AssertionError(f"Unexpected subprocess call: {argv}")
-
-        created_spaces: list[tuple[str, str]] = []
-
-        def fake_create_cwd(label: str, cwd: str) -> dict:
-            created_spaces.append((label, cwd))
-            return {"workspace_id": "w7", "tab_id": "w7:t1", "pane_id": "w7:p1", "cwd": cwd}
-
-        ns = build_parser().parse_args(["ensure", "--pr", "8539", "--launcher", "codex", "--json"])
-        with (
-            patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run),
-            patch("herdr_commander.cli.create_workspace_cwd", side_effect=fake_create_cwd),
-        ):
-            raw_out = _dispatch(
-                ns, FakeClient([snap0, snap0, snap1, snap2]), {}, "w4", self._JSON_MODE
-            )
-
-        self.assertEqual(created_spaces, [("CUSTOM-99-pr-8539", review_cwd)])
-        self.assertEqual(
-            calls[0], ["cubrid-worktree", "review", "8539", "--reuse", "--no-herdr", "--json"]
-        )
-        self.assertEqual(calls[1][:4], ["herdr", "agent", "start", "custom-99-pr-8539"])
-        data = json.loads(raw_out)["data"]
-        self.assertEqual(data["label"], "CUSTOM-99-pr-8539")
-        self.assertEqual(data["agent_name"], "custom-99-pr-8539")
-
-    def test_ensure_ticket_claude_exercises_real_ticket_and_agent_start(self) -> None:
-        snap0 = load_fixture()
-        snap1 = _append_workspace(
-            snap0,
-            workspace_id="w8",
-            label="CBRD-10004",
-            number=8,
-            tab_id="w8:t1",
-            pane_id="w8:p1",
-            cwd="/tmp/cb/CBRD-10004",
-        )
-        snap2 = _append_workspace(
-            snap0,
-            workspace_id="w8",
-            label="CBRD-10004",
-            number=8,
-            tab_id="w8:t1",
-            pane_id="w8:p1",
-            cwd="/tmp/cb/CBRD-10004",
-            agent_kind="claude",
-            agent_status="idle",
-            agent_name="cbrd-10004",
-            interactive_ready=True,
-        )
-
-        calls: list[list[str]] = []
-
-        def fake_run(args: Sequence[str], **_kwargs: object) -> str:
-            argv = list(args)
-            calls.append(argv)
-            if argv[0] == "cubrid-worktree":
-                return json.dumps(
-                    {
-                        "data": {
-                            "herdr": {"workspace_id": "w8", "tab_id": "w8:t1", "pane_id": "w8:p1"},
-                            "path": "/tmp/cb/CBRD-10004",
-                            "ticket": "CBRD-10004",
-                        }
-                    }
-                )
-            if argv[:3] == ["herdr", "agent", "start"]:
-                return json.dumps({"result": {"agent": "claude"}})
-            raise AssertionError(f"Unexpected subprocess call: {argv}")
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            claude_dir = Path(tmpdir) / "custom-claude"
-            expected_settings = str(claude_dir.resolve() / "local-settings.json")
-            ns = build_parser().parse_args(
-                [
-                    "ensure",
-                    "--ticket",
-                    "CBRD-10004",
-                    "--base",
-                    "develop",
-                    "--launcher",
-                    "claude",
-                    "--ready-timeout",
-                    "30",
-                    "--json",
-                ]
-            )
-            with patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run):
-                raw_out = _dispatch(
-                    ns,
-                    FakeClient([snap0, snap1, snap2]),
-                    {"CLAUDE_CONFIG_DIR": str(claude_dir)},
-                    "w4",
-                    self._JSON_MODE,
-                )
-
-        self.assertEqual(
-            calls,
-            [
-                [
-                    "cubrid-worktree",
-                    "create",
-                    "CBRD-10004",
-                    "--reuse",
-                    "--no-focus",
-                    "--json",
-                    "--base",
-                    "develop",
-                ],
-                [
-                    "herdr",
-                    "agent",
-                    "start",
-                    "cbrd-10004",
-                    "--kind",
-                    "claude",
-                    "--pane",
-                    "w8:p1",
-                    "--timeout",
-                    "30000",
-                    "--",
-                    "--settings",
-                    expected_settings,
-                    "--dangerously-skip-permissions",
-                ],
-            ],
-        )
-        payload = json.loads(raw_out)
-        self.assertTrue(payload["ok"])
-        data = payload["data"]
-        self.assertEqual(data["workspace_action"], "create_cubrid_ticket")
-        self.assertEqual(data["agent_action"], "launch")
-        self.assertEqual(data["agent_kind"], "claude")
 
     def test_ensure_cwd_ay_exercises_real_create_cwd_and_pane_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1106,14 +670,12 @@ def _noop_ensure_callbacks(
     created_log = created if created is not None else []
     ran_log = ran if ran is not None else []
 
-    def create_ticket(ticket: str, *, base: str | None = None) -> dict[str, object]:
-        created_log.append(ticket)
+    def create_cwd(label: str, _cwd: str) -> dict[str, object]:
+        created_log.append(label)
         return {}
 
     return {
-        "create_cwd": lambda _l, _c: {},
-        "create_ticket": create_ticket,
-        "create_pr": lambda _p: {},
+        "create_cwd": create_cwd,
         "run_pane": lambda pid, cmd: ran_log.append((pid, cmd)),
         "start_agent": lambda _n, _k, _p, _a, *, timeout_ms=45000: {},
     }
@@ -1155,19 +717,19 @@ class AiAgentLauncherTests(unittest.TestCase):
 
     def test_plan_reuses_agy_or_claude_and_launches_into_shell(self) -> None:
         spaces = self._spaces()
-        common = {"label": None, "cwd": None, "pr_number": None, "launcher_name": "ai-agent"}
+        common = {"cwd": None, "launcher_name": "ai-agent"}
 
-        agy = plan_ensure(spaces, ticket="CBRD-10001", **common)
+        agy = plan_ensure(spaces, label="api-server", **common)
         self.assertEqual((agy.agent_action, agy.expected_agent), ("reuse", "agy"))
 
-        claude = plan_ensure(spaces, ticket="CBRD-10003", **common)
+        claude = plan_ensure(spaces, label="worker-docs", **common)
         self.assertEqual((claude.agent_action, claude.expected_agent), ("reuse", "claude"))
 
-        shell = plan_ensure(spaces, ticket="CBRD-10002", **common)
+        shell = plan_ensure(spaces, label="cli-tools", **common)
         self.assertEqual((shell.agent_action, shell.expected_agent), ("launch", None))
 
-        new = plan_ensure(spaces, ticket="CBRD-10009", **common)
-        self.assertEqual(new.workspace_action, "create_cubrid_ticket")
+        new = plan_ensure(spaces, label="fresh-task", **common)
+        self.assertEqual(new.workspace_action, "create_cwd")
         self.assertEqual(new.agent_action, "launch")
 
     def test_plan_refuses_codex_occupied_pane(self) -> None:
@@ -1187,8 +749,6 @@ class AiAgentLauncherTests(unittest.TestCase):
                 self._spaces(raw),
                 label="codex-space",
                 cwd=None,
-                ticket=None,
-                pr_number=None,
                 launcher_name="ai-agent",
             )
         self.assertEqual(ctx.exception.code, "OCCUPIED_BY_OTHER_AGENT")
@@ -1198,10 +758,8 @@ class AiAgentLauncherTests(unittest.TestCase):
     def test_dry_run_reports_predicted_agent_without_side_effects(self) -> None:
         plan = plan_ensure(
             self._spaces(),
-            label=None,
+            label="fresh-task",
             cwd=None,
-            ticket="CBRD-10009",
-            pr_number=None,
             launcher_name="ai-agent",
         )
         created: list[str] = []
@@ -1222,10 +780,8 @@ class AiAgentLauncherTests(unittest.TestCase):
     def test_preflight_failure_aborts_before_workspace_creation(self) -> None:
         plan = plan_ensure(
             self._spaces(),
-            label=None,
+            label="fresh-task",
             cwd=None,
-            ticket="CBRD-10009",
-            pr_number=None,
             launcher_name="ai-agent",
         )
 
@@ -1247,10 +803,8 @@ class AiAgentLauncherTests(unittest.TestCase):
     def test_reuse_skips_preflight(self) -> None:
         plan = plan_ensure(
             self._spaces(),
-            label=None,
+            label="worker-docs",
             cwd=None,
-            ticket="CBRD-10003",
-            pr_number=None,
             launcher_name="ai-agent",
         )
 
@@ -1277,9 +831,9 @@ class AiAgentLauncherTests(unittest.TestCase):
             {
                 "agent": "claude",
                 "agent_status": "idle",
-                "cwd": "/home/user/gh/cb/CBRD-10002",
+                "cwd": "/home/user/gh/cli-tools",
                 "interactive_ready": True,
-                "name": "cbrd-10002",
+                "name": "cli-tools",
                 "pane_id": "w5:p1",
                 "revision": 505,
                 "tab_id": "w5:t1",
@@ -1288,10 +842,8 @@ class AiAgentLauncherTests(unittest.TestCase):
         )
         plan = plan_ensure(
             self._spaces(snap0),
-            label=None,
+            label="cli-tools",
             cwd=None,
-            ticket="CBRD-10002",
-            pr_number=None,
             launcher_name="ai-agent",
         )
         ran: list[tuple[str, str]] = []
@@ -1352,12 +904,12 @@ class AiAgentClientTests(unittest.TestCase):
         self.assertEqual(ctx.exception.exit_code, EXIT_CONFIG)
 
     def test_cli_ensure_defaults_to_ai_agent(self) -> None:
-        ns = build_parser().parse_args(["ensure", "--ticket", "CBRD-10009"])
+        ns = build_parser().parse_args(["ensure", "--label", "fresh-task"])
         self.assertEqual(ns.launcher, "ai-agent")
 
     def test_cli_ensure_ai_agent_dry_run_uses_preflight(self) -> None:
         ns = build_parser().parse_args(
-            ["ensure", "--ticket", "CBRD-10009", "--launcher", "ai-agent", "--dry-run", "--json"]
+            ["ensure", "--label", "fresh-task", "--launcher", "ai-agent", "--dry-run", "--json"]
         )
         payload = {"ok": True, "schema_version": 1, "data": {"selected": {"name": "ai-round"}}}
         mode = OutputMode(fmt="json", color=False, is_tty_stdout=False, is_tty_stderr=False)
@@ -1436,10 +988,8 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
         # Dry run does not trust.
         plan_new = plan_ensure(
             spaces,
-            label=None,
+            label="cli-tools",
             cwd=None,
-            ticket="CBRD-10002",
-            pr_number=None,
             launcher_name="ai-agent",
         )
         execute_ensure(
@@ -1450,8 +1000,6 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
             trust_workspace=fake_trust,
             dry_run=True,
             create_cwd=lambda _l, _c: {},
-            create_ticket=lambda _t, base=None: {},
-            create_pr=lambda _p: {},
             run_pane=lambda _p, _c: None,
             start_agent=lambda _n, _k, _p, _a, timeout_ms=45000: {},
         )
@@ -1460,10 +1008,8 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
         # Shell launcher does not trust.
         plan_shell = plan_ensure(
             spaces,
-            label=None,
+            label="cli-tools",
             cwd=None,
-            ticket="CBRD-10002",
-            pr_number=None,
             launcher_name="shell",
         )
         execute_ensure(
@@ -1472,8 +1018,6 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
             env={},
             trust_workspace=fake_trust,
             create_cwd=lambda _l, _c: {},
-            create_ticket=lambda _t, base=None: {},
-            create_pr=lambda _p: {},
             run_pane=lambda _p, _c: None,
             start_agent=lambda _n, _k, _p, _a, timeout_ms=45000: {},
         )
@@ -1482,10 +1026,8 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
         # Reuse does not trust.
         plan_reuse = plan_ensure(
             spaces,
-            label=None,
+            label="worker-docs",
             cwd=None,
-            ticket="CBRD-10003",
-            pr_number=None,
             launcher_name="ai-agent",
         )
         execute_ensure(
@@ -1494,8 +1036,6 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
             env={},
             trust_workspace=fake_trust,
             create_cwd=lambda _l, _c: {},
-            create_ticket=lambda _t, base=None: {},
-            create_pr=lambda _p: {},
             run_pane=lambda _p, _c: None,
             start_agent=lambda _n, _k, _p, _a, timeout_ms=45000: {},
         )
@@ -1504,10 +1044,8 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
         # Real codex agent_start launch triggers trust for ("codex",).
         plan_codex = plan_ensure(
             spaces,
-            label=None,
+            label="cli-tools",
             cwd=None,
-            ticket="CBRD-10002",
-            pr_number=None,
             launcher_name="codex",
         )
         execute_ensure(
@@ -1516,12 +1054,10 @@ class DigestAndTrustOrchestrateTests(unittest.TestCase):
             env={},
             trust_workspace=fake_trust,
             create_cwd=lambda _l, _c: {},
-            create_ticket=lambda _t, base=None: {},
-            create_pr=lambda _p: {},
             run_pane=lambda _p, _c: None,
             start_agent=lambda _n, _k, _p, _a, timeout_ms=45000: {},
         )
-        self.assertEqual(trust_calls, [("/home/user/gh/cb/CBRD-10002", ("codex",))])
+        self.assertEqual(trust_calls, [("/home/user/gh/cli-tools", ("codex",))])
 
 
 class DeltaDigestWaitAndRotateTests(unittest.TestCase):
@@ -1622,7 +1158,7 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertEqual(peek_calls, [])
         self.assertEqual(
             res2.still_blocked,
-            ({"workspace_id": "w1", "label": "CBRD-10001-demo", "reason": "subtab_blocked"},),
+            ({"workspace_id": "w1", "label": "api-server", "reason": "subtab_blocked"},),
         )
 
         # Spurious revision tick with identical normalized text -> suppressed.
@@ -2337,8 +1873,7 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         envelope = build_commander_kickoff_envelope(
             space=target_space,
             commander_workspace_id="w4",
-            tracker_id="#1124",
-            context_notes=["Use flock on shared cache", "Sibling w1 owns parser"],
+            context_notes=["Tracker: #1124", "Use flock on shared cache", "Sibling w1 owns parser"],
         )
         env_lines = envelope.splitlines()
         self.assertLessEqual(len(env_lines), 10)
@@ -2346,7 +1881,7 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertIn("Herdr Commander (w4)", envelope)
         self.assertIn("Human-in-the-loop:", envelope)
         self.assertIn("hcmd tab", envelope)
-        self.assertIn("Tracker: #1124", envelope)
+        self.assertIn("Context: Tracker: #1124", envelope)
         self.assertIn("Context: Use flock on shared cache", envelope)
         self.assertIn("Context: Sibling w1 owns parser", envelope)
         self.assertIn("Status / Summary / Evidence / Decision / Next", envelope)
@@ -2405,8 +1940,8 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
                 "send",
                 "w2",
                 "--kickoff",
-                "--tracker",
-                "#1124",
+                "--context",
+                "Tracker: #1124",
                 "--context",
                 "Own file A",
                 "--context",
@@ -2426,7 +1961,7 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertTrue(kick_out["data"]["kickoff"])
         self.assertIn("Herdr Commander (w4)", sent_prompts[-1])
         self.assertIn("w2 (demo-skills)", sent_prompts[-1])
-        self.assertIn("Tracker: #1124", sent_prompts[-1])
+        self.assertIn("Context: Tracker: #1124", sent_prompts[-1])
         self.assertIn("Context: Own file A", sent_prompts[-1])
         self.assertIn("Context: Use flock", sent_prompts[-1])
         self.assertTrue(sent_prompts[-1].endswith("\n\nObjective: run tests"))
@@ -2594,7 +2129,6 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
                 action="dispatch_followup",
                 reason=f"step_{i}",
                 outcome="sent",
-                tracker_id="#1124",
                 enforce=True,
                 now=100.0 + i,
             )

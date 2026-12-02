@@ -8,7 +8,6 @@ from herdr_commander.models import CliError
 from herdr_commander.snapshot import (
     classify_claude_detection,
     collect_workspace_panes,
-    correlate_work_tracker,
     evaluate_should_rotate,
     filter_spaces,
     find_matching_spaces,
@@ -32,11 +31,11 @@ def load_fixture() -> dict:
 class SnapshotTests(unittest.TestCase):
     def test_first_tab_and_sub_tab_rollup(self) -> None:
         existing_paths = {
-            "/home/user/gh/cb/CBRD-10001-demo",
+            "/home/user/gh/api-server",
             "/home/user/gh/demo-skills",
             "/home/user/gh/herdr-spaces-status",
-            "/home/user/gh/cb/CBRD-10002",
-            "/home/user/gh/cb/CBRD-10003",
+            "/home/user/gh/cli-tools",
+            "/home/user/gh/worker-docs",
         }
         spaces = parse_snapshot(
             load_fixture(),
@@ -59,7 +58,6 @@ class SnapshotTests(unittest.TestCase):
         # Multi-tab workspace: primary tab is done, sub-tabs have working + blocked.
         w1 = by_id["w1"]
         self.assertEqual(w1.attention, "done")
-        self.assertEqual(w1.ticket_key, "CBRD-10001")
         self.assertEqual(w1.sub_tabs.extra_tab_count, 2)
         self.assertEqual(w1.sub_tabs.extra_pane_count, 2)
         self.assertTrue(w1.sub_tabs.any_working)
@@ -70,7 +68,7 @@ class SnapshotTests(unittest.TestCase):
             (
                 {
                     "tab_id": "w1:t4",
-                    "tab_label": "3 tc-pr-1234",
+                    "tab_label": "3 review-pr-1234",
                     "pane_id": "w1:p4",
                     "revision": 102,
                 },
@@ -146,31 +144,6 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(by_id["w2"].primary_pane.effective_status, "idle")
         self.assertEqual(by_id["w2"].attention, "idle")
 
-    def test_correlate_work_tracker(self) -> None:
-        spaces = parse_snapshot(load_fixture(), path_exists=lambda _p: True)
-        items = [
-            {
-                "id": 101,
-                "title": "Fix issue in CBRD-10001",
-                "workdir": "/home/user/gh/cb/CBRD-10001-demo",
-            },
-            {
-                "id": 202,
-                "title": "Unrelated home cleanup",
-                "workdir": "/home/user",
-            },
-            {
-                "id": 303,
-                "title": "CBRD-10003 investigation",
-                "workdir": "/home/user",
-            },
-        ]
-        correlated = correlate_work_tracker(spaces, items, home_dir="/home/user")
-        by_id = {s.workspace_id: s for s in correlated}
-        self.assertEqual(by_id["w1"].work_item_ids, (101,))
-        self.assertEqual(by_id["w6"].work_item_ids, (303,))
-        self.assertEqual(by_id["w2"].work_item_ids, ())
-
     def test_resolve_target_and_filters(self) -> None:
         spaces = parse_snapshot(
             load_fixture(),
@@ -179,7 +152,7 @@ class SnapshotTests(unittest.TestCase):
         )
         self.assertEqual(resolve_target(spaces, "w2").workspace_id, "w2")
         self.assertEqual(resolve_target(spaces, "DEMO-SKILLS").workspace_id, "w2")
-        self.assertEqual(resolve_target(spaces, "cbrd-10001").workspace_id, "w1")
+        self.assertEqual(resolve_target(spaces, "api-server").workspace_id, "w1")
 
         with self.assertRaises(CliError) as ctx:
             resolve_target(spaces, "does-not-exist")
@@ -194,7 +167,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn("w3", [s.workspace_id for s in attn])
         self.assertIn("w5", [s.workspace_id for s in attn])
 
-    def test_find_matching_spaces_by_label_name_cwd_ticket_and_pr(self) -> None:
+    def test_find_matching_spaces_by_label_name_cwd_and_pr(self) -> None:
         raw = load_fixture()
         raw["workspaces"].append(
             {
@@ -223,8 +196,8 @@ class SnapshotTests(unittest.TestCase):
             {
                 "agent": "claude",
                 "agent_status": "idle",
-                "cwd": "/home/user/gh/cb/PR-12345",
-                "foreground_cwd": "/home/user/gh/cb/PR-12345/build",
+                "cwd": "/home/user/gh/repos/PR-12345",
+                "foreground_cwd": "/home/user/gh/repos/PR-12345/build",
                 "focused": False,
                 "pane_id": "w7:p1",
                 "revision": 700,
@@ -236,7 +209,7 @@ class SnapshotTests(unittest.TestCase):
             {
                 "agent": "claude",
                 "agent_status": "idle",
-                "cwd": "/home/user/gh/cb/PR-12345",
+                "cwd": "/home/user/gh/repos/PR-12345",
                 "interactive_ready": True,
                 "name": "pr-1234-review",
                 "pane_id": "w7:p1",
@@ -312,12 +285,13 @@ class SnapshotTests(unittest.TestCase):
         # Subdir matching works for repo parent, but $HOME never causes false subdir matches.
         res_parent = find_matching_spaces(
             spaces,
-            cwd="/home/user/gh/cb",
+            cwd="/home/user/gh",
             panes_by_workspace=panes_by_ws,
             home_dir="/home/user",
         )
         self.assertEqual(
-            {m.space.workspace_id for m in res_parent.matches}, {"w1", "w5", "w6", "w7"}
+            {m.space.workspace_id for m in res_parent.matches},
+            {"w1", "w2", "w5", "w6", "w7"},
         )
         for m in res_parent.matches:
             self.assertIn("cwd_subdir", m.match_reasons)
@@ -332,11 +306,11 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(res_home.found)
         self.assertEqual(res_home.recommendation, "create_new")
 
-        # Ticket and PR boundary matching (1234 must not match cwd PR-12345).
-        res_ticket = find_matching_spaces(spaces, ticket="cbrd-10001")
-        self.assertEqual([m.space.workspace_id for m in res_ticket.matches], ["w1"])
-        self.assertEqual(res_ticket.matches[0].match_reasons, ("ticket_exact",))
-        self.assertEqual(res_ticket.recommendation, "warn_busy")
+        # Exact label and PR boundary matching (1234 must not match cwd PR-12345).
+        res_api = find_matching_spaces(spaces, label="api-server")
+        self.assertEqual([m.space.workspace_id for m in res_api.matches], ["w1"])
+        self.assertEqual(res_api.matches[0].match_reasons, ("label_exact",))
+        self.assertEqual(res_api.recommendation, "warn_busy")
 
         res_pr = find_matching_spaces(spaces, pr_number="#1234")
         self.assertEqual([m.space.workspace_id for m in res_pr.matches], ["w7"])
@@ -348,7 +322,7 @@ class SnapshotTests(unittest.TestCase):
         # Positional query matching path-like string and empty shell recommendation.
         res_path_query = find_matching_spaces(
             spaces,
-            query="/home/user/gh/cb/CBRD-10002",
+            query="/home/user/gh/cli-tools",
             home_dir="/home/user",
         )
         self.assertEqual([m.space.workspace_id for m in res_path_query.matches], ["w5"])
@@ -356,7 +330,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(res_path_query.recommendation, "reuse_empty_shell")
 
         # Partial match on an empty shell recommends ask_reuse rather than auto reuse_empty_shell.
-        res_partial_shell = find_matching_spaces(spaces, label="10002")
+        res_partial_shell = find_matching_spaces(spaces, label="tools")
         self.assertEqual([m.space.workspace_id for m in res_partial_shell.matches], ["w5"])
         self.assertEqual(res_partial_shell.matches[0].match_strength, "partial")
         self.assertEqual(res_partial_shell.recommendation, "ask_reuse")
@@ -370,7 +344,7 @@ class SnapshotTests(unittest.TestCase):
                 else "────────\n❯ \n────────\n⏵⏵ bypass on"
             ),
         )
-        res_busy_bg = find_matching_spaces(verified_spaces, ticket="CBRD-10003")
+        res_busy_bg = find_matching_spaces(verified_spaces, label="worker-docs")
         self.assertEqual([m.space.workspace_id for m in res_busy_bg.matches], ["w6"])
         self.assertEqual(res_busy_bg.recommendation, "warn_busy")
 
@@ -402,7 +376,9 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual((space.workspace_id, tid, pane.pane_id), ("w1", "w1:t1", "w1:p1"))
 
         # --tab resolves by label or tab ID.
-        _, tid_tab, pane_tab = resolve_peek_target(raw, spaces, "w1", tab_selector="3 tc-pr-1234")
+        _, tid_tab, pane_tab = resolve_peek_target(
+            raw, spaces, "w1", tab_selector="3 review-pr-1234"
+        )
         self.assertEqual((tid_tab, pane_tab.pane_id), ("w1:t4", "w1:p4"))
 
         # --tab by 1-based position.

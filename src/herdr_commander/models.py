@@ -164,8 +164,6 @@ class SpaceSnapshot:
     primary_pane: PrimaryPane | None
     sub_tabs: SubTabRollup
     attention: str
-    ticket_key: str | None
-    work_item_ids: tuple[int, ...]
     tabs: tuple[TabSummary, ...]
 
     def to_dict(self, *, include_tabs: bool = False) -> dict[str, Any]:
@@ -181,8 +179,6 @@ class SpaceSnapshot:
             "primary_pane": self.primary_pane.to_dict() if self.primary_pane else None,
             "sub_tabs": self.sub_tabs.to_dict(),
             "attention": self.attention,
-            "ticket_key": self.ticket_key,
-            "work_item_ids": list(self.work_item_ids),
         }
         if include_tabs:
             data["tabs"] = [tab.to_dict() for tab in self.tabs]
@@ -411,10 +407,6 @@ class DigestEntry:
                 "any_blocked": sub.any_blocked,
                 "any_working": sub.any_working,
             }
-        if self.space.ticket_key:
-            compact_ws["ticket_key"] = self.space.ticket_key
-        if self.space.work_item_ids:
-            compact_ws["work_item_ids"] = list(self.space.work_item_ids)
         if self.space.deleted_hint:
             compact_ws["deleted_hint"] = True
         data: dict[str, Any] = {
@@ -616,7 +608,7 @@ class RotateResult:
 
 @dataclass(frozen=True)
 class EnsurePlan:
-    """Pure execution plan produced before mutating Herdr or Git worktrees."""
+    """Pure execution plan produced before mutating Herdr."""
 
     workspace_action: str
     agent_action: str
@@ -624,9 +616,6 @@ class EnsurePlan:
     expected_agent: str | None
     label: str
     cwd: str | None
-    ticket: str | None
-    pr_number: str | None
-    base_ref: str | None
     existing_workspace_id: str | None
     existing_pane_id: str | None
     agent_name: str | None
@@ -959,7 +948,6 @@ class FindQuery:
     name: str | None
     label: str | None
     cwd: str | None
-    ticket: str | None
     pr_number: str | None
     include_self: bool = False
     include_deleted: bool = False
@@ -1231,9 +1219,7 @@ class DecisionRecord:
     workspace_id: str | None
     label: str | None
     cwd: str | None
-    ticket: str | None
     pr_number: str | None
-    tracker_id: int | None
     category: str
     summary: str
     recommendation: str | None
@@ -1253,9 +1239,7 @@ class DecisionRecord:
             "workspace_id": self.workspace_id,
             "label": self.label,
             "cwd": self.cwd,
-            "ticket": self.ticket,
             "pr_number": self.pr_number,
-            "tracker_id": self.tracker_id,
             "category": self.category,
             "summary": self.summary,
             "recommendation": self.recommendation,
@@ -1312,9 +1296,7 @@ class SpaceBindingRecord:
     pane_id: str | None
     label: str | None
     cwd: str | None
-    ticket: str | None
     pr_number: str | None
-    tracker_id: int | None
     attention: str | None
     agent_kind: str | None
     agent_status: str | None
@@ -1338,9 +1320,7 @@ class SpaceBindingRecord:
             "pane_id": self.pane_id,
             "label": self.label,
             "cwd": self.cwd,
-            "ticket": self.ticket,
             "pr_number": self.pr_number,
-            "tracker_id": self.tracker_id,
             "attention": self.attention,
             "agent_kind": self.agent_kind,
             "agent_status": self.agent_status,

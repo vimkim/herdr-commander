@@ -544,75 +544,6 @@ def workspace_close(workspace_id: str, *, timeout: float = 15.0) -> None:
     )
 
 
-def create_workspace_cubrid_ticket(
-    ticket: str,
-    *,
-    base: str | None = None,
-    timeout: float = 180.0,
-) -> dict[str, Any]:
-    """Create or reuse a CUBRID ticket worktree and its Herdr workspace."""
-    args = ["cubrid-worktree", "create", ticket, "--reuse", "--no-focus", "--json"]
-    if base:
-        args.extend(["--base", base])
-    raw = _run_subprocess(
-        args,
-        timeout=timeout,
-        error_code="CUBRID_WORKTREE_FAILED",
-        fix="Verify `cubrid-worktree` is installed and `~/gh/cb/develop` is healthy.",
-    )
-    return _parse_cubrid_worktree_result(raw)
-
-
-def create_workspace_cubrid_pr(pr_number: str, *, timeout: float = 180.0) -> dict[str, Any]:
-    """Create or reuse a CUBRID PR review worktree without placing it in Herdr.
-
-    `--reuse` makes a retry after a timed-out first attempt converge on the existing
-    review worktree instead of failing `ALREADY_EXISTS`. `--no-herdr` stops
-    `cubrid-worktree` from adding the review as a tab of the ticket's implementation
-    Space; `hcmd ensure --pr` uses `space_label` from `cubrid-worktree` verbatim when
-    present, falling back to `<TICKET>-pr-<N>`, then `PR-<N>`, for older versions.
-    """
-    raw = _run_subprocess(
-        ["cubrid-worktree", "review", pr_number, "--reuse", "--no-herdr", "--json"],
-        timeout=timeout,
-        error_code="CUBRID_WORKTREE_FAILED",
-        fix="Verify `cubrid-worktree` and `gh` authentication, then retry.",
-    )
-    return _parse_cubrid_worktree_result(raw)
-
-
-def resolve_cubrid_pr_name(pr_number: str, *, timeout: float = 30.0) -> dict[str, Any]:
-    """Resolve canonical PR review worktree/Space naming via `cubrid-worktree name`."""
-    raw = _run_subprocess(
-        ["cubrid-worktree", "name", "--pr", pr_number, "--json"],
-        timeout=timeout,
-        error_code="CUBRID_WORKTREE_FAILED",
-        fix="Verify `cubrid-worktree` and `gh` authentication, then retry.",
-    )
-    return _parse_cubrid_worktree_result(raw)
-
-
-def _parse_cubrid_worktree_result(raw: str) -> dict[str, Any]:
-    try:
-        parsed = json.loads(raw)
-        data = parsed.get("data", parsed)
-        herdr_info = data.get("herdr") or {}
-        return {
-            "workspace_id": herdr_info.get("workspace_id"),
-            "tab_id": herdr_info.get("tab_id"),
-            "pane_id": herdr_info.get("pane_id"),
-            "cwd": data.get("path") or data.get("worktree_path"),
-            "ticket": data.get("ticket"),
-            "space_label": data.get("space_label"),
-        }
-    except (ValueError, AttributeError) as exc:
-        raise CliError(
-            "CUBRID_WORKTREE_FAILED",
-            "Could not parse JSON output from `cubrid-worktree`.",
-            "Run `cubrid-worktree list --json` and `hcmd status` to check created state.",
-        ) from exc
-
-
 def ai_agent_select_backend(*, timeout: float = 30.0) -> str:
     """Return the backend (`ay` or `ai-round`) `ai-agent` would launch, without launching."""
     args = ["ai-agent", "--dry-run", "--json"]
@@ -871,33 +802,58 @@ def agent_send_keys(
         return {}
 
 
-def fetch_work_tracker_items(timeout: float = 5.0) -> tuple[list[dict[str, Any]], str | None]:
-    """Fetch open work-tracker items, degrading gracefully with a warning if unavailable."""
-    if not shutil.which("work-tracker"):
-        return [], "work-tracker executable not found on PATH"
+def resolve_decider_policy_path(
+    env: Mapping[str, str],
+    *,
+    home_dir: Path | None = None,
+) -> Path:
+    """Resolve default path for optional user-local auto-decider policy Markdown."""
+    raw_override = env.get("HCMD_DECIDER_POLICY_FILE", "").strip()
+    if raw_override:
+        return Path(raw_override).expanduser()
+    home = home_dir or Path.home()
+    raw_cfg = env.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(raw_cfg).expanduser() if raw_cfg else (home / ".config")
+    return base / "herdr-commander" / "decider-policy.md"
+
+
+def load_custom_decider_policy(
+    env: Mapping[str, str],
+    *,
+    explicit_path: str | Path | None = None,
+    home_dir: Path | None = None,
+) -> tuple[str | None, Path | None]:
+    """Load optional custom auto-decider policy text from an explicit or default path."""
+    if explicit_path is not None and str(explicit_path).strip():
+        target = Path(explicit_path).expanduser()
+        if not target.is_file():
+            raise CliError(
+                "POLICY_FILE_NOT_FOUND",
+                f"Custom decider policy file not found: {target}",
+                "Pass an existing Markdown/text file to `--policy-file`.",
+                exit_code=EXIT_CONFIG,
+            )
+        try:
+            text = target.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise CliError(
+                "POLICY_FILE_NOT_FOUND",
+                f"Could not read custom decider policy file {target}: {exc}",
+                "Check file permissions or pass a readable `--policy-file`.",
+                exit_code=EXIT_CONFIG,
+            ) from exc
+        return (text or None), target
+
+    target = resolve_decider_policy_path(env, home_dir=home_dir)
+    if not target.is_file():
+        return None, None
     try:
-        proc = subprocess.run(
-            ["work-tracker", "list", "--compact", "--json"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [], f"work-tracker query failed: {exc}"
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or f"exit {proc.returncode}"
-        return [], f"work-tracker returned error: {detail}"
-    try:
-        parsed = json.loads(proc.stdout)
-    except ValueError as exc:
-        return [], f"work-tracker returned invalid JSON: {exc}"
-    if isinstance(parsed, list):
-        return parsed, None
-    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-        return parsed["items"], None
-    return [], "work-tracker output had unexpected shape"
+        text = target.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, None
+    if not text:
+        return None, None
+    return text, target
 
 
 def workspace_env_overrides() -> dict[str, str]:
@@ -1108,7 +1064,6 @@ def notify_hermes(
     summary: str,
     question: str,
     pr_number: str | None = None,
-    ticket: str | None = None,
     timeout: float = 20.0,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -1133,8 +1088,6 @@ def notify_hermes(
     ]
     if pr_number:
         args.extend(["--pr", str(pr_number)])
-    if ticket:
-        args.extend(["--ticket", str(ticket)])
     args.extend(["--flush", "--json"])
 
     try:

@@ -6,8 +6,8 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 
 - `src/herdr_commander/models.py`: Domain dataclasses, attention order, exit codes, and `CliError`.
 - `src/herdr_commander/config.py`: Pure TOML configuration (`~/.config/herdr-commander/config.toml`) and registered script-mode LLM launcher definitions (`ay_print`, `claude_print`, `codex_exec`, `argv_json`).
-- `src/herdr_commander/herdr_client.py`: Unix socket RPC/event client and subprocess adapters for `herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, `hermes-notify`, and configured script-mode LLM deciders.
-- `src/herdr_commander/snapshot.py`: Pure snapshot parsing, first-tab resolution, caller hierarchy role resolution, sub-tab rollup, Claude busy classification, tracker correlation, and filtering.
+- `src/herdr_commander/herdr_client.py`: Unix socket RPC/event client and subprocess adapters for `herdr`, `herdr-next-to-current`, `ai-agent`, `ay`, `hermes-notify`, and configured script-mode LLM deciders, plus workspace trust and optional policy file loading.
+- `src/herdr_commander/snapshot.py`: Pure snapshot parsing, first-tab resolution, caller hierarchy role resolution, sub-tab rollup, Claude/Antigravity busy classification, and filtering.
 - `src/herdr_commander/orchestrate.py`: Pure planning and execution for `ensure`, `send`, `wait`, `tab`, `pane`, and `rotate`.
 - `src/herdr_commander/formatters.py`: Output mode detection and `human`, `plain`, and `json` renderers.
 - `src/herdr_commander/cli.py`: CLI entry point; only module permitted to write to stdout/stderr or exit.

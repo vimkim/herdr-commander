@@ -27,6 +27,7 @@ from herdr_commander.herdr_client import (
     HerdrSocketClient,
     invoke_ay_decider,
     invoke_llm_decider,
+    load_custom_decider_policy,
     notify_hermes,
     resolve_auto_audit_path,
     resolve_auto_state_path,
@@ -105,7 +106,7 @@ def _single_worker_snap(
     tmp_dir: Path,
     *,
     ws_id: str = "w1",
-    label: str = "CBRD-28378",
+    label: str = "feat-auth",
     agent: str = "agy",
     status: str = "done",
     focused: bool = False,
@@ -241,7 +242,7 @@ class AgyBusyAndPromptBoxTests(unittest.TestCase):
                     {
                         "workspace_id": "w1",
                         "number": 1,
-                        "label": "CBRD-100",
+                        "label": "feat-100",
                         "focused": False,
                         "active_tab_id": "w1:t1",
                         "tab_count": 2,
@@ -309,7 +310,7 @@ class AgyBusyAndPromptBoxTests(unittest.TestCase):
             "────────────────────────────────────────\n"
             "❯\n"
             "────────────────────────────────────────\n"
-            "  Opus 5.5 │ ~/gh/cb/CBRD-28378 │ ctx 0%\n"
+            "  Opus 5.5 │ ~/gh/my-project │ ctx 0%\n"
             "  ❯ record 진행하자. 1. 1.\n"
             "  ⏵⏵ bypass permissions on\n"
         )
@@ -379,7 +380,7 @@ class StoreMigrationAndRebindTests(unittest.TestCase):
                 );
                 INSERT INTO space_bindings (
                     binding_key, workspace_id, label, last_seen_at, updated_at
-                ) VALUES ('ticket:CBRD-1', 'w1', 'CBRD-1', 100.0, 100.0);
+                ) VALUES ('cwd:/tmp/legacy', 'w1', 'legacy-space', 100.0, 100.0);
                 """
             )
             conn.commit()
@@ -398,7 +399,7 @@ class StoreMigrationAndRebindTests(unittest.TestCase):
             self.assertEqual(cfg.max_consecutive_auto_accept, 5)
             self.assertTrue(cfg.notify_enabled)
 
-            binding = store.get_space_binding("ticket:CBRD-1")
+            binding = store.get_space_binding("cwd:/tmp/legacy")
             assert binding is not None
             self.assertEqual(binding.workspace_id, "w1")
             self.assertFalse(binding.paused)
@@ -503,13 +504,11 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
     ) -> DecideCandidate:
         return DecideCandidate(
             workspace_id="w1",
-            binding_key="ticket:CBRD-28378",
-            label="CBRD-28378",
+            binding_key="cwd:/tmp/feat-auth",
+            label="feat-auth",
             pane_id="w1:p1",
-            cwd="/tmp/CBRD-28378",
-            ticket="CBRD-28378",
+            cwd="/tmp/feat-auth",
             pr_number=pr,
-            tracker_id=1086,
             attention=attention,
             agent_kind="agy",
             revision=10,
@@ -518,14 +517,14 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             detection_text=pane_text,
         )
 
-    def test_hard_stop_1_blocks_cubrid_pr_merge_and_allows_branch_sync(self) -> None:
+    def test_hard_stop_1_blocks_pr_merge_and_allows_branch_sync(self) -> None:
         cand = self._candidate(
-            pane_text="PR #8754 준비 완료. `/cubrid-pr-merge 8754`를 실행할까요?"
+            pane_text="PR #8754 준비 완료. `gh pr merge 8754 --squash`를 실행할까요?"
         )
-        # Simulated LLM hallucinating accept_recommended with gh pr merge / cubrid pr merge
+        # Simulated LLM hallucinating accept_recommended with gh pr merge / direct confirm
         for bad_prompt in (
             "gh pr merge 8754 --squash",
-            "/cubrid-pr-merge 8754",
+            "gh pr merge 8754 --merge",
             "네, 머지 진행해 주세요.",
         ):
             res = enforce_hard_stops(
@@ -540,13 +539,12 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             )
             self.assertEqual(res["action"], "escalate_merge")
             self.assertEqual(res["reply_prompt"], "")
-            self.assertEqual(res["enforced_override"], "hard_stop_cubrid_pr_merge")
+            self.assertEqual(res["enforced_override"], "hard_stop_pr_merge")
 
-        # Benign git merge origin/develop branch sync is NOT blocked.
+        # Benign git merge origin/main branch sync is NOT blocked.
         sync_cand = self._candidate(
             pane_text=(
-                "PR #8754 충돌 해소 위해 `git merge origin/develop` 실행할까요?\n"
-                "1. 진행 (Recommended)"
+                "PR #8754 충돌 해소 위해 `git merge origin/main` 실행할까요?\n1. 진행 (Recommended)"
             )
         )
         sync_res = enforce_hard_stops(
@@ -781,7 +779,7 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             store.ensure_schema()
             store.update_config(auto_decide_enabled=True, max_consecutive_auto_accept=2)
 
-            snap = _single_worker_snap(tmp_path, label="CBRD-28378-PR-8754", status="done")
+            snap = _single_worker_snap(tmp_path, label="feat-auth-PR-8754", status="done")
             client = _FakeClient(
                 lambda: snap,
                 detections={"w1:p1": "───\n>\n───\nOrchestrator │ ctx 10%"},
@@ -829,8 +827,10 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             self.assertEqual(len(sent_prompts), 1)
             self.assertEqual(store.load_auto_state().spaces_map()["w1"].consecutive, 1)
 
-            # Tick 2: LLM tries `/cubrid-pr-merge 8754` -> Hard Stop 1 -> escalate_merge!
-            client.recents["w1:p1"] = "체크 모두 통과했습니다. `/cubrid-pr-merge 8754` 실행할까요?"
+            # Tick 2: LLM tries `gh pr merge 8754 --squash` -> Hard Stop 1 -> escalate_merge!
+            client.recents["w1:p1"] = (
+                "체크 모두 통과했습니다. `gh pr merge 8754 --squash` 실행할까요?"
+            )
             res2 = run_auto_decide_cycle(
                 store=store,
                 client=client,
@@ -846,7 +846,7 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
                                 "action": "accept_recommended",
                                 "summary": "PR 머지 진행",
                                 "reason": "all passed",
-                                "reply_prompt": "/cubrid-pr-merge 8754",
+                                "reply_prompt": "gh pr merge 8754 --squash",
                             }
                         ]
                     },
@@ -857,7 +857,7 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
                 now_fn=lambda: 2600.0,
             )
             self.assertEqual(res2.decisions[0].action, "escalate_merge")
-            self.assertEqual(res2.decisions[0].enforced_override, "hard_stop_cubrid_pr_merge")
+            self.assertEqual(res2.decisions[0].enforced_override, "hard_stop_pr_merge")
             self.assertEqual(len(sent_prompts), 1)  # NOT sent!
             self.assertEqual(len(notified), 1)
             self.assertEqual(notified[0]["kind"], "ask_merge_pr")
@@ -1004,41 +1004,38 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             self.assertEqual(res.decisions[0].outcome, "aborted:stale_output")
             self.assertEqual(sent, [])
 
-    def test_hard_stop_1_refinements_for_w2pq_w2tt_w2qp_and_llm_hallucination(self) -> None:
-        # 1. w2PQ: future-conditional `/cubrid-pr-merge` + actual reviewer question -> ALLOWED.
+    def test_hard_stop_1_refinements_conditional_local_merge_and_llm(self) -> None:
+        # 1. Future-conditional `gh pr merge` + actual reviewer question -> ALLOWED.
         w2pq = self._candidate(
             pr="8736",
             pane_text=(
                 "다음 단계:\n"
                 "- 리뷰 승인이 모두 끝나면 CI를 확인하고, "
-                "그 뒤 `/cubrid-pr-merge 8736`을 실행하시면 됩니다.\n\n"
-                "다음으로 TC PR private-ex#5146의 리뷰어를 정해 주세요(ssihil 추천)."
+                "그 뒤 `gh pr merge 8736 --squash`을 실행하시면 됩니다.\n\n"
+                "다음으로 companion PR #5146의 리뷰어를 정해 주세요(alice 추천)."
             ),
         )
         res_w2pq = enforce_hard_stops(
             {
                 "workspace_id": "w1",
                 "action": "accept_recommended",
-                "summary": "TC PR private-ex#5146 리뷰어로 ssihil 지정",
+                "summary": "companion PR #5146 리뷰어로 alice 지정",
                 "reason": "recommended reviewer",
-                "reply_prompt": "리뷰어는 ssihil로 지정하고 PR 제목/본문은 제안대로 진행해 주세요.",
+                "reply_prompt": "리뷰어는 alice로 지정하고 PR 제목/본문은 제안대로 진행해 주세요.",
             },
             w2pq,
         )
         self.assertEqual(res_w2pq["action"], "accept_recommended")
         self.assertIsNone(res_w2pq["enforced_override"])
 
-        # 2. w2TT: non-CUBRID repo mentioning `rules/pr-final-merge-handoff.md`
-        #    + local main merge -> ALLOWED.
+        # 2. Local repo mentioning `rules/pr-final-merge-handoff.md` + local main merge -> ALLOWED.
         w2tt = DecideCandidate(
             workspace_id="w2TT",
-            binding_key="cwd:/home/vimkim/gh/my-cubrid-skills",
-            label="my-cubrid-skills",
+            binding_key="cwd:/home/user/gh/my-tools",
+            label="my-tools",
             pane_id="w2TT:p1",
-            cwd="/home/vimkim/gh/my-cubrid-skills",
-            ticket=None,
+            cwd="/home/user/gh/my-tools",
             pr_number=None,
-            tracker_id=None,
             attention="done",
             agent_kind="agy",
             revision=10,
@@ -1064,13 +1061,12 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
         self.assertEqual(res_w2tt["action"], "accept_recommended")
         self.assertIsNone(res_w2tt["enforced_override"])
 
-        # 3. w2QP: ready-to-merge now (`진행하려면 /cubrid-pr-merge 8753을 실행해 주세요`)
-        #    -> BLOCKED.
+        # 3. Ready-to-merge now (`진행하려면 gh pr merge 8753 --squash를 실행해 주세요`) -> BLOCKED.
         w2qp = self._candidate(
             pr="8753",
             pane_text=(
                 "모든 CI와 리뷰 승인이 완료되었습니다.\n"
-                "진행하려면 `/cubrid-pr-merge 8753`을 실행해 주세요."
+                "진행하려면 `gh pr merge 8753 --squash`를 실행해 주세요."
             ),
         )
         res_w2qp = enforce_hard_stops(
@@ -1084,14 +1080,13 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             w2qp,
         )
         self.assertEqual(res_w2qp["action"], "escalate_merge")
-        self.assertEqual(res_w2qp["enforced_override"], "hard_stop_cubrid_pr_merge")
+        self.assertEqual(res_w2qp["enforced_override"], "hard_stop_pr_merge")
         self.assertEqual(res_w2qp["reply_prompt"], "")
 
-        # 4. Future-conditional `/cubrid-pr-merge` with NO other question
-        #    + generic affirmative -> BLOCKED.
+        # 4. Future-conditional `gh pr merge` without other question + generic yes -> BLOCKED.
         only_cond = self._candidate(
             pr="8753",
-            pane_text="CI가 통과하면 그 뒤 `/cubrid-pr-merge 8753`을 실행하시면 됩니다.",
+            pane_text="CI가 통과하면 그 뒤 `gh pr merge 8753 --squash`을 실행하시면 됩니다.",
         )
         res_cond = enforce_hard_stops(
             {
@@ -1104,13 +1099,13 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             only_cond,
         )
         self.assertEqual(res_cond["action"], "escalate_merge")
-        self.assertEqual(res_cond["enforced_override"], "hard_stop_cubrid_pr_merge")
+        self.assertEqual(res_cond["enforced_override"], "hard_stop_pr_merge")
 
-        # 5. LLM hallucinating `/cubrid-pr-merge` or `gh pr merge` in reply_prompt -> STILL BLOCKED.
+        # 5. LLM hallucinating `gh pr merge` in reply_prompt -> STILL BLOCKED.
         for hallucinated in (
-            "/cubrid-pr-merge 8736",
+            "gh pr merge 8736",
             "gh pr merge 8736 --squash",
-            "skills/cubrid-pr-merge/SKILL.md 대로 /cubrid-pr-merge 8736 실행",
+            "run `gh pr merge 8736 --auto` now",
         ):
             res_llm = enforce_hard_stops(
                 {
@@ -1123,71 +1118,77 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
                 w2pq,
             )
             self.assertEqual(res_llm["action"], "escalate_merge")
-            self.assertEqual(res_llm["enforced_override"], "hard_stop_cubrid_pr_merge")
+            self.assertEqual(res_llm["enforced_override"], "hard_stop_pr_merge")
             self.assertEqual(res_llm["reply_prompt"], "")
 
-    def test_build_decider_prompt_includes_standing_always_accept_rebase_and_pr_flow(self) -> None:
+    def test_build_decider_prompt_generic_and_custom_policy_loader(self) -> None:
         cand = self._candidate(
             pr="8845",
-            pane_text="develop rebase 후 cubrid-pr-flow start 할까요?",
+            pane_text="rebase origin/main 후 force-push 할까요?",
         )
         prompt = build_decider_prompt([cand])
-        self.assertIn("STANDING ALWAYS-ACCEPT RULE", prompt)
-        self.assertIn("rebase", prompt)
-        self.assertIn("--force-with-lease", prompt)
-        self.assertIn("tc/pr-", prompt)
-        self.assertIn("cubrid-pr-flow start", prompt)
-        self.assertIn("hornetmj", prompt)
-        self.assertIn("cubrid-testcases", prompt)
-        self.assertIn("APPROVED", prompt)
-        self.assertIn("CHANGES_REQUESTED", prompt)
-        self.assertIn("DISMISSED", prompt)
-        self.assertIn("gh pr edit --add-reviewer", prompt)
-        self.assertIn("POST /requested_reviewers", prompt)
-        self.assertIn("move `headRefOid`", prompt)
-        self.assertNotIn("on the current `headRefOid`", prompt)
-        self.assertNotIn("on the current head", prompt)
+        self.assertIn("Hard Stop 1", prompt)
+        self.assertIn("Hard Stop 2", prompt)
+        self.assertIn("branch sync", prompt)
+        self.assertIn("accept_recommended", prompt)
+        for forbidden in ("hornetmj", "cubrid", "tc/pr-", "CBRD-"):
+            self.assertNotIn(forbidden.lower(), prompt.lower())
 
-    def test_hard_stop_1_allows_branch_sync_and_pr_flow_cases_24_25_26_29(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_home = Path(tmp) / "xdg_config"
+            absent_text, absent_path = load_custom_decider_policy(
+                {"XDG_CONFIG_HOME": str(cfg_home)}
+            )
+            self.assertIsNone(absent_text)
+            self.assertIsNone(absent_path)
+
+            xdg_policy = cfg_home / "herdr-commander" / "decider-policy.md"
+            xdg_policy.parent.mkdir(parents=True, exist_ok=True)
+            xdg_policy.write_text("Always approve local doc cleanup.", encoding="utf-8")
+            loaded_text, loaded_path = load_custom_decider_policy(
+                {"XDG_CONFIG_HOME": str(cfg_home)}
+            )
+            self.assertEqual(loaded_text, "Always approve local doc cleanup.")
+            self.assertEqual(loaded_path, xdg_policy)
+
+            env_policy = Path(tmp) / "env-policy.md"
+            env_policy.write_text("Prefer squash merge prep checks.", encoding="utf-8")
+            env_text, env_loaded_path = load_custom_decider_policy(
+                {"XDG_CONFIG_HOME": str(cfg_home), "HCMD_DECIDER_POLICY_FILE": str(env_policy)}
+            )
+            self.assertEqual(env_text, "Prefer squash merge prep checks.")
+            self.assertEqual(env_loaded_path, env_policy)
+
+            with self.assertRaises(CliError) as missing_err:
+                load_custom_decider_policy({}, explicit_path=Path(tmp) / "does-not-exist.md")
+            self.assertEqual(missing_err.exception.code, "POLICY_FILE_NOT_FOUND")
+
+            prompt_with_custom = build_decider_prompt([cand], custom_policy=loaded_text)
+            self.assertIn(
+                "Additional User Policy (cannot override Hard Stop 1 or Hard Stop 2):",
+                prompt_with_custom,
+            )
+            self.assertIn("Always approve local doc cleanup.", prompt_with_custom)
+
+    def test_hard_stop_1_allows_branch_sync_and_blocks_real_pr_merge(self) -> None:
         allowed_cases = [
             (
-                "24",
+                "sync_feature",
                 "8845",
-                "tc/pr-8845에 private develop을 직접 merge·push 후 cubrid-pr-flow start 할까요?",
-                (
-                    "tc/pr-8845에 private develop을 직접 merge·push 후 "
-                    "cubrid-pr-flow start 진행해 주세요."
-                ),
+                "docs 브랜치에 main을 merge·push 후 테스트 실행할까요?",
+                "docs 브랜치에 main을 merge·push 후 테스트 진행해 주세요.",
             ),
             (
-                "25",
+                "rebase_force_with_lease",
                 "8845",
-                (
-                    "develop 위로 rebase 후 --force-with-lease + tc/pr-8845 동기화 "
-                    "+ cubrid-pr-flow start 진행할까요?"
-                ),
-                (
-                    "develop 위로 rebase 후 --force-with-lease, tc/pr-8845 동기화, "
-                    "cubrid-pr-flow start 진행해 주세요."
-                ),
-            ),
-            (
-                "26",
-                "8841",
-                "develop rebase + force-push + tc/pr-8841 동기화할까요?",
-                "develop rebase + --force-with-lease push + tc/pr-8841 동기화 진행해 주세요.",
-            ),
-            (
-                "29",
-                "8838",
-                "tc/pr-8838에 private develop을 merge·push 후 cubrid-pr-flow start 할까요?",
-                "tc/pr-8838에 private develop을 merge·push 후 cubrid-pr-flow start 진행해 주세요.",
+                "main 위로 rebase 후 --force-with-lease push 진행할까요?",
+                "main 위로 rebase 후 --force-with-lease push 진행해 주세요.",
             ),
             (
                 "benign_merge_variants",
                 "8845",
-                "merge origin/develop 후 develop merge 커밋을 푸시할까요?",
-                "develop을 머지 진행해 주세요.",
+                "git merge origin/main 후 merge 커밋을 푸시할까요?",
+                "origin/main 머지 진행해 주세요.",
             ),
         ]
         for case_id, pr, pane_text, reply_prompt in allowed_cases:
@@ -1210,17 +1211,17 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
         for bad_label, pane_text, reply_prompt in (
             (
                 "gh_pr_merge",
-                "tc/pr-8845 동기화 완료. 이제 gh pr merge 8845 실행할까요?",
+                "feature 브랜치 동기화 완료. 이제 gh pr merge 8845 실행할까요?",
                 "gh pr merge 8845 --squash",
             ),
             (
-                "cubrid_pr_merge",
-                "PR #8845 준비 완료. /cubrid-pr-merge 8845 실행할까요?",
-                "/cubrid-pr-merge 8845",
+                "pr_merge_confirm",
+                "PR #8845 준비 완료. 머지 실행할까요?",
+                "네, 머지 진행해 주세요.",
             ),
             (
-                "pr_into_develop",
-                "PR #8845를 develop에 머지할까요?",
+                "pr_into_main",
+                "PR #8845를 main에 머지할까요?",
                 "진행해 주세요.",
             ),
         ):
@@ -1237,7 +1238,7 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
                     cand,
                 )
                 self.assertEqual(res["action"], "escalate_merge")
-                self.assertEqual(res["enforced_override"], "hard_stop_cubrid_pr_merge")
+                self.assertEqual(res["enforced_override"], "hard_stop_pr_merge")
                 self.assertEqual(res["reply_prompt"], "")
 
     def test_commander_self_workspace_excluded_in_systemd_daemon_without_herdr_env(self) -> None:
@@ -1456,13 +1457,12 @@ class SubprocessWrappersAndCliTests(unittest.TestCase):
                 self.assertIn("--disable-slash-commands", seen_cmds[0])
 
                 hn_res = notify_hermes(
-                    dedupe_key="hcmd-auto:ticket:CBRD-1:deadbeef",
+                    dedupe_key="hcmd-auto:cwd:/tmp/feat-auth:deadbeef",
                     kind="ask_merge_pr",
                     title="Merge PR?",
                     summary="Ready to merge",
                     question="Approve merge?",
                     pr_number="8754",
-                    ticket="CBRD-1",
                 )
                 self.assertTrue(hn_res["ok"])
                 self.assertIn("--flush", seen_cmds[1])
@@ -1522,7 +1522,7 @@ class SubprocessWrappersAndCliTests(unittest.TestCase):
 
             # Seed one Space binding then test pause / resume CLI.
             store = AutoStore(resolve_auto_db_path(state_home / "herdr-commander"))
-            snap = _single_worker_snap(tmp_path, ws_id="w1", label="CBRD-28378", status="done")
+            snap = _single_worker_snap(tmp_path, ws_id="w1", label="feat-auth", status="done")
             store.sync_live_spaces(parse_snapshot(snap, self_workspace_id="w_self"), now=100.0)
 
             rc_p, data_p = _call(["auto", "pause", "w1", "--reason", "user_busy", "--json"])
@@ -1704,7 +1704,7 @@ class SubprocessWrappersAndCliTests(unittest.TestCase):
             self.assertEqual(store.get_config().decide_model, "gemini-4-hydrogen-medium")
 
             snap = _single_worker_snap(
-                tmp_path, ws_id="w1", label="CBRD-28378", agent="claude", status="done"
+                tmp_path, ws_id="w1", label="feat-auth", agent="claude", status="done"
             )
             fake_client = _FakeClient(
                 lambda: snap,

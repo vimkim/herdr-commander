@@ -37,13 +37,13 @@ status:
 status-all:
     uv run hcmd status --all-tabs
 
-# Show worker workspaces with busy verification and tracker correlation.
+# Show worker workspaces with busy verification.
 workers:
-    uv run hcmd status --workers-only --verify-busy --with-tracker
+    uv run hcmd status --workers-only --verify-busy
 
 # Show only worker workspaces needing attention.
 attention:
-    uv run hcmd status --workers-only --attention-only --verify-busy --with-tracker
+    uv run hcmd status --workers-only --attention-only --verify-busy
 
 # Show compact tab-separated status summary.
 plain:
@@ -51,7 +51,7 @@ plain:
 
 # Show commander preflight JSON status for worker workspaces.
 status-json:
-    uv run hcmd status --workers-only --verify-busy --with-tracker --json
+    uv run hcmd status --workers-only --verify-busy --json
 
 # Show non-blocking worker digest with attention/done peek snippets.
 digest:

@@ -384,8 +384,8 @@ class CliContractTests(unittest.TestCase):
                         "--socket",
                         str(sock_path),
                         "find",
-                        "--ticket",
-                        "CBRD-10003",
+                        "--label",
+                        "worker-docs",
                         "--verify-busy",
                         "--json",
                     ],
@@ -404,8 +404,8 @@ class CliContractTests(unittest.TestCase):
                         "--socket",
                         str(sock_path),
                         "find",
-                        "--ticket",
-                        "CBRD-10002",
+                        "--label",
+                        "cli-tools",
                         "--json",
                     ],
                     env={"HERDR_WORKSPACE_ID": "w4"},
@@ -523,8 +523,8 @@ class CliContractTests(unittest.TestCase):
                         "--socket",
                         str(sock_path),
                         "ensure",
-                        "--ticket",
-                        "CBRD-10003",
+                        "--label",
+                        "worker-docs",
                         "--on-existing",
                         "fail",
                         "--json",
@@ -548,8 +548,8 @@ class CliContractTests(unittest.TestCase):
                         "--socket",
                         str(sock_path),
                         "ensure",
-                        "--ticket",
-                        "CBRD-10002",
+                        "--label",
+                        "cli-tools",
                         "--on-existing",
                         "fail",
                         "--json",
@@ -620,7 +620,6 @@ class CliContractTests(unittest.TestCase):
                         "--socket",
                         str(sock_path),
                         "digest",
-                        "--no-tracker",
                         "--json",
                     ],
                     env={"HERDR_WORKSPACE_ID": "w4"},
@@ -640,7 +639,6 @@ class CliContractTests(unittest.TestCase):
                         "--socket",
                         str(sock_path),
                         "digest",
-                        "--no-tracker",
                         "--peek-lines",
                         "0",
                         "--plain",
@@ -649,7 +647,7 @@ class CliContractTests(unittest.TestCase):
                 )
                 self.assertEqual(digest_plain.returncode, 0, digest_plain.stderr)
                 self.assertIn(
-                    "w1\tdone\tagy\t+2t/2p(1!,1w)\tCBRD-10001\t-\tCBRD-10001-demo\t0",
+                    "w1\tdone\tagy\t+2t/2p(1!,1w)\tapi-server\t0",
                     digest_plain.stdout,
                 )
 
@@ -658,7 +656,6 @@ class CliContractTests(unittest.TestCase):
                         "--socket",
                         str(sock_path),
                         "digest",
-                        "--no-tracker",
                         "--no-color",
                     ],
                     env={"HERDR_WORKSPACE_ID": "w4"},
@@ -666,7 +663,9 @@ class CliContractTests(unittest.TestCase):
                 self.assertEqual(digest_human.returncode, 0, digest_human.stderr)
                 self.assertIn("Workers: 5", digest_human.stdout)
                 self.assertIn("sub_tabs_blocked=1", digest_human.stdout)
-                self.assertIn("[blocked sub-tab 3 tc-pr-1234 (w1:t4/w1:p4)]", digest_human.stdout)
+                self.assertIn(
+                    "[blocked sub-tab 3 review-pr-1234 (w1:t4/w1:p4)]", digest_human.stdout
+                )
 
                 peek_tab = run_cli(
                     [
@@ -675,7 +674,7 @@ class CliContractTests(unittest.TestCase):
                         "peek",
                         "w1",
                         "--tab",
-                        "3 tc-pr-1234",
+                        "3 review-pr-1234",
                         "--json",
                     ],
                     env={"HERDR_WORKSPACE_ID": "w4"},
@@ -704,13 +703,13 @@ class CliContractTests(unittest.TestCase):
         from herdr_commander.cli import build_parser
 
         parser = build_parser()
-        ns_ensure = parser.parse_args(["ensure", "--ticket", "CBRD-10001", "--no-trust"])
+        ns_ensure = parser.parse_args(["ensure", "--label", "api-server", "--no-trust"])
         ns_tab = parser.parse_args(["tab", "spawn", "--label", "ci", "--no-trust"])
         ns_pane = parser.parse_args(["pane", "spawn", "--no-trust"])
         self.assertFalse(ns_ensure.auto_trust)
         self.assertFalse(ns_tab.auto_trust)
         self.assertFalse(ns_pane.auto_trust)
-        self.assertTrue(parser.parse_args(["ensure", "--ticket", "CBRD-10001"]).auto_trust)
+        self.assertTrue(parser.parse_args(["ensure", "--label", "api-server"]).auto_trust)
 
     def test_digest_since_last_compact_and_cursor_flags(self) -> None:
         snapshot = copy.deepcopy(json.loads(FIXTURE_PATH.read_text(encoding="utf-8")))
@@ -745,7 +744,6 @@ class CliContractTests(unittest.TestCase):
                         "--cursor",
                         "test-slot",
                         "--compact",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
@@ -767,7 +765,6 @@ class CliContractTests(unittest.TestCase):
                         "--cursor",
                         "test-slot",
                         "--compact",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
@@ -798,7 +795,6 @@ class CliContractTests(unittest.TestCase):
                         "test-slot",
                         "--no-advance",
                         "--no-verify-busy",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
@@ -819,7 +815,6 @@ class CliContractTests(unittest.TestCase):
                         "--cursor",
                         "test-slot",
                         "--no-verify-busy",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
@@ -839,7 +834,6 @@ class CliContractTests(unittest.TestCase):
                         "--cursor",
                         "test-slot",
                         "--reset-cursor",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
@@ -956,8 +950,8 @@ class CliContractTests(unittest.TestCase):
                         "send",
                         "w2",
                         "--kickoff",
-                        "--tracker",
-                        "1124",
+                        "--context",
+                        "Tracker: #1124",
                         "--context",
                         "Use flock",
                         "--prompt",
@@ -978,8 +972,8 @@ class CliContractTests(unittest.TestCase):
                         str(sock_path),
                         "send",
                         "w2",
-                        "--tracker",
-                        "1124",
+                        "--context",
+                        "Use flock",
                         "--prompt",
                         "hi",
                         "--json",
@@ -1044,7 +1038,6 @@ class CliContractTests(unittest.TestCase):
                         "--since-last",
                         "--cursor",
                         "staged-slot",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
@@ -1085,7 +1078,6 @@ class CliContractTests(unittest.TestCase):
                         "--no-advance",
                         "--cursor",
                         "staged-slot",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
@@ -1121,7 +1113,6 @@ class CliContractTests(unittest.TestCase):
                         "--since-last",
                         "--cursor",
                         "staged-slot",
-                        "--no-tracker",
                         "--json",
                     ],
                     env=env,
