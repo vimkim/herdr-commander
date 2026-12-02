@@ -3603,7 +3603,7 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
                 f"(or `--cursor {cursor_name}` if named)."
             ),
             (
-                "2. Complete `/herdr-commander-init` (or `/hcmd-init`) reconciliation, "
+                "2. Complete `/hcmd-init` reconciliation, "
                 f"then retire the old pane with `hcmd rotate --ack {old_pane} --json`."
             ),
             resume_step_3,
@@ -3680,7 +3680,7 @@ def build_rotate_bootstrap_prompt(
     )
     return (
         f"Commander context rotation handoff{model_hint}: read `{handoff_md_path}` first.\n"
-        "1. Follow `/herdr-commander-init` (alias `/hcmd-init`) handoff resume procedure.\n"
+        "1. Follow `/hcmd-init` handoff resume procedure.\n"
         f"2. Run `hcmd digest --since-last --no-advance{cursor_hint} --compact --json` "
         "to inspect live Spaces without dropping deltas.\n"
         "3. ONLY AFTER init completes cleanly, retire the previous pane with "

@@ -40,7 +40,7 @@
 - Enforces cooldown (default `300s`, `--force` to bypass) to prevent crash loops.
 - Writes `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/handoff/<ws>.{json,md}` with `generation`, `cursor_name`, `rotate_ctx`, `auto_config`, `pending_decisions`, `note`, and `auto-audit.jsonl` tail.
 - Launches successor (`ay` default), sends bootstrap prompt, and verifies `working` status while leaving the retiring pane alive (`status: "pending_ack"`).
-- Successor pane completes `/herdr-commander-init` (`/hcmd-init`), then executes `hcmd rotate --ack <old_pane_id>` — verified against `handoff/<ws>.json` (`CANNOT_ACK_SELF` and `HANDOFF_MISMATCH` guards) before closing the old pane.
+- Successor pane completes `/hcmd-init`, then executes `hcmd rotate --ack <old_pane_id>` — verified against `handoff/<ws>.json` (`CANNOT_ACK_SELF` and `HANDOFF_MISMATCH` guards) before closing the old pane.
 
 ### 2.6 Minimal Commander Context Envelope (`hcmd send --kickoff`)
 - `hcmd send --kickoff [--tracker ID] [--context TEXT]...` prepends an 8–10 line envelope for initial Space Lead dispatch: Space Lead (`tabs[0]`) + Commander identity, human-in-the-loop Tab 1 note, `hcmd tab` (max 8) + single-writer hygiene, external-write boundary, optional tracker/context guardrails, and `Status / Summary / Evidence / Decision / Next` reporting rule.
@@ -50,7 +50,7 @@
 
 | Skill | Responsibility |
 | --- | --- |
-| `herdr-commander-init` / `hcmd-init` | Canonical session bootstrap, dedup, kickoff briefs, and `--handoff` rotation takeover |
+| `hcmd-init` | Canonical session bootstrap, dedup, kickoff briefs, and `--handoff` rotation takeover |
 | `hcmd-check` | Lean delta harvest (`digest --since-last --compact`), `cubrid-tcr` reverse join, Korean decision-first brief |
 | `hcmd-auto` | Event-driven watch loop (`wait --since-last ...`), fail-closed allowlist/blocklist, `auto-audit.jsonl`, 3x circuit breaker, `--rotate-ctx 30` self-rotation |
-| `herdr-commander` | Backward-compatible wrapper delegating to the specialized skills above |
+| `herdr-commander` | User-only quick-reference guide explaining `hcmd-init`, `hcmd-check`, and `hcmd-auto` |

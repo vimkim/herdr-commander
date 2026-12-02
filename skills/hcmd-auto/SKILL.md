@@ -172,7 +172,7 @@ When `data.self_context.should_rotate == true` (or `data.should_rotate == true` 
    hcmd rotate --rotate-ctx 20 [--rotate-tokens 60k] --model gemini-4-hydrogen-medium [--cursor <name>] [--auto-config "<summary>"] [--note "<3-5 line rolling summary>"] [--decision "..."] --json
    # or Claude lightweight: hcmd rotate --launcher ai-round --model sonnet --effort low --rotate-ctx 20 ... --json
    ```
-4. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then **stop issuing commands and yield** — do NOT close yourself or call `--ack` from the old pane. The successor pane runs `/herdr-commander-init` (`/hcmd-init`), verifies state, runs `hcmd rotate --ack <old_pane_id> --json`, and resumes the explicit foreground `/hcmd-auto` `hcmd wait` loop. (On launch/kickoff failure, `hcmd rotate` automatically closes the broken pane and marks handoff `failed` without locking the 300s cooldown.)
+4. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then **stop issuing commands and yield** — do NOT close yourself or call `--ack` from the old pane. The successor pane runs `/hcmd-init`, verifies state, runs `hcmd rotate --ack <old_pane_id> --json`, and resumes the explicit foreground `/hcmd-auto` `hcmd wait` loop. (On launch/kickoff failure, `hcmd rotate` automatically closes the broken pane and marks handoff `failed` without locking the 300s cooldown.)
 5. If `ROTATE_COOLDOWN_ACTIVE` is returned (within 300s of prior completed/pending rotation), report the remaining cooldown to the user and stop autonomous looping instead of thrashing.
 
 ## 7. Token Economy Rules

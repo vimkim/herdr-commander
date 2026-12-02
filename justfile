@@ -59,6 +59,16 @@ install-skills:
         printf 'Installed skill %s -> %s\n' "$name" "$agents_dir/$name"
     done
 
+    retired_skills=(herdr-commander-init)
+    for retired in "${retired_skills[@]}"; do
+        for dir in "$agents_dir" "$claude_dir" "$codex_dir" "$agy_dir"; do
+            if [ -L "$dir/$retired" ] || [ -e "$dir/$retired" ]; then
+                rm -rf "${dir:?}/${retired:?}"
+                printf 'Removed retired skill %s\n' "$dir/$retired"
+            fi
+        done
+    done
+
 # Check lint and formatting.
 lint:
     uv run ruff check .

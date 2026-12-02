@@ -10,7 +10,6 @@ JUSTFILE_PATH = REPO_ROOT / "justfile"
 
 EXPECTED_SKILLS = (
     "herdr-commander",
-    "herdr-commander-init",
     "hcmd-init",
     "hcmd-check",
     "hcmd-auto",
@@ -39,18 +38,28 @@ class SkillPackagingTests(unittest.TestCase):
             self.assertTrue(meta.get("description"))
             self.assertTrue(body.strip())
 
-    def test_hcmd_init_matches_herdr_commander_init(self) -> None:
-        canonical = (SKILL_ROOT / "herdr-commander-init" / "SKILL.md").read_text(encoding="utf-8")
-        alias = (SKILL_ROOT / "hcmd-init" / "SKILL.md").read_text(encoding="utf-8")
-        meta_c, body_c = _split_frontmatter(canonical)
-        meta_a, body_a = _split_frontmatter(alias)
-        self.assertEqual(meta_c.get("description"), meta_a.get("description"))
-        self.assertEqual(body_c, body_a)
+    def test_herdr_commander_is_user_only_guide_skill(self) -> None:
+        guide_text = (SKILL_ROOT / "herdr-commander" / "SKILL.md").read_text(encoding="utf-8")
+        meta, body = _split_frontmatter(guide_text)
+        self.assertEqual(meta.get("disable-model-invocation"), "true")
+        for skill_name in ("hcmd-init", "hcmd-check", "hcmd-auto"):
+            self.assertIn(skill_name, body)
+        self.assertRegex(body, r"(?i)explanation-only.*do not run")
+
+        openai_yaml = SKILL_ROOT / "herdr-commander" / "agents" / "openai.yaml"
+        self.assertTrue(openai_yaml.is_file())
+        self.assertIn("allow_implicit_invocation: false", openai_yaml.read_text(encoding="utf-8"))
+
+        self.assertFalse((SKILL_ROOT / "herdr-commander-init").exists())
+        for skill_name in ("hcmd-auto", "hcmd-init"):
+            text = (SKILL_ROOT / skill_name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertNotIn("herdr-commander-init", text)
 
     def test_justfile_install_skill_iterates_over_skill_glob(self) -> None:
         just_text = JUSTFILE_PATH.read_text(encoding="utf-8")
         self.assertIn('for src in "$skill_root"/*', just_text)
         self.assertIn('[ -d "$src" ] && [ -f "$src/SKILL.md" ]', just_text)
+        self.assertIn("retired_skills=(herdr-commander-init)", just_text)
 
     def test_hcmd_auto_documents_standing_allowlist_guardrails(self) -> None:
         text = (SKILL_ROOT / "hcmd-auto" / "SKILL.md").read_text(encoding="utf-8")

@@ -2009,6 +2009,8 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         )
         self.assertIn("explicit foreground `/hcmd-auto` `hcmd wait`", fg_prompt)
         self.assertIn("--rotate-tokens 60000", fg_prompt)
+        self.assertIn("/hcmd-init", fg_prompt)
+        self.assertNotIn("/herdr-commander-init", fg_prompt)
 
         md_fg = render_handoff_markdown(
             {
@@ -2026,6 +2028,8 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         )
         self.assertIn("explicit foreground `/hcmd-auto` `hcmd wait`", md_fg)
         self.assertIn("--rotate-tokens 60000", md_fg)
+        self.assertIn("/hcmd-init", md_fg)
+        self.assertNotIn("/herdr-commander-init", md_fg)
         self.assertIn("**Status**: `failed`", md_fg)
 
         # Rollback on launch failure closes new pane and writes no handoff.
