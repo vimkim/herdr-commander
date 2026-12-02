@@ -568,7 +568,8 @@ def create_workspace_cubrid_pr(pr_number: str, *, timeout: float = 180.0) -> dic
     `--reuse` makes a retry after a timed-out first attempt converge on the existing
     review worktree instead of failing `ALREADY_EXISTS`. `--no-herdr` stops
     `cubrid-worktree` from adding the review as a tab of the ticket's implementation
-    Space; `hcmd ensure --pr` places the worktree in its own isolated `PR-<N>` Space.
+    Space; `hcmd ensure --pr` places the worktree in its own isolated
+    `<TICKET>-pr-<N>` Space (falling back to `PR-<N>` when the PR title has no ticket).
     """
     raw = _run_subprocess(
         ["cubrid-worktree", "review", pr_number, "--reuse", "--no-herdr", "--json"],

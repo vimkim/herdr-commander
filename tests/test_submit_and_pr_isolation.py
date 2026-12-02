@@ -271,18 +271,24 @@ def _ticket_space_snapshot(*, lead_cwd: str = "/tmp/cb/CBRD-28281") -> dict:
     )
 
 
-def _with_pr_space(snapshot: dict, *, agent_kind: str | None = None) -> dict:
+def _with_pr_space(
+    snapshot: dict,
+    *,
+    label: str = "CBRD-28281-pr-8493",
+    cwd: str = REVIEW_CWD,
+    agent_kind: str | None = None,
+) -> dict:
     return _append_workspace(
         snapshot,
         workspace_id="w8",
-        label="PR-8493",
+        label=label,
         number=8,
         tab_id="w8:t1",
         pane_id="w8:p1",
-        cwd=REVIEW_CWD,
+        cwd=cwd,
         agent_kind=agent_kind,
         agent_status="idle" if agent_kind else "unknown",
-        agent_name="pr-8493" if agent_kind else None,
+        agent_name=label.lower() if agent_kind else None,
         interactive_ready=agent_kind is not None,
     )
 
@@ -298,17 +304,32 @@ class SnapshotSequence:
         return snap
 
 
-def _ensure_pr(snapshots: list[dict], *, review_meta: dict, create_cwd, self_ws: str = "w7"):
+def _ensure_pr(
+    snapshots: list[dict],
+    *,
+    review_meta: dict,
+    create_cwd,
+    self_ws: str = "w7",
+    label: str | None = None,
+    started_names: list[str] | None = None,
+):
     before = snapshots[0]
     plan = plan_ensure(
         parse_snapshot(before, self_workspace_id=self_ws, path_exists=lambda _p: True),
-        label=None,
+        label=label,
         cwd=None,
         ticket=None,
         pr_number="8493",
         launcher_name="claude",
     )
     started: list[str] = []
+
+    def fake_start_agent(name: str, _kind: str, pane_id: str, _args: object, **_kw: object) -> dict:
+        started.append(pane_id)
+        if started_names is not None:
+            started_names.append(name)
+        return {}
+
     result = execute_ensure(
         plan,
         client=SnapshotSequence(snapshots),
@@ -316,7 +337,7 @@ def _ensure_pr(snapshots: list[dict], *, review_meta: dict, create_cwd, self_ws:
         create_ticket=lambda *_a, **_kw: AssertionError("ticket path not expected"),
         create_pr=lambda _pr: dict(review_meta),
         run_pane=lambda *_a: None,
-        start_agent=lambda _name, _kind, pane_id, _args, **_kw: started.append(pane_id) or {},
+        start_agent=fake_start_agent,
         env={},
         self_workspace_id=self_ws,
         sleep_fn=lambda _s: None,
@@ -349,6 +370,7 @@ class EnsurePrIsolationTests(unittest.TestCase):
         created = _with_pr_space(before)
         launched = _with_pr_space(before, agent_kind="claude")
         created_spaces: list[tuple[str, str]] = []
+        started_names: list[str] = []
 
         def create_cwd(label: str, cwd: str) -> dict:
             created_spaces.append((label, cwd))
@@ -364,25 +386,125 @@ class EnsurePrIsolationTests(unittest.TestCase):
                 "ticket": "CBRD-28281",
             },
             create_cwd=create_cwd,
+            started_names=started_names,
         )
         self.assertEqual(plan.workspace_action, "create_cubrid_pr")
-        self.assertEqual(created_spaces, [("PR-8493", REVIEW_CWD)])
+        self.assertEqual(created_spaces, [("CBRD-28281-pr-8493", REVIEW_CWD)])
         self.assertEqual(started, ["w8:p1"])
+        self.assertEqual(started_names, ["cbrd-28281-pr-8493"])
         self.assertEqual(result.workspace_id, "w8")
+        self.assertEqual(result.label, "CBRD-28281-pr-8493")
         self.assertEqual(result.pane_id, "w8:p1")
+        self.assertEqual(result.agent_name, "cbrd-28281-pr-8493")
         self.assertNotEqual(result.pane_id, "w7:p1")
 
     def test_retry_reuses_existing_pr_space_without_creating_another(self) -> None:
         existing = _with_pr_space(_ticket_space_snapshot(), agent_kind="claude")
-        # Plan stage already finds the PR-8493 Space; nothing is created.
+        # Plan stage already finds the CBRD-28281-pr-8493 Space; nothing is created.
         plan, result, started = _ensure_pr(
             [existing],
             review_meta={"cwd": REVIEW_CWD},
             create_cwd=lambda *_a: self.fail("must not create a second PR Space"),
         )
         self.assertEqual(plan.workspace_action, "reuse")
+        self.assertEqual(plan.label, "CBRD-28281-pr-8493")
         self.assertEqual(result.workspace_id, "w8")
+        self.assertEqual(result.label, "CBRD-28281-pr-8493")
+        self.assertEqual(result.agent_name, "cbrd-28281-pr-8493")
         self.assertEqual(started, [])
+
+    def test_falls_back_to_pr_label_when_review_has_no_ticket(self) -> None:
+        before = _ticket_space_snapshot()
+        no_ticket_cwd = "/tmp/cb/PR-8493"
+        created = _with_pr_space(before, label="PR-8493", cwd=no_ticket_cwd)
+        launched = _with_pr_space(before, label="PR-8493", cwd=no_ticket_cwd, agent_kind="claude")
+        created_spaces: list[tuple[str, str]] = []
+        started_names: list[str] = []
+
+        def create_cwd(label: str, cwd: str) -> dict:
+            created_spaces.append((label, cwd))
+            return {"workspace_id": "w8", "tab_id": "w8:t1", "pane_id": "w8:p1", "cwd": cwd}
+
+        plan, result, started = _ensure_pr(
+            [before, created, launched],
+            review_meta={"cwd": no_ticket_cwd, "ticket": None},
+            create_cwd=create_cwd,
+            started_names=started_names,
+        )
+        self.assertEqual(plan.workspace_action, "create_cubrid_pr")
+        self.assertEqual(created_spaces, [("PR-8493", no_ticket_cwd)])
+        self.assertEqual(started, ["w8:p1"])
+        self.assertEqual(started_names, ["pr-8493"])
+        self.assertEqual(result.label, "PR-8493")
+        self.assertEqual(result.agent_name, "pr-8493")
+
+    def test_ticket_present_normalizes_case_and_reuses_by_pr_label(self) -> None:
+        before = _ticket_space_snapshot()
+        ticket_only_cwd = "/tmp/cb/CBRD-28281"
+        created = _with_pr_space(before, label="CBRD-28281-pr-8493", cwd=ticket_only_cwd)
+        launched = _with_pr_space(
+            before, label="CBRD-28281-pr-8493", cwd=ticket_only_cwd, agent_kind="claude"
+        )
+        created_spaces: list[tuple[str, str]] = []
+        started_names: list[str] = []
+
+        def create_cwd(label: str, cwd: str) -> dict:
+            created_spaces.append((label, cwd))
+            return {"workspace_id": "w8", "tab_id": "w8:t1", "pane_id": "w8:p1", "cwd": cwd}
+
+        _plan, result, started = _ensure_pr(
+            [before, created, launched],
+            review_meta={"cwd": ticket_only_cwd, "ticket": " cbrd-28281 "},
+            create_cwd=create_cwd,
+            started_names=started_names,
+        )
+        self.assertEqual(created_spaces, [("CBRD-28281-pr-8493", ticket_only_cwd)])
+        self.assertEqual(started, ["w8:p1"])
+        self.assertEqual(started_names, ["cbrd-28281-pr-8493"])
+        self.assertEqual(result.label, "CBRD-28281-pr-8493")
+
+        reuse_plan = plan_ensure(
+            parse_snapshot(launched, self_workspace_id="w7", path_exists=lambda _p: True),
+            label=None,
+            cwd=None,
+            ticket=None,
+            pr_number="8493",
+            launcher_name="claude",
+        )
+        self.assertEqual(reuse_plan.workspace_action, "reuse")
+        self.assertEqual(reuse_plan.existing_workspace_id, "w8")
+        self.assertEqual(reuse_plan.label, "CBRD-28281-pr-8493")
+
+    def test_explicit_label_override_is_preserved_for_pr_space(self) -> None:
+        before = _ticket_space_snapshot()
+        created = _with_pr_space(before, label="custom-pr-review")
+        launched = _with_pr_space(before, label="custom-pr-review", agent_kind="claude")
+        created_spaces: list[tuple[str, str]] = []
+
+        def create_cwd(label: str, cwd: str) -> dict:
+            created_spaces.append((label, cwd))
+            return {"workspace_id": "w8", "tab_id": "w8:t1", "pane_id": "w8:p1", "cwd": cwd}
+
+        _plan, result, _started = _ensure_pr(
+            [before, created, launched],
+            review_meta={"cwd": REVIEW_CWD, "ticket": "CBRD-28281"},
+            create_cwd=create_cwd,
+            label="custom-pr-review",
+        )
+        self.assertEqual(created_spaces, [("custom-pr-review", REVIEW_CWD)])
+        self.assertEqual(result.label, "custom-pr-review")
+
+    def test_locate_ensured_pr_space_never_falls_back_to_ticket_space_without_wid(self) -> None:
+        before = _ticket_space_snapshot()
+        with self.assertRaises(CliError) as err:
+            _ensure_pr(
+                [before],
+                review_meta={"cwd": "/tmp/cb/missing-review-dir", "ticket": "CBRD-28281"},
+                create_cwd=lambda _label, _cwd: {},
+                self_ws="w4",
+            )
+        self.assertEqual(err.exception.code, "ENSURE_SPACE_MISSING")
+        self.assertIn("CBRD-28281-pr-8493", err.exception.message)
 
     def test_reuses_unlabelled_space_already_running_in_review_worktree(self) -> None:
         # A review worktree named after its ticket carries no `pr-N` token, so only the

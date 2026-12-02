@@ -625,7 +625,7 @@ class CliWiringRegressionTests(unittest.TestCase):
                 ns, FakeClient([snap0, snap0, snap1, snap2]), {}, "w4", self._JSON_MODE
             )
 
-        # hcmd owns placement: an isolated PR-<N> Space at the review worktree cwd.
+        # hcmd owns placement: an isolated PR-<N> Space when no ticket exists.
         self.assertEqual(created_spaces, [("PR-8539", "/tmp/pr-8539")])
         self.assertEqual(
             calls,
@@ -657,6 +657,99 @@ class CliWiringRegressionTests(unittest.TestCase):
         self.assertEqual(data["workspace_id"], "w7")
         self.assertEqual(data["agent_kind"], "codex")
         self.assertEqual(data["agent_name"], "pr-8539")
+
+    def test_ensure_pr_codex_with_ticket_uses_ticket_pr_label(self) -> None:
+        snap0 = load_fixture()
+        review_cwd = "/tmp/cb/CBRD-28539-pr-8539"
+        snap1 = _append_workspace(
+            snap0,
+            workspace_id="w7",
+            label="CBRD-28539-pr-8539",
+            number=7,
+            tab_id="w7:t1",
+            pane_id="w7:p1",
+            cwd=review_cwd,
+        )
+        snap2 = _append_workspace(
+            snap0,
+            workspace_id="w7",
+            label="CBRD-28539-pr-8539",
+            number=7,
+            tab_id="w7:t1",
+            pane_id="w7:p1",
+            cwd=review_cwd,
+            agent_kind="codex",
+            agent_status="idle",
+            agent_name="cbrd-28539-pr-8539",
+            interactive_ready=True,
+        )
+
+        calls: list[list[str]] = []
+
+        def fake_run(args: Sequence[str], **_kwargs: object) -> str:
+            argv = list(args)
+            calls.append(argv)
+            if argv[0] == "cubrid-worktree":
+                return json.dumps(
+                    {
+                        "data": {
+                            "herdr": {"status": "skipped"},
+                            "path": review_cwd,
+                            "ticket": "CBRD-28539",
+                        }
+                    }
+                )
+            if argv[:3] == ["herdr", "agent", "start"]:
+                return json.dumps({"result": {"agent": "codex"}})
+            raise AssertionError(f"Unexpected subprocess call: {argv}")
+
+        created_spaces: list[tuple[str, str]] = []
+
+        def fake_create_cwd(label: str, cwd: str) -> dict:
+            created_spaces.append((label, cwd))
+            return {"workspace_id": "w7", "tab_id": "w7:t1", "pane_id": "w7:p1", "cwd": cwd}
+
+        ns = build_parser().parse_args(["ensure", "--pr", "8539", "--launcher", "codex", "--json"])
+        with (
+            patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run),
+            patch("herdr_commander.cli.create_workspace_cwd", side_effect=fake_create_cwd),
+        ):
+            raw_out = _dispatch(
+                ns, FakeClient([snap0, snap0, snap1, snap2]), {}, "w4", self._JSON_MODE
+            )
+
+        self.assertEqual(created_spaces, [("CBRD-28539-pr-8539", review_cwd)])
+        self.assertEqual(
+            calls,
+            [
+                ["cubrid-worktree", "review", "8539", "--reuse", "--no-herdr", "--json"],
+                [
+                    "herdr",
+                    "agent",
+                    "start",
+                    "cbrd-28539-pr-8539",
+                    "--kind",
+                    "codex",
+                    "--pane",
+                    "w7:p1",
+                    "--timeout",
+                    "45000",
+                    "--",
+                    "--profile",
+                    "local",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                ],
+            ],
+        )
+        payload = json.loads(raw_out)
+        self.assertTrue(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["workspace_action"], "create_cubrid_pr")
+        self.assertEqual(data["agent_action"], "launch")
+        self.assertEqual(data["workspace_id"], "w7")
+        self.assertEqual(data["label"], "CBRD-28539-pr-8539")
+        self.assertEqual(data["agent_kind"], "codex")
+        self.assertEqual(data["agent_name"], "cbrd-28539-pr-8539")
 
     def test_ensure_ticket_claude_exercises_real_ticket_and_agent_start(self) -> None:
         snap0 = load_fixture()

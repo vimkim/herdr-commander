@@ -102,6 +102,16 @@ _OVERLAY_PATTERNS = (
 
 
 _PR_REVIEW_SPACE_REASONS = frozenset({"pr_label_match", "pr_cwd_match"})
+_PR_LOCATE_REASONS = frozenset(
+    {
+        "label_exact",
+        "label_ci_exact",
+        "cwd_exact",
+        "foreground_cwd_exact",
+        "pr_label_match",
+        "pr_cwd_match",
+    }
+)
 
 _SUBMIT_NUDGE_KEY = "enter"
 _SUBMIT_WINDOW_CAP = 3.0
@@ -814,9 +824,10 @@ def execute_ensure(
     spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
     target_space = _locate_ensured_space(spaces, plan, created_meta)
     if target_space is None or target_space.primary_pane is None:
+        missing_label = str(created_meta.get("label") or plan.label)
         raise CliError(
             "ENSURE_SPACE_MISSING",
-            f"Could not locate ensured workspace {plan.label!r} in Herdr snapshot.",
+            f"Could not locate ensured workspace {missing_label!r} in Herdr snapshot.",
             "Run `hcmd status` to inspect created workspaces.",
         )
     if plan.pr_number is not None and target_space.is_self:
@@ -892,6 +903,23 @@ def execute_ensure(
     return _build_ensure_result(plan, settled, agent_action="launch")
 
 
+def _resolve_pr_space_label(plan: EnsurePlan, review_ticket: Any) -> str:
+    """Return `<TICKET>-pr-<N>` when review metadata has a ticket, else `plan.label`.
+
+    Preserves an explicit `--label` override when `plan.label` differs from the
+    default `PR-<N>` placeholder derived at plan time.
+    """
+    assert plan.pr_number is not None
+    default_label = f"PR-{plan.pr_number}"
+    if plan.label and plan.label != default_label:
+        return plan.label
+    if isinstance(review_ticket, str):
+        clean_ticket = review_ticket.strip().upper()
+        if clean_ticket:
+            return f"{clean_ticket}-pr-{plan.pr_number}"
+    return plan.label or default_label
+
+
 def _ensure_isolated_pr_space(
     plan: EnsurePlan,
     *,
@@ -925,8 +953,13 @@ def _ensure_isolated_pr_space(
             continue
         if os.path.normpath(os.path.abspath(pane.cwd)) == norm_cwd:
             return {"workspace_id": space.workspace_id, "cwd": norm_cwd}
-    created = dict(create_cwd(plan.label, norm_cwd))
+    space_label = _resolve_pr_space_label(plan, review.get("ticket"))
+    created = dict(create_cwd(space_label, norm_cwd))
     created.setdefault("cwd", norm_cwd)
+    created.setdefault("label", space_label)
+    raw_ticket = review.get("ticket")
+    if isinstance(raw_ticket, str) and raw_ticket.strip():
+        created.setdefault("ticket", raw_ticket.strip().upper())
     return created
 
 
@@ -944,10 +977,12 @@ def _locate_ensured_space(
     norm_cwd = os.path.normpath(os.path.abspath(cwd)) if isinstance(cwd, str) and cwd else None
     ticket = created_meta.get("ticket") or plan.ticket
     norm_ticket = ticket.upper() if isinstance(ticket, str) and ticket else None
+    raw_label = created_meta.get("label")
+    lookup_label = raw_label if isinstance(raw_label, str) and raw_label else (plan.label or None)
     is_pr = plan.pr_number is not None
     found = find_matching_spaces(
         spaces,
-        label=plan.label or None,
+        label=lookup_label,
         cwd=norm_cwd,
         # A PR's ticket names its implementation Space; never fall back onto it or onto
         # the caller's own Space for a review.
@@ -956,7 +991,13 @@ def _locate_ensured_space(
         include_self=not is_pr,
         include_deleted=True,
     )
-    return found.matches[0].space if found.matches else None
+    matches = found.matches
+    if is_pr:
+        # `lookup_label` may carry `<TICKET>-pr-<N>`, which makes `find_matching_spaces`
+        # emit `ticket_exact` for the ticket's implementation Space; require a PR/cwd/label
+        # match so a review never falls back onto the implementation Space.
+        matches = tuple(m for m in matches if _PR_LOCATE_REASONS.intersection(m.match_reasons))
+    return matches[0].space if matches else None
 
 
 def detect_startup_overlay(text: str) -> bool:
