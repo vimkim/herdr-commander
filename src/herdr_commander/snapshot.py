@@ -836,6 +836,59 @@ def resolve_caller_context(
     )
 
 
+def resolve_tab_workspace_context(
+    raw: dict[str, Any],
+    env: Mapping[str, str],
+    *,
+    workspace_target: str | None = None,
+    path_exists: Callable[[str], bool] = os.path.exists,
+) -> tuple[CallerContext, bool]:
+    """Resolve caller context for `hcmd tab`, supporting `--workspace` for leads/orchestrators."""
+    if workspace_target is None:
+        return resolve_caller_context(raw, env, path_exists=path_exists), False
+
+    tab_role_env = env.get("HERDR_TAB_ROLE", "").strip().lower()
+    pane_role_env = env.get("HERDR_PANE_ROLE", "").strip().lower()
+    if tab_role_env == "worker" or pane_role_env == "worker":
+        raise CliError(
+            "NOT_SPACE_LEAD",
+            "Only a Space Lead, Commander, or external orchestrator may target workspace tabs.",
+            "Run `hcmd pane spawn` inside a Tab Lead, or report to Tab 1.",
+        )
+
+    ws_id = env.get("HERDR_WORKSPACE_ID", "").strip()
+    tab_id = env.get("HERDR_TAB_ID", "").strip()
+    pane_id = env.get("HERDR_PANE_ID", "").strip()
+    real_caller: CallerContext | None = None
+    if ws_id and tab_id and pane_id:
+        real_caller = resolve_caller_context(raw, env, path_exists=path_exists)
+        if real_caller.role != "space_lead":
+            raise CliError(
+                "NOT_SPACE_LEAD",
+                (
+                    "Only a Space Lead, Commander, or external orchestrator may target "
+                    f"workspace tabs; caller is {real_caller.role}."
+                ),
+                "Run `hcmd pane spawn` inside a Tab Lead, or report to Tab 1.",
+                details=real_caller.to_dict(),
+            )
+
+    spaces = parse_snapshot(raw, self_workspace_id=ws_id or None, path_exists=path_exists)
+    target_space = resolve_target(spaces, workspace_target)
+    same_ws = real_caller is not None and real_caller.workspace_id == target_space.workspace_id
+    return (
+        CallerContext(
+            workspace_id=target_space.workspace_id,
+            tab_id=real_caller.tab_id if same_ws and real_caller is not None else "",
+            pane_id=real_caller.pane_id if same_ws and real_caller is not None else "",
+            tab_index=0,
+            pane_index=0,
+            role="space_lead",
+        ),
+        True,
+    )
+
+
 def count_workspace_non_primary_agents(tabs: Sequence[WorkspaceTabInfo]) -> int:
     """Count live AI agent panes in a workspace excluding the primary Space Lead pane."""
     count = 0

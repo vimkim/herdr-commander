@@ -185,6 +185,7 @@ from .snapshot import (
     resolve_pane_target,
     resolve_peek_target,
     resolve_tab_target,
+    resolve_tab_workspace_context,
     resolve_target,
     verify_agent_busy,
     verify_panes_agent_busy,
@@ -761,17 +762,24 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Override per-PR sync + /run all cap (default: {DEFAULT_AUTO_MAX_PR_SYNC})",
     )
 
+    tab_common = argparse.ArgumentParser(add_help=False)
+    tab_common.add_argument(
+        "--workspace",
+        default=None,
+        help="Target workspace ID or label (Space Lead, Commander, or external orchestrator)",
+    )
+
     p_tab = subparsers.add_parser(
         "tab",
         parents=[common],
-        help="Manage sub-tabs inside the caller's Space (Space Lead only)",
+        help="Manage sub-tabs inside the caller's or targeted --workspace Space",
     )
     tab_sub = p_tab.add_subparsers(dest="tab_command", metavar="SUBCOMMAND")
 
     p_tab_list = tab_sub.add_parser(
         "list",
-        parents=[common],
-        help="List tabs inside the caller's Space",
+        parents=[common, tab_common],
+        help="List tabs inside the target Space",
     )
     p_tab_list.add_argument(
         "--verify-busy",
@@ -781,8 +789,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tab_spawn = tab_sub.add_parser(
         "spawn",
-        parents=[common],
-        help="Create a worker sub-tab inside the caller's Space (up to 8 sub-tabs)",
+        parents=[common, tab_common],
+        help="Create a worker sub-tab inside the target Space (up to 8 sub-tabs)",
     )
     p_tab_spawn.add_argument(
         "--label",
@@ -855,8 +863,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tab_peek = tab_sub.add_parser(
         "peek",
-        parents=[common],
-        help="Read recent output from a tab's primary pane in the caller's Space",
+        parents=[common, tab_common],
+        help="Read recent output from a tab's primary pane in the target Space",
     )
     p_tab_peek.add_argument("target", help="Tab ID (w1:t2 or t2), pane ID, or role label")
     p_tab_peek.add_argument("--lines", type=int, default=40, help="Lines to read (default: 40)")
@@ -869,8 +877,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tab_send = tab_sub.add_parser(
         "send",
-        parents=[common],
-        help="Send a prompt to a sub-tab's primary agent in the caller's Space",
+        parents=[common, tab_common],
+        help="Send a prompt to a sub-tab's primary agent in the target Space",
     )
     p_tab_send.add_argument("target", help="Tab ID (w1:t2 or t2), pane ID, or role label")
     p_tab_send.add_argument(
@@ -898,8 +906,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tab_wait = tab_sub.add_parser(
         "wait",
-        parents=[common],
-        help="Wait for sub-tabs in the caller's Space to enter target states",
+        parents=[common, tab_common],
+        help="Wait for sub-tabs in the target Space to enter target states",
     )
     p_tab_wait.add_argument(
         "--until",
@@ -921,8 +929,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tab_close = tab_sub.add_parser(
         "close",
-        parents=[common],
-        help="Close a non-primary worker sub-tab in the caller's Space",
+        parents=[common, tab_common],
+        help="Close a non-primary worker sub-tab in the target Space",
     )
     p_tab_close.add_argument("target", help="Sub-tab ID (w1:t2 or t2), pane ID, or role label")
     p_tab_close.add_argument("--dry-run", action="store_true", help="Validate without closing tab")
@@ -3061,7 +3069,11 @@ def _dispatch_tab(
 ) -> str:
     sub = ns.tab_command
     raw_snap = client.snapshot()
-    caller = resolve_caller_context(raw_snap, env)
+    caller, external_workspace = resolve_tab_workspace_context(
+        raw_snap,
+        env,
+        workspace_target=getattr(ns, "workspace", None),
+    )
     tabs = parse_workspace_tabs(
         raw_snap,
         caller.workspace_id,
@@ -3087,7 +3099,7 @@ def _dispatch_tab(
         caller_pane = (
             next((p for p in caller_tab.panes if p.pane_id == caller.pane_id), None)
             if caller_tab
-            else None
+            else (tabs[0].primary_pane if external_workspace and tabs else None)
         )
         cwd = _resolve_default_cwd(ns.cwd, caller_pane)
         plan = plan_tab_spawn(
@@ -3195,6 +3207,7 @@ def _dispatch_tab(
             force=bool(ns.force),
             dry_run=bool(ns.dry_run),
             prompt_fn=agent_prompt,
+            disallow_primary_tab=external_workspace,
             client=client,
             send_keys=agent_send_keys,
         )

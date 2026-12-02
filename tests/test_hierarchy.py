@@ -625,6 +625,166 @@ class HierarchyOrchestrateTests(unittest.TestCase):
                 ],
             )
 
+    def test_tab_workspace_target_from_external_orchestrator_and_guards(self) -> None:
+        raw = load_fixture()
+        parser = build_parser()
+        mode = OutputMode("json", False, False, False)
+
+        # External orchestrator (empty Herdr env) can list, spawn, send, and close sub-tabs.
+        list_ns = parser.parse_args(["tab", "list", "--workspace", "w1", "--json"])
+        list_out = json.loads(_dispatch(list_ns, FakeClient([raw]), {}, None, mode))
+        self.assertTrue(list_out["ok"])
+        self.assertEqual(list_out["data"]["workspace_id"], "w1")
+
+        # Commander (Space Lead in w4) can also target w1 sub-tabs.
+        commander_env = {
+            "HERDR_WORKSPACE_ID": "w4",
+            "HERDR_TAB_ID": "w4:t1",
+            "HERDR_PANE_ID": "w4:p1",
+        }
+        list_cmd_out = json.loads(_dispatch(list_ns, FakeClient([raw]), commander_env, "w4", mode))
+        self.assertEqual(list_cmd_out["data"]["workspace_id"], "w1")
+
+        # External --workspace tab send refuses Tab 1 (primary tab).
+        send_primary_ns = parser.parse_args(
+            ["tab", "send", "--workspace", "w1", "w1:t1", "--prompt", "hi", "--json"]
+        )
+        with self.assertRaises(CliError) as primary_ctx:
+            _dispatch(send_primary_ns, FakeClient([raw]), {}, None, mode)
+        self.assertEqual(primary_ctx.exception.code, "CANNOT_TARGET_PRIMARY_TAB")
+
+        # External --workspace tab close still refuses Tab 1 (primary tab).
+        close_primary_ns = parser.parse_args(
+            ["tab", "close", "--workspace", "w1", "w1:t1", "--json"]
+        )
+        with self.assertRaises(CliError) as close_ctx:
+            _dispatch(close_primary_ns, FakeClient([raw]), {}, None, mode)
+        self.assertEqual(close_ctx.exception.code, "CANNOT_CLOSE_PRIMARY_TAB")
+
+        # Non-primary sub-tab send and close succeed with --workspace.
+        idle_raw = copy.deepcopy(raw)
+        for t in idle_raw["tabs"]:
+            if t["tab_id"] == "w1:t4":
+                t["agent_status"] = "idle"
+        for p in idle_raw["panes"]:
+            if p["pane_id"] == "w1:p4":
+                p["agent_status"] = "idle"
+        for a in idle_raw["agents"]:
+            if a["pane_id"] == "w1:p4":
+                a["agent_status"] = "idle"
+                a["status"] = "idle"
+                a["interactive_ready"] = True
+        sent_prompts: list[tuple[str, str]] = []
+        closed_tabs: list[str] = []
+        send_sub_ns = parser.parse_args(
+            ["tab", "send", "--workspace", "w1", "w1:t4", "--prompt", "run review", "--json"]
+        )
+        with patch(
+            "herdr_commander.cli.agent_prompt",
+            side_effect=lambda pid, text, **_kw: sent_prompts.append((pid, text)) or {"ok": True},
+        ):
+            send_out = json.loads(_dispatch(send_sub_ns, FakeClient([idle_raw]), {}, None, mode))
+        self.assertTrue(send_out["ok"])
+        self.assertEqual(sent_prompts, [("w1:p4", "run review")])
+
+        close_sub_ns = parser.parse_args(["tab", "close", "--workspace", "w1", "w1:t4", "--json"])
+        with patch("herdr_commander.cli.tab_close", side_effect=closed_tabs.append):
+            close_out = json.loads(_dispatch(close_sub_ns, FakeClient([raw]), {}, None, mode))
+        self.assertTrue(close_out["ok"])
+        self.assertEqual(closed_tabs, ["w1:t4"])
+
+        # Tab Lead and Pane Worker inside Herdr are still rejected even with --workspace.
+        for bad_env in (
+            {"HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t2", "HERDR_PANE_ID": "w1:p2"},
+            {"HERDR_WORKSPACE_ID": "w2", "HERDR_TAB_ID": "w2:t4", "HERDR_PANE_ID": "w2:p5"},
+        ):
+            with self.assertRaises(CliError) as role_ctx:
+                _dispatch(list_ns, FakeClient([raw]), bad_env, bad_env["HERDR_WORKSPACE_ID"], mode)
+            self.assertEqual(role_ctx.exception.code, "NOT_SPACE_LEAD")
+
+        # External tab spawn with --cwd works with empty env.
+        after_tab = copy.deepcopy(raw)
+        after_tab["tabs"].append(
+            {
+                "tab_id": "w1:t5",
+                "workspace_id": "w1",
+                "label": "2 review-pr-8504 [t5]",
+                "number": 5,
+                "pane_count": 1,
+                "agent_status": "idle",
+            }
+        )
+        after_tab["panes"].append(
+            {
+                "pane_id": "w1:p5",
+                "tab_id": "w1:t5",
+                "workspace_id": "w1",
+                "agent": "agy",
+                "cwd": "/tmp",
+                "foreground_cwd": "/tmp",
+                "focused": False,
+                "agent_status": "idle",
+            }
+        )
+        after_tab["agents"].append(
+            {
+                "pane_id": "w1:p5",
+                "agent": "agy",
+                "agent_status": "idle",
+                "interactive_ready": True,
+                "name": "review-pr-8504",
+                "revision": 100,
+                "tab_id": "w1:t5",
+                "workspace_id": "w1",
+            }
+        )
+        working_tab = copy.deepcopy(after_tab)
+        working_tab["panes"][-1]["agent_status"] = "working"
+        working_tab["agents"][-1]["agent_status"] = "working"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir = Path(tmpdir) / "rev"
+            repo_dir.mkdir()
+            spawn_ns = parser.parse_args(
+                [
+                    "tab",
+                    "spawn",
+                    "--workspace",
+                    "w1",
+                    "--label",
+                    "review-pr-8504",
+                    "--cwd",
+                    str(repo_dir),
+                    "--launcher",
+                    "ay",
+                    "--prompt",
+                    "review",
+                    "--json",
+                ]
+            )
+            with (
+                patch(
+                    "herdr_commander.cli.tab_create",
+                    return_value={"tab_id": "w1:t5", "pane_id": "w1:p5"},
+                ),
+                patch("herdr_commander.cli.pane_run"),
+                patch("herdr_commander.cli.agent_start"),
+                patch("herdr_commander.cli.agent_prompt", return_value={"ok": True}),
+                patch("herdr_commander.cli.agent_send_keys"),
+                patch("herdr_commander.cli.ensure_trusted_workspace", return_value=[]),
+            ):
+                spawn_out = json.loads(
+                    _dispatch(
+                        spawn_ns,
+                        FakeClient([raw, after_tab, working_tab]),
+                        {},
+                        None,
+                        mode,
+                    )
+                )
+        self.assertTrue(spawn_out["ok"])
+        self.assertEqual(spawn_out["data"]["workspace_id"], "w1")
+        self.assertEqual(spawn_out["data"]["tab_id"], "w1:t5")
+
 
 if __name__ == "__main__":
     unittest.main()

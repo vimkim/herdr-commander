@@ -2383,6 +2383,7 @@ def execute_tab_send(
     force: bool,
     dry_run: bool,
     prompt_fn: PromptAgentFn,
+    disallow_primary_tab: bool = False,
     client: SnapshotClient | None = None,
     send_keys: SendKeysFn | None = None,
     submit_window: float = _SUBMIT_WINDOW_CAP,
@@ -2395,6 +2396,12 @@ def execute_tab_send(
             f"Only a Space Lead may send prompts across tabs; caller is {caller.role}.",
             "Report results in your own pane or use `hcmd pane send` if you are a Tab Lead.",
             details=caller.to_dict(),
+        )
+    if disallow_primary_tab and tab.is_primary:
+        raise CliError(
+            "CANNOT_TARGET_PRIMARY_TAB",
+            f"Refusing to send a sub-tab prompt to primary tab {tab.tab_id} ({tab.base_label}).",
+            "Pass a non-primary worker sub-tab ID/label, or use `hcmd send <workspace>` for Tab 1.",
         )
     return _send_to_pane(
         workspace_id=caller.workspace_id,
