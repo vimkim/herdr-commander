@@ -1135,7 +1135,14 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
         self.assertIn("cubrid-pr-flow start", prompt)
         self.assertIn("hornetmj", prompt)
         self.assertIn("cubrid-testcases", prompt)
-        self.assertIn("headRefOid", prompt)
+        self.assertIn("APPROVED", prompt)
+        self.assertIn("CHANGES_REQUESTED", prompt)
+        self.assertIn("DISMISSED", prompt)
+        self.assertIn("gh pr edit --add-reviewer", prompt)
+        self.assertIn("POST /requested_reviewers", prompt)
+        self.assertIn("move `headRefOid`", prompt)
+        self.assertNotIn("on the current `headRefOid`", prompt)
+        self.assertNotIn("on the current head", prompt)
 
     def test_hard_stop_1_allows_branch_sync_and_pr_flow_cases_24_25_26_29(self) -> None:
         allowed_cases = [
