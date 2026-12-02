@@ -20,6 +20,7 @@ from .models import (
     AutoReportResult,
     AutoResetResult,
     AutoStatusResult,
+    AutoToggleResult,
     CallerContext,
     CliError,
     DecisionRecord,
@@ -1032,7 +1033,14 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
             )
         return "\n".join(rows)
 
+    eff_mode = result.effective_mode()
+    decide_on = result.config is not None and result.config.auto_decide_enabled
+    decide_flag = "ON" if decide_on else "OFF"
+    daemon_running = result.daemon is not None and result.daemon.running
+    daemon_flag = "RUNNING" if daemon_running else "STOPPED"
     lines = [
+        f"Auto-decide (LLM): {decide_flag} | Watcher daemon: {daemon_flag} | Mode: {eff_mode}",
+        f"Lifecycle: {result.lifecycle_note()}",
         f"Auto state ({result.db_path or result.state_path}): "
         f"space_cap={result.state.max_consecutive}, pr_sync_cap={result.state.max_pr_sync}",
     ]
@@ -1205,6 +1213,44 @@ def format_auto_config(config: AutoModeConfig, mode: OutputMode) -> str:
     if config.auto_config_summary:
         parts.append(f"policy={config.auto_config_summary}")
     return ", ".join(parts)
+
+
+def format_auto_toggle(result: AutoToggleResult, mode: OutputMode) -> str:
+    """Render `hcmd auto on/off` (`hcmd-auto on/off`) output."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    cfg = result.config
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                result.action,
+                result.mode,
+                "decide:on" if cfg.auto_decide_enabled else "decide:off",
+                "daemon:running" if result.daemon.running else "daemon:stopped",
+                result.daemon_action,
+                str(cfg.decide_interval_seconds),
+            )
+        )
+    decide_label = "ON" if cfg.auto_decide_enabled else "OFF"
+    daemon_label = "RUNNING" if result.daemon.running else "STOPPED"
+    pid_part = f" pid={result.daemon.pid}" if result.daemon.pid else ""
+    detail_part = f" ({result.daemon_detail})" if result.daemon_detail else ""
+    lines = [
+        (
+            f"hcmd-auto {result.action.upper()} [{result.mode}]: "
+            f"Auto-decide (LLM)={decide_label}, "
+            f"Watcher daemon={daemon_label}{pid_part} ({result.daemon_action}{detail_part})"
+        ),
+        (
+            f"Config: interval={cfg.decide_interval_seconds}s, "
+            f"cooldown={cfg.user_cooldown_seconds}s, "
+            f"decide_model={cfg.decide_model}, "
+            f"max_auto_accept={cfg.max_consecutive_auto_accept}, "
+            f"notify={'on' if cfg.notify_enabled else 'off'}"
+        ),
+        f"Lifecycle: {result.lifecycle_note}",
+    ]
+    return "\n".join(lines)
 
 
 def format_auto_decision(

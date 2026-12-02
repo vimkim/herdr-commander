@@ -3,11 +3,12 @@
 default:
     @just --list hcmd
 
-# Install herdr-commander, hcmd, and legacy hss CLI tools.
+# Install herdr-commander, hcmd, hcmd-auto, and legacy hss CLI tools.
 install:
     uv tool install --reinstall .
     herdr-commander --help >/dev/null
     hcmd --help >/dev/null
+    hcmd-auto --help >/dev/null
     hss --help >/dev/null
 
 # Uninstall herdr-commander, hcmd, and hss CLI tools.

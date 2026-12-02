@@ -15,7 +15,9 @@ from unittest import mock
 
 from herdr_commander.auto_daemon import (
     check_stuck_rotation_handoffs,
+    control_systemd_daemon,
     evaluate_auto_doctor,
+    resolve_systemd_unit_path,
     run_auto_daemon,
     run_auto_dashboard,
 )
@@ -29,12 +31,20 @@ from herdr_commander.auto_store import (
     resolve_reports_log_path,
 )
 from herdr_commander.cli import main as cli_main
+from herdr_commander.cli import main_auto as cli_main_auto
+from herdr_commander.formatters import format_auto_status, resolve_output_mode
 from herdr_commander.herdr_client import (
     load_handoff_state,
     resolve_auto_audit_path,
     resolve_auto_state_path,
 )
-from herdr_commander.models import CliError
+from herdr_commander.models import (
+    AutoModeConfig,
+    AutoState,
+    AutoStatusResult,
+    CliError,
+    DaemonHealth,
+)
 from herdr_commander.orchestrate import apply_auto_record, plan_rotate
 from herdr_commander.snapshot import parse_snapshot
 
@@ -1071,6 +1081,230 @@ class AutoDaemonAndCliTests(unittest.TestCase):
             )
             self.assertEqual(after_ack, [])
             self.assertEqual(store.list_decisions(status="open"), [])
+
+    def test_control_systemd_daemon_unit_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_home = Path(tmpdir) / "cfg"
+            env = {"PATH": os.environ.get("PATH", ""), "XDG_CONFIG_HOME": str(cfg_home)}
+
+            # Missing systemctl binary -> unavailable.
+            with mock.patch("herdr_commander.auto_daemon.shutil.which", return_value=None):
+                act, detail = control_systemd_daemon("start", env=env)
+                self.assertEqual(act, "unavailable")
+                self.assertIn("systemctl", detail or "")
+
+            # Missing unit file -> unit_missing.
+            with mock.patch(
+                "herdr_commander.auto_daemon.shutil.which", return_value="/usr/bin/systemctl"
+            ):
+                act, detail = control_systemd_daemon("start", env=env)
+                self.assertEqual(act, "unit_missing")
+                self.assertIn("herdr-commander-auto.service", detail or "")
+
+                unit_path = resolve_systemd_unit_path(env)
+                unit_path.parent.mkdir(parents=True, exist_ok=True)
+                unit_path.write_text("[Unit]\n", encoding="utf-8")
+
+                # Start when inactive -> started.
+                calls: list[list[str]] = []
+
+                def _runner_start(cmd, **_kw):
+                    calls.append(list(cmd))
+                    if "is-active" in cmd:
+                        return subprocess.CompletedProcess(cmd, 3, stdout="inactive\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                act, detail = control_systemd_daemon("start", env=env, runner=_runner_start)
+                self.assertEqual(act, "started")
+                self.assertIsNone(detail)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1][1:3], ["--user", "start"])
+
+                # Start when already active -> already_running.
+                def _runner_active(cmd, **_kw):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+                act, detail = control_systemd_daemon("start", env=env, runner=_runner_active)
+                self.assertEqual(act, "already_running")
+                self.assertIsNone(detail)
+
+                # Stop when active -> stopped; when inactive -> already_stopped.
+                stop_calls: list[list[str]] = []
+
+                def _runner_stop(cmd, **_kw):
+                    stop_calls.append(list(cmd))
+                    if "is-active" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                act, detail = control_systemd_daemon("stop", env=env, runner=_runner_stop)
+                self.assertEqual(act, "stopped")
+                self.assertIsNone(detail)
+                self.assertEqual(stop_calls[1][1:3], ["--user", "stop"])
+
+                def _runner_inactive(cmd, **_kw):
+                    return subprocess.CompletedProcess(cmd, 3, stdout="inactive\n", stderr="")
+
+                act, detail = control_systemd_daemon("stop", env=env, runner=_runner_inactive)
+                self.assertEqual(act, "already_stopped")
+
+                # Stop failure returns error + stderr.
+                def _runner_fail(cmd, **_kw):
+                    if "is-active" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="dbus down\n")
+
+                act, detail = control_systemd_daemon("stop", env=env, runner=_runner_fail)
+                self.assertEqual(act, "error")
+                self.assertEqual(detail, "dbus down")
+
+    def test_auto_on_off_and_main_auto_entrypoint_without_live_systemd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "XDG_STATE_HOME": str(tmp_path / "state"),
+                "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+            }
+
+            # Start failure (unit_missing) leaves SQLite flags untouched (still disabled).
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("herdr_commander.cli.sys.stderr", err_buf),
+                mock.patch(
+                    "herdr_commander.cli.control_systemd_daemon",
+                    return_value=("unit_missing", "missing unit"),
+                ),
+            ):
+                rc_fail = cli_main_auto(["on", "--json"])
+            self.assertEqual(rc_fail, 78)
+            self.assertEqual(
+                json.loads(err_buf.getvalue())["error"]["code"], "AUTO_DAEMON_START_FAILED"
+            )
+            store = AutoStore(resolve_auto_db_path(tmp_path / "state" / "herdr-commander"))
+            store.ensure_schema()
+            self.assertFalse(store.get_config().enabled)
+            self.assertFalse(store.get_config().auto_decide_enabled)
+
+            # `hcmd-auto on --no-daemon --json` enables both watcher and LLM decider.
+            out_on = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("herdr_commander.cli.sys.stdout", out_on),
+            ):
+                rc_on = cli_main_auto(["on", "--no-daemon", "--interval", "300", "--json"])
+            self.assertEqual(rc_on, 0, out_on.getvalue())
+            on_data = json.loads(out_on.getvalue())["data"]
+            self.assertEqual(on_data["action"], "on")
+            self.assertEqual(on_data["mode"], "full")
+            self.assertTrue(on_data["auto_decide"])
+            self.assertTrue(on_data["watcher_enabled"])
+            self.assertEqual(on_data["daemon_action"], "skipped")
+            self.assertEqual(on_data["config"]["decide_interval_seconds"], 300)
+
+            # `hcmd-auto status --json` reflects configured_daemon_stopped when no daemon runs.
+            out_st = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("herdr_commander.cli.sys.stdout", out_st),
+            ):
+                rc_st = cli_main_auto(["status", "--tail", "0", "--json"])
+            self.assertEqual(rc_st, 0)
+            st_data = json.loads(out_st.getvalue())["data"]
+            self.assertEqual(st_data["effective_mode"], "configured_daemon_stopped")
+            self.assertTrue(st_data["auto_decide"])
+            self.assertFalse(st_data["daemon_running"])
+
+            # `hcmd-auto off --watch-only --json` keeps watcher enabled, disables LLM decider.
+            out_wo = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("herdr_commander.cli.sys.stdout", out_wo),
+            ):
+                rc_wo = cli_main_auto(["off", "--watch-only", "--json"])
+            self.assertEqual(rc_wo, 0)
+            wo_data = json.loads(out_wo.getvalue())["data"]
+            self.assertEqual(wo_data["action"], "off")
+            self.assertEqual(wo_data["mode"], "watch_only")
+            self.assertFalse(wo_data["auto_decide"])
+            self.assertTrue(wo_data["watcher_enabled"])
+
+            # `hcmd-auto off --json` with mocked daemon stop turns everything off.
+            out_off = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("herdr_commander.cli.sys.stdout", out_off),
+                mock.patch(
+                    "herdr_commander.cli.control_systemd_daemon",
+                    return_value=("stopped", None),
+                ) as mock_ctrl,
+            ):
+                rc_off = cli_main_auto(["off", "--json"])
+            self.assertEqual(rc_off, 0)
+            mock_ctrl.assert_called_once_with("stop", env=mock.ANY)
+            off_data = json.loads(out_off.getvalue())["data"]
+            self.assertEqual(off_data["mode"], "off")
+            self.assertFalse(off_data["auto_decide"])
+            self.assertFalse(off_data["watcher_enabled"])
+            self.assertEqual(off_data["daemon_action"], "stopped")
+
+            # `hcmd-auto --version` and `hcmd-auto` (no args) succeed cleanly.
+            ver_buf = io.StringIO()
+            with mock.patch("herdr_commander.cli.sys.stdout", ver_buf):
+                rc_ver = cli_main_auto(["--version"])
+            self.assertEqual(rc_ver, 0)
+            self.assertTrue(ver_buf.getvalue().strip())
+
+            help_buf = io.StringIO()
+            with mock.patch("herdr_commander.cli.sys.stdout", help_buf):
+                rc_help = cli_main_auto([])
+            self.assertEqual(rc_help, 0)
+            self.assertIn("on", help_buf.getvalue())
+            self.assertIn("off", help_buf.getvalue())
+
+    def test_auto_status_effective_modes_and_human_banner(self) -> None:
+        human_mode = resolve_output_mode(
+            json_flag=False,
+            plain_flag=False,
+            no_color_flag=True,
+            env={},
+            is_tty_stdout=False,
+            is_tty_stderr=False,
+        )
+        cases = [
+            ("full", True, True, True, "Auto-decide (LLM): ON | Watcher daemon: RUNNING"),
+            ("watch_only", True, False, True, "Auto-decide (LLM): OFF | Watcher daemon: RUNNING"),
+            ("off", False, False, False, "Auto-decide (LLM): OFF | Watcher daemon: STOPPED"),
+            (
+                "configured_daemon_stopped",
+                True,
+                True,
+                False,
+                "Auto-decide (LLM): ON | Watcher daemon: STOPPED",
+            ),
+        ]
+        for expected_mode, enabled, decide, running, expected_banner in cases:
+            res = AutoStatusResult(
+                state=AutoState(),
+                state_path="/tmp/auto-state.json",
+                audit_path="/tmp/auto-audit.jsonl",
+                db_path="/tmp/auto.db",
+                config=AutoModeConfig(enabled=enabled, auto_decide_enabled=decide),
+                daemon=DaemonHealth(
+                    running=running,
+                    pid=1234 if running else None,
+                    herdr_connected=True if running else None,
+                    last_heartbeat_at=None,
+                    last_report_at=None,
+                    db_path="/tmp/auto.db",
+                    journal_mode="wal",
+                ),
+            )
+            self.assertEqual(res.effective_mode(), expected_mode)
+            rendered = format_auto_status(res, human_mode)
+            self.assertIn(expected_banner, rendered)
+            self.assertIn("Lifecycle:", rendered)
 
 
 if __name__ == "__main__":

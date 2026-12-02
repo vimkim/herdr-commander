@@ -6,12 +6,14 @@ import argparse
 import os
 import sqlite3
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
 from .auto_daemon import (
+    control_systemd_daemon,
     evaluate_auto_doctor,
     resolve_daemon_socket_path,
     run_auto_daemon,
@@ -38,6 +40,7 @@ from .formatters import (
     format_auto_report,
     format_auto_reset,
     format_auto_status,
+    format_auto_toggle,
     format_digest,
     format_digest_commit,
     format_ensure,
@@ -111,6 +114,7 @@ from .models import (
     DEFAULT_ROTATE_CTX,
     DEFAULT_UNPARSED_CTX_WARN_STREAK,
     DEFAULT_WAIT_STATES,
+    EXIT_CONFIG,
     EXIT_DOMAIN,
     EXIT_OK,
     EXIT_SIGINT,
@@ -124,6 +128,7 @@ from .models import (
     VALID_WAIT_STATES,
     VALID_WAKE_POLICIES,
     AutoStatusResult,
+    AutoToggleResult,
     CliError,
     DigestCommitResult,
     PaneInfo,
@@ -1280,14 +1285,80 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto = subparsers.add_parser(
         "auto",
         parents=[common],
-        help="Manage CLI-enforced /hcmd-auto circuit breaker and audit log",
+        help=(
+            "Control persistent hcmd-auto daemon (on, off, status), decisions, and circuit breaker"
+        ),
     )
     auto_sub = p_auto.add_subparsers(dest="auto_command", metavar="SUBCOMMAND")
+
+    p_auto_on = auto_sub.add_parser(
+        "on",
+        parents=[common],
+        help="Turn persistent auto mode ON (enables SQLite flags and starts watcher daemon)",
+    )
+    p_auto_on.add_argument(
+        "--interval",
+        type=int,
+        default=None,
+        help=(
+            f"Summary report & auto-decide interval in seconds "
+            f"(default: {DEFAULT_AUTO_REPORT_INTERVAL})"
+        ),
+    )
+    p_auto_on.add_argument(
+        "--cooldown",
+        type=int,
+        default=None,
+        help="User input cooldown in seconds before auto-deciding a Space (default: 300)",
+    )
+    p_auto_on.add_argument(
+        "--decide-model",
+        default=None,
+        help="Model slug for 1-shot `ay --print` decider (default: gemini-4-hydrogen-medium)",
+    )
+    p_auto_on.add_argument(
+        "--max-auto-accept",
+        type=int,
+        default=None,
+        help="Maximum consecutive autonomous sends per Space before pausing (default: 5)",
+    )
+    p_auto_on.add_argument(
+        "--notify",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable `hermes-notify` push alerts on escalations",
+    )
+    p_auto_on.add_argument(
+        "--watch-only",
+        action="store_true",
+        help="Enable 0-token watcher/reporter only (keep LLM auto-decide OFF)",
+    )
+    p_auto_on.add_argument(
+        "--no-daemon",
+        action="store_true",
+        help="Update SQLite auto flags without starting the systemd user daemon",
+    )
+
+    p_auto_off = auto_sub.add_parser(
+        "off",
+        parents=[common],
+        help="Turn persistent auto mode OFF (disables SQLite flags and stops watcher daemon)",
+    )
+    p_auto_off.add_argument(
+        "--watch-only",
+        action="store_true",
+        help="Disable LLM auto-decide only while keeping the 0-token watcher daemon running",
+    )
+    p_auto_off.add_argument(
+        "--no-daemon",
+        action="store_true",
+        help="Update SQLite auto flags without stopping the systemd user daemon",
+    )
 
     p_auto_status = auto_sub.add_parser(
         "status",
         parents=[common],
-        help="Inspect persisted Space/PR circuit-breaker counters and recent audit entries",
+        help="Inspect live Auto-decide/daemon status, open decisions, and circuit-breaker state",
     )
     p_auto_status.add_argument("--workspace", default=None, help="Filter status to one workspace")
     p_auto_status.add_argument("--pr", default=None, help="Filter status to one PR number")
@@ -1804,6 +1875,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if output:
         sys.stdout.write(output + "\n")
     return exit_code
+
+
+def main_auto(argv: Sequence[str] | None = None) -> int:
+    """Entry point for the `hcmd-auto` binary, delegating to `hcmd auto ...`."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list in (["--version"], ["-V"]):
+        return main(["--version"])
+    return main(["auto", *args_list])
 
 
 def resolve_fallback_mode(args_list: Sequence[str]) -> OutputMode:
@@ -3299,6 +3378,129 @@ def _dispatch_auto(
     state_dir = resolve_state_dir(env)
     store, state_path, audit_path, db_path = _open_auto_store(env)
     lock_path = resolve_auto_daemon_lock_path(state_dir)
+
+    if sub == "on":
+        daemon_action = "skipped"
+        daemon_detail: str | None = None
+        if not ns.no_daemon:
+            if store.get_daemon_health(lock_path=lock_path).running:
+                daemon_action = "already_running"
+            else:
+                daemon_action, daemon_detail = control_systemd_daemon("start", env=env)
+                if daemon_action in {"unit_missing", "unavailable", "error"}:
+                    raise CliError(
+                        "AUTO_DAEMON_START_FAILED",
+                        daemon_detail or f"Could not start watcher daemon ({daemon_action}).",
+                        "Run `just daemon::setup && just daemon::enable` then `hcmd-auto on`, "
+                        "or pass `--no-daemon` to update SQLite only.",
+                        exit_code=EXIT_CONFIG if daemon_action != "error" else EXIT_DOMAIN,
+                    )
+
+        _record_commander_identity(env, store=store)
+        cfg = store.update_config(
+            enabled=True,
+            auto_decide_enabled=(not ns.watch_only),
+            report_interval_seconds=ns.interval,
+            decide_interval_seconds=ns.interval,
+            decide_model=ns.decide_model,
+            user_cooldown_seconds=ns.cooldown,
+            max_consecutive_auto_accept=ns.max_auto_accept,
+            notify_enabled=ns.notify,
+        )
+        daemon = store.get_daemon_health(lock_path=lock_path)
+        if daemon_action == "started":
+            for _ in range(10):
+                if daemon.running:
+                    break
+                time.sleep(0.05)
+                daemon = store.get_daemon_health(lock_path=lock_path)
+
+        toggle_mode = "watch_only" if ns.watch_only else "full"
+        lifecycle_note = (
+            "0-token watcher/reporter is ON across sessions "
+            "(LLM auto-decide OFF) until `hcmd-auto off`."
+            if ns.watch_only
+            else (
+                "Stays ON across sessions and chat turns "
+                "until `hcmd-auto off` (or `/hcmd-auto-off`)."
+            )
+        )
+        store.record_activity_event(
+            event_type="auto_on",
+            summary=f"Auto mode turned ON (mode={toggle_mode}, daemon={daemon_action})",
+            source="cli",
+        )
+        return (
+            format_auto_toggle(
+                AutoToggleResult(
+                    action="on",
+                    mode=toggle_mode,
+                    config=cfg,
+                    daemon=daemon,
+                    daemon_action=daemon_action,
+                    daemon_detail=daemon_detail,
+                    lifecycle_note=lifecycle_note,
+                ),
+                mode,
+            ),
+            EXIT_OK,
+        )
+
+    if sub == "off":
+        daemon_action = "skipped"
+        daemon_detail = None
+        if ns.watch_only:
+            cfg = store.update_config(enabled=True, auto_decide_enabled=False)
+            daemon = store.get_daemon_health(lock_path=lock_path)
+            daemon_action = "kept_running" if daemon.running else "not_running"
+            toggle_mode = "watch_only"
+            lifecycle_note = (
+                "LLM auto-decide is OFF; 0-token watcher/reporter remains ON across sessions "
+                "(run `hcmd-auto off` to stop everything)."
+            )
+        else:
+            cfg = store.update_config(enabled=False, auto_decide_enabled=False)
+            if not ns.no_daemon:
+                daemon_action, daemon_detail = control_systemd_daemon("stop", env=env)
+                if daemon_action == "error":
+                    raise CliError(
+                        "AUTO_DAEMON_STOP_FAILED",
+                        daemon_detail or "systemctl --user stop failed.",
+                        "Inspect `systemctl --user status herdr-commander-auto.service`.",
+                        exit_code=EXIT_DOMAIN,
+                    )
+            daemon = store.get_daemon_health(lock_path=lock_path)
+            if daemon_action == "stopped":
+                for _ in range(10):
+                    if not daemon.running:
+                        break
+                    time.sleep(0.05)
+                    daemon = store.get_daemon_health(lock_path=lock_path)
+            toggle_mode = "off"
+            lifecycle_note = (
+                "Auto-decide and watcher daemon are OFF (open sticky decisions preserved). "
+                "Run `hcmd-auto on` (or `/hcmd-auto-on`) to re-enable."
+            )
+        store.record_activity_event(
+            event_type="auto_off",
+            summary=f"Auto mode turned OFF (mode={toggle_mode}, daemon={daemon_action})",
+            source="cli",
+        )
+        return (
+            format_auto_toggle(
+                AutoToggleResult(
+                    action="off",
+                    mode=toggle_mode,
+                    config=cfg,
+                    daemon=daemon,
+                    daemon_action=daemon_action,
+                    daemon_detail=daemon_detail,
+                    lifecycle_note=lifecycle_note,
+                ),
+                mode,
+            ),
+            EXIT_OK,
+        )
 
     if sub == "status":
         _record_commander_identity(env, store=store)

@@ -1549,8 +1549,35 @@ class AutoDoctorResult:
 
 
 @dataclass(frozen=True)
+class AutoToggleResult:
+    """Result of `hcmd auto on` or `hcmd auto off` (and `hcmd-auto on/off`)."""
+
+    action: str
+    mode: str
+    config: AutoModeConfig
+    daemon: DaemonHealth
+    daemon_action: str
+    daemon_detail: str | None = None
+    lifecycle_note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "mode": self.mode,
+            "auto_decide": self.config.auto_decide_enabled,
+            "watcher_enabled": self.config.enabled,
+            "daemon_running": self.daemon.running,
+            "daemon_action": self.daemon_action,
+            "daemon_detail": self.daemon_detail,
+            "lifecycle_note": self.lifecycle_note,
+            "config": self.config.to_dict(),
+            "daemon": self.daemon.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
 class AutoStatusResult:
-    """Snapshot of persisted `/hcmd-auto` state, SQLite WAL telemetry, and audit tail."""
+    """Snapshot of persisted `hcmd-auto` state, SQLite WAL telemetry, and audit tail."""
 
     state: AutoState
     state_path: str
@@ -1561,8 +1588,55 @@ class AutoStatusResult:
     open_decisions: tuple[DecisionRecord, ...] = ()
     daemon: DaemonHealth | None = None
 
+    def effective_mode(self) -> str:
+        """Classify live auto-mode state across SQLite config and daemon health."""
+        cfg = self.config
+        running = bool(self.daemon.running) if self.daemon is not None else False
+        if cfg is None:
+            return "watch_only" if running else "off"
+        if cfg.enabled and cfg.auto_decide_enabled and running:
+            return "full"
+        if cfg.enabled and not cfg.auto_decide_enabled and running:
+            return "watch_only"
+        if (cfg.enabled or cfg.auto_decide_enabled) and not running:
+            return "configured_daemon_stopped"
+        if not cfg.enabled and not cfg.auto_decide_enabled and running:
+            return "daemon_running_disabled"
+        return "off"
+
+    def lifecycle_note(self) -> str:
+        """Return a human-readable lifecycle explanation for the current mode."""
+        mode = self.effective_mode()
+        if mode == "full":
+            return (
+                "Stays ON across sessions and chat turns until `hcmd-auto off` "
+                "(or `/hcmd-auto-off`)."
+            )
+        if mode == "watch_only":
+            return (
+                "0-token watcher/reporter stays ON across sessions; LLM auto-decide is OFF "
+                "until `hcmd-auto on`."
+            )
+        if mode == "configured_daemon_stopped":
+            return (
+                "SQLite flags are enabled, but `herdr-commander-auto.service` is stopped; "
+                "run `hcmd-auto on` to start it."
+            )
+        if mode == "daemon_running_disabled":
+            return (
+                "Daemon is running with SQLite auto flags disabled; run `hcmd-auto off` "
+                "to stop it or `hcmd-auto on` to re-arm."
+            )
+        return "Auto mode and watcher daemon are OFF; run `hcmd-auto on` to enable."
+
     def to_dict(self) -> dict[str, Any]:
+        cfg = self.config
+        daemon_running = bool(self.daemon.running) if self.daemon is not None else False
         payload: dict[str, Any] = {
+            "effective_mode": self.effective_mode(),
+            "auto_decide": bool(cfg.auto_decide_enabled) if cfg is not None else False,
+            "daemon_running": daemon_running,
+            "lifecycle_note": self.lifecycle_note(),
             "state": self.state.to_dict(),
             "state_path": self.state_path,
             "audit_path": self.audit_path,

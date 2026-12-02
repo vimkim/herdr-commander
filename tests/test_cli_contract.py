@@ -1216,7 +1216,22 @@ class CliContractTests(unittest.TestCase):
             # hcmd auto works even with HERDR_ENV=0.
             st0 = run_cli(["auto", "status", "--json"], env=env)
             self.assertEqual(st0.returncode, 0, st0.stderr)
-            self.assertEqual(json.loads(st0.stdout)["data"]["state"]["spaces"], {})
+            st0_data = json.loads(st0.stdout)["data"]
+            self.assertEqual(st0_data["state"]["spaces"], {})
+            self.assertEqual(st0_data["effective_mode"], "off")
+
+            # `hcmd auto on --no-daemon` and `hcmd auto off --no-daemon` work without socket.
+            on0 = run_cli(["auto", "on", "--no-daemon", "--json"], env=env)
+            self.assertEqual(on0.returncode, 0, on0.stderr)
+            self.assertEqual(json.loads(on0.stdout)["data"]["mode"], "full")
+
+            off_wo = run_cli(["auto", "off", "--watch-only", "--json"], env=env)
+            self.assertEqual(off_wo.returncode, 0, off_wo.stderr)
+            self.assertEqual(json.loads(off_wo.stdout)["data"]["mode"], "watch_only")
+
+            off0 = run_cli(["auto", "off", "--no-daemon", "--json"], env=env)
+            self.assertEqual(off0.returncode, 0, off0.stderr)
+            self.assertEqual(json.loads(off0.stdout)["data"]["mode"], "off")
 
             # Record 3 autonomous dispatches -> 4th --enforce trips circuit breaker.
             for idx in range(1, 4):

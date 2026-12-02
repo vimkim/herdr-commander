@@ -75,6 +75,77 @@ def resolve_systemd_unit_path(env: Mapping[str, str]) -> Path:
     return Path(config_home).expanduser() / "systemd" / "user" / _SYSTEMD_UNIT_NAME
 
 
+def control_systemd_daemon(
+    action: str,
+    *,
+    env: Mapping[str, str],
+    runner: Callable[..., Any] = subprocess.run,
+) -> tuple[str, str | None]:
+    """Start or stop `herdr-commander-auto.service` via `systemctl --user`."""
+    if action not in {"start", "stop"}:
+        raise ValueError(f"Unsupported systemd daemon action: {action!r}")
+
+    systemctl = shutil.which("systemctl", path=env.get("PATH"))
+    if not systemctl:
+        return "unavailable", "systemctl not found on PATH"
+
+    unit_path = resolve_systemd_unit_path(env)
+    if not unit_path.exists():
+        return "unit_missing", f"systemd unit not found ({unit_path})"
+
+    run_env = dict(env)
+    try:
+        probe = runner(
+            [systemctl, "--user", "is-active", _SYSTEMD_UNIT_NAME],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            env=run_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "error", f"systemctl --user is-active failed: {exc}"
+
+    is_active = probe.returncode == 0 and (probe.stdout or "").strip() == "active"
+    if action == "start":
+        if is_active:
+            return "already_running", None
+        try:
+            proc = runner(
+                [systemctl, "--user", "start", _SYSTEMD_UNIT_NAME],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+                env=run_env,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "error", f"systemctl --user start failed: {exc}"
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+            return "error", detail
+        return "started", None
+
+    # action == "stop"
+    if not is_active:
+        return "already_stopped", None
+    try:
+        proc = runner(
+            [systemctl, "--user", "stop", _SYSTEMD_UNIT_NAME],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            env=run_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "error", f"systemctl --user stop failed: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+        return "error", detail
+    return "stopped", None
+
+
 def _write_text_atomic_file(path: Path, text: str, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))

@@ -3662,10 +3662,10 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
             "--no-advance` and commit via `hcmd digest --commit-cursor` after processing)"
         )
     resume_step_3 = (
-        "3. Verify `/hcmd-auto` daemon mode (Section 1) and return control."
+        "3. Verify `/hcmd-auto-status` daemon mode and return control."
         if auto_mode == "daemon"
         else (
-            "3. Resume explicit foreground `/hcmd-auto` `hcmd wait` loop "
+            "3. Resume explicit foreground `/hcmd-auto-on` `hcmd wait` loop "
             "(Section 2; do not exit in daemon-only mode) with "
             f"`--rotate-ctx {rotate_ctx}`{tokens_hint}."
         )
@@ -3747,11 +3747,11 @@ def build_rotate_bootstrap_prompt(
         bits = [f"model={model}" if model else None, f"effort={effort}" if effort else None]
         model_hint = f" ({', '.join(b for b in bits if b)})"
     step_4 = (
-        "4. Verify `/hcmd-auto` daemon mode (Section 1) and return control."
+        "4. Verify `/hcmd-auto-status` daemon mode and return control."
         if auto_mode == "daemon"
         else (
-            "4. Resume explicit foreground `/hcmd-auto` `hcmd wait` monitoring loop "
-            "(Section 2 of `/hcmd-auto`; do NOT exit in daemon-only mode; "
+            "4. Resume explicit foreground `/hcmd-auto-on` `hcmd wait` monitoring loop "
+            "(Section 2 of `/hcmd-auto-on`; do NOT exit in daemon-only mode; "
             f"context rotation threshold `--rotate-ctx {rotate_ctx}`{tokens_hint}{cursor_hint})."
         )
     )

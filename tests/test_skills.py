@@ -12,7 +12,9 @@ EXPECTED_SKILLS = (
     "herdr-commander",
     "hcmd-init",
     "hcmd-check",
-    "hcmd-auto",
+    "hcmd-auto-on",
+    "hcmd-auto-off",
+    "hcmd-auto-status",
 )
 
 
@@ -42,7 +44,13 @@ class SkillPackagingTests(unittest.TestCase):
         guide_text = (SKILL_ROOT / "herdr-commander" / "SKILL.md").read_text(encoding="utf-8")
         meta, body = _split_frontmatter(guide_text)
         self.assertEqual(meta.get("disable-model-invocation"), "true")
-        for skill_name in ("hcmd-init", "hcmd-check", "hcmd-auto"):
+        for skill_name in (
+            "hcmd-init",
+            "hcmd-check",
+            "hcmd-auto-on",
+            "hcmd-auto-off",
+            "hcmd-auto-status",
+        ):
             self.assertIn(skill_name, body)
         self.assertRegex(body, r"(?i)explanation-only.*do not run")
 
@@ -51,7 +59,8 @@ class SkillPackagingTests(unittest.TestCase):
         self.assertIn("allow_implicit_invocation: false", openai_yaml.read_text(encoding="utf-8"))
 
         self.assertFalse((SKILL_ROOT / "herdr-commander-init").exists())
-        for skill_name in ("hcmd-auto", "hcmd-init"):
+        self.assertFalse((SKILL_ROOT / "hcmd-auto").exists())
+        for skill_name in ("hcmd-auto-on", "hcmd-auto-off", "hcmd-auto-status", "hcmd-init"):
             text = (SKILL_ROOT / skill_name / "SKILL.md").read_text(encoding="utf-8")
             self.assertNotIn("herdr-commander-init", text)
 
@@ -59,28 +68,40 @@ class SkillPackagingTests(unittest.TestCase):
         just_text = JUSTFILE_PATH.read_text(encoding="utf-8")
         self.assertIn('for src in "$skill_root"/*', just_text)
         self.assertIn('[ -d "$src" ] && [ -f "$src/SKILL.md" ]', just_text)
-        self.assertIn("retired_skills=(herdr-commander-init)", just_text)
+        self.assertIn("retired_skills=(herdr-commander-init hcmd-auto)", just_text)
 
-    def test_hcmd_auto_documents_standing_allowlist_guardrails(self) -> None:
-        text = (SKILL_ROOT / "hcmd-auto" / "SKILL.md").read_text(encoding="utf-8")
-        required_markers = (
-            "#### Conditional Standing Allowlist (CUBRID PR Sync & CI)",
-            "vk/*",
-            "tc/pr-<N>",
-            "/run all",
-            "/run rerun <run-id>",
-            "cubrid-ci-watch register",
-            "git merge origin/develop",
-            "--force-with-lease",
-            "conflict",
-            "just build",
-            "cubrid-pr-tc-base-check --pr <N>",
-            "cubrid-tcr blockers",
-            "READY",
-            "max 2",
-            "auto-audit.jsonl",
-            "hcmd rotate --auto-config",
-            "[AUTO-POLICY: standing-approved]",
+    def test_hcmd_auto_on_documents_persistent_daemon_policy_and_foreground_fallback(self) -> None:
+        text = (SKILL_ROOT / "hcmd-auto-on" / "SKILL.md").read_text(encoding="utf-8")
+        meta, body = _split_frontmatter(text)
+        self.assertIn("hcmd-auto on", meta["description"])
+        self.assertIn("/hcmd-auto-off", meta["description"])
+
+        section_1_idx = body.find("## 1.")
+        section_2_idx = body.find("## 2.")
+        self.assertGreaterEqual(section_1_idx, 0)
+        self.assertGreater(section_2_idx, section_1_idx)
+        section_1 = body[section_1_idx:section_2_idx]
+
+        required_section_1 = (
+            "hcmd-auto on --json",
+            "--watch-only",
+            "hcmd-auto status --tail 0 --json",
+            "hcmd-auto doctor --require-systemd --json",
+            "--cooldown 300",
+            "cubrid pr merge",
+            "/close-gate",
+            "hermes-notify",
+            "hcmd-auto decide --dry-run",
+            "hcmd-auto off --watch-only --json",
+            "hcmd-auto off --json",
+            "hcmd wait",
+        )
+        for marker in required_section_1:
+            self.assertIn(marker, section_1)
+        self.assertRegex(section_1, r"(?i)never.*duplicate.*foreground.*hcmd wait")
+
+        required_body = (
+            "stays ON across sessions",
             "--stage-cursor",
             "--commit-cursor",
             "--commit-pending",
@@ -91,53 +112,29 @@ class SkillPackagingTests(unittest.TestCase):
             "--rotate-ctx",
             "--rotate-hard-ctx",
             "--rotate-tokens",
-            "--model",
-            "HCMD_ROTATE_MODEL",
-            "--auto-action",
-            "hcmd auto",
-            "auto-state.json",
+            "hcmd rotate",
         )
-        for marker in required_markers:
-            self.assertIn(marker, text)
+        for marker in required_body:
+            self.assertIn(marker, body)
 
         init_text = (SKILL_ROOT / "hcmd-init" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("auto_mode", init_text)
         self.assertIn("foreground `hcmd wait`", init_text)
         self.assertIn("--rotate-tokens", init_text)
 
-    def test_hcmd_auto_leads_with_daemon_first_default_and_prevents_duplicate_wait(self) -> None:
-        text = (SKILL_ROOT / "hcmd-auto" / "SKILL.md").read_text(encoding="utf-8")
-        meta, body = _split_frontmatter(text)
-        self.assertIn("daemon-first", meta["description"].lower())
-        self.assertIn("auto_decide_enabled=1", meta["description"])
+    def test_hcmd_auto_off_and_status_skills_document_cli_contracts(self) -> None:
+        off_text = (SKILL_ROOT / "hcmd-auto-off" / "SKILL.md").read_text(encoding="utf-8")
+        for marker in (
+            "hcmd-auto off --json",
+            "--watch-only",
+            "open sticky decisions",
+            "/hcmd-auto-on",
+        ):
+            self.assertIn(marker, off_text)
 
-        section_1_idx = body.find("## 1.")
-        section_2_idx = body.find("## 2.")
-        self.assertGreaterEqual(section_1_idx, 0)
-        self.assertGreater(section_2_idx, section_1_idx)
-        section_1 = body[section_1_idx:section_2_idx]
-
-        daemon_markers = (
-            "auto_decide_enabled",
-            "--decide",
-            "--cooldown 300",
-            "cubrid pr merge",
-            "/close-gate",
-            "hermes-notify",
-            "hcmd auto decide --dry-run",
-            "hcmd auto status --json",
-            "hcmd auto doctor --require-systemd",
-            "hcmd auto enable --decide",
-            "auto_decide_enabled == true",
-            "hcmd wait",
-        )
-        for marker in daemon_markers:
-            self.assertIn(marker, section_1)
-
-        self.assertRegex(
-            section_1,
-            r"(?i)never.*duplicate.*foreground.*hcmd wait",
-        )
+        status_text = (SKILL_ROOT / "hcmd-auto-status" / "SKILL.md").read_text(encoding="utf-8")
+        for marker in ("hcmd-auto status --tail 5 --json", "read-only", "latest-report.md"):
+            self.assertIn(marker, status_text)
 
     def test_hcmd_init_and_check_document_my_cubrid_prs_action_policy(self) -> None:
         init_text = (SKILL_ROOT / "hcmd-init" / "SKILL.md").read_text(encoding="utf-8")

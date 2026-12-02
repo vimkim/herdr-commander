@@ -2200,7 +2200,7 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
             rotate_tokens=60_000,
             auto_mode="foreground",
         )
-        self.assertIn("explicit foreground `/hcmd-auto` `hcmd wait`", fg_prompt)
+        self.assertIn("explicit foreground `/hcmd-auto-on` `hcmd wait`", fg_prompt)
         self.assertIn("--rotate-tokens 60000", fg_prompt)
         self.assertIn("/hcmd-init", fg_prompt)
         self.assertNotIn("/herdr-commander-init", fg_prompt)
@@ -2219,7 +2219,7 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
                 "error": "kickoff stalled",
             }
         )
-        self.assertIn("explicit foreground `/hcmd-auto` `hcmd wait`", md_fg)
+        self.assertIn("explicit foreground `/hcmd-auto-on` `hcmd wait`", md_fg)
         self.assertIn("--rotate-tokens 60000", md_fg)
         self.assertIn("/hcmd-init", md_fg)
         self.assertNotIn("/herdr-commander-init", md_fg)

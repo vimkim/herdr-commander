@@ -9,6 +9,7 @@ dependencies = []
 [project.scripts]
 herdr-commander = "herdr_commander.cli:main"
 hcmd = "herdr_commander.cli:main"
+hcmd-auto = "herdr_commander.cli:main_auto"
 hss = "herdr_commander.cli:main"
 
 [dependency-groups]
