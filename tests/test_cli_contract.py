@@ -1641,7 +1641,7 @@ class CliContractTests(unittest.TestCase):
                 self.assertTrue(reset_data["parsed"])
                 self.assertNotIn("unparsed_streak", reset_data)
 
-            # 5. rotate --dry-run inherits rotate_ctx, rotate_tokens, auto_mode from handoff file.
+            # 5. rotate --dry-run inherits launcher, rotate_ctx, rotate_tokens, auto_mode.
             handoff_dir = state_dir / "herdr-commander" / "handoff"
             handoff_dir.mkdir(parents=True, exist_ok=True)
             (handoff_dir / "w4.json").write_text(
@@ -1652,6 +1652,7 @@ class CliContractTests(unittest.TestCase):
                         "workspace_id": "w4",
                         "generation": 2,
                         "created_at": 1.0,
+                        "launcher": "claude",
                         "rotate_ctx": 18,
                         "rotate_tokens": 60_000,
                         "cursor_name": "watch-slot",
@@ -1669,9 +1670,102 @@ class CliContractTests(unittest.TestCase):
                 )
                 self.assertEqual(rot_dry.returncode, 0, rot_dry.stderr)
                 rot_data = json.loads(rot_dry.stdout)["data"]
+                self.assertEqual(rot_data["launcher"], "claude")
                 self.assertEqual(rot_data["rotate_ctx"], 18)
                 self.assertEqual(rot_data["rotate_tokens"], 60_000)
                 self.assertEqual(rot_data["auto_mode"], "foreground")
+
+            # 6. `hcmd auto serve --immediate --json` reports daemon/spaces + 20% rotate telemetry,
+            #    and refuses to wait with ROTATE_REQUIRED once hard ceiling is reached.
+            sock7 = tmp_path / "herdr7.sock"
+            with MockHerdrServer(
+                sock7,
+                snapshot,
+                read_texts={
+                    (
+                        "w4:p1",
+                        "visible",
+                    ): "Orchestrator (Neon) │ ~/repo │ ctx ██░░░░░░░░ 22% 220k/1.0M"
+                },
+            ):
+                serve_res = run_cli(
+                    [
+                        "--socket",
+                        str(sock7),
+                        "auto",
+                        "serve",
+                        "--immediate",
+                        "--cursor",
+                        "fg-serve",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(serve_res.returncode, 0, serve_res.stderr)
+                serve_data = json.loads(serve_res.stdout)["data"]
+                self.assertEqual(serve_data["reason"], "immediate")
+                self.assertTrue(serve_data["self_context"]["should_rotate"])
+                self.assertEqual(serve_data["self_context"]["rotate_ctx"], 20)
+
+                # Add a decision after watermark advance; next `--immediate` lists it as new.
+                add_dec = run_cli(
+                    [
+                        "auto",
+                        "decision",
+                        "add",
+                        "Approve PR #999?",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(add_dec.returncode, 0, add_dec.stderr)
+
+                serve_next = run_cli(
+                    [
+                        "--socket",
+                        str(sock7),
+                        "auto",
+                        "serve",
+                        "--immediate",
+                        "--cursor",
+                        "fg-serve",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(serve_next.returncode, 0, serve_next.stderr)
+                next_data = json.loads(serve_next.stdout)["data"]
+                self.assertEqual(len(next_data["new_decisions"]), 1)
+                self.assertEqual(next_data["new_decisions"][0]["summary"], "Approve PR #999?")
+
+            sock8 = tmp_path / "herdr8.sock"
+            with MockHerdrServer(
+                sock8,
+                snapshot,
+                read_texts={
+                    (
+                        "w4:p1",
+                        "visible",
+                    ): "Orchestrator (Neon) │ ~/repo │ ctx ████░░░░░░ 38% 180k/1.0M"
+                },
+            ):
+                hard_serve = run_cli(
+                    [
+                        "--socket",
+                        str(sock8),
+                        "auto",
+                        "serve",
+                        "--rotate-ctx",
+                        "20",
+                        "--rotate-hard-ctx",
+                        "35",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(hard_serve.returncode, 1)
+                hard_err = json.loads(hard_serve.stderr.strip().splitlines()[-1])
+                self.assertEqual(hard_err["error"]["code"], "ROTATE_REQUIRED")
 
 
 if __name__ == "__main__":

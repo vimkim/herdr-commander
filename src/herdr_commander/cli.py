@@ -19,6 +19,7 @@ from .auto_daemon import (
     run_auto_daemon,
     run_auto_daemon_cycle,
     run_auto_dashboard,
+    run_auto_serve_cycle,
 )
 from .auto_decider import run_auto_decide_cycle
 from .auto_store import (
@@ -27,11 +28,18 @@ from .auto_store import (
     resolve_auto_db_path,
     resolve_latest_report_path,
 )
+from .config import (
+    load_commander_config,
+    render_default_config_toml,
+    resolve_config_path,
+    resolve_decider_selection,
+)
 from .formatters import (
     STATUS_FIELDS,
     OutputMode,
     format_auto_check,
     format_auto_config,
+    format_auto_config_inspect,
     format_auto_decide,
     format_auto_decision,
     format_auto_decision_list,
@@ -39,6 +47,7 @@ from .formatters import (
     format_auto_record,
     format_auto_report,
     format_auto_reset,
+    format_auto_serve,
     format_auto_status,
     format_auto_toggle,
     format_digest,
@@ -89,6 +98,7 @@ from .herdr_client import (
     resolve_cubrid_pr_name,
     resolve_cursor_path,
     resolve_cursor_scope,
+    resolve_executable,
     resolve_handoff_paths,
     resolve_pending_cursor_path,
     resolve_self_context_health_path,
@@ -127,6 +137,7 @@ from .models import (
     VALID_SPLIT_DIRECTIONS,
     VALID_WAIT_STATES,
     VALID_WAKE_POLICIES,
+    AutoConfigInspectResult,
     AutoStatusResult,
     AutoToggleResult,
     CliError,
@@ -1177,9 +1188,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rotate.add_argument(
         "--launcher",
-        default="ay",
+        default=None,
         choices=tuple(LAUNCHERS.keys()),
-        help="Successor pane agent launcher (default: ay)",
+        help=(
+            "Successor pane agent launcher "
+            "(falls back to HCMD_ROTATE_LAUNCHER, handoff, or config rotate_launcher)"
+        ),
     )
     p_rotate.add_argument(
         "--model",
@@ -1285,9 +1299,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto = subparsers.add_parser(
         "auto",
         parents=[common],
-        help=(
-            "Control persistent hcmd-auto daemon (on, off, status), decisions, and circuit breaker"
-        ),
+        help=("Control persistent/foreground hcmd-auto (on, down/off, status, serve, config)"),
     )
     auto_sub = p_auto.add_subparsers(dest="auto_command", metavar="SUBCOMMAND")
 
@@ -1295,6 +1307,14 @@ def build_parser() -> argparse.ArgumentParser:
         "on",
         parents=[common],
         help="Turn persistent auto mode ON (enables SQLite flags and starts watcher daemon)",
+    )
+    p_auto_on.add_argument(
+        "--launcher",
+        default=None,
+        help=(
+            "Registered script-mode LLM launcher for the 10-minute decider "
+            "(e.g. claude, ay, ai-round)"
+        ),
     )
     p_auto_on.add_argument(
         "--interval",
@@ -1314,7 +1334,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto_on.add_argument(
         "--decide-model",
         default=None,
-        help="Model slug for 1-shot `ay --print` decider (default: gemini-4-hydrogen-medium)",
+        help="Override model slug for the script-mode decider (default: launcher/config default)",
     )
     p_auto_on.add_argument(
         "--max-auto-accept",
@@ -1339,20 +1359,124 @@ def build_parser() -> argparse.ArgumentParser:
         help="Update SQLite auto flags without starting the systemd user daemon",
     )
 
-    p_auto_off = auto_sub.add_parser(
-        "off",
+    p_auto_down = auto_sub.add_parser(
+        "down",
+        aliases=["off"],
         parents=[common],
         help="Turn persistent auto mode OFF (disables SQLite flags and stops watcher daemon)",
     )
-    p_auto_off.add_argument(
+    p_auto_down.add_argument(
         "--watch-only",
         action="store_true",
         help="Disable LLM auto-decide only while keeping the 0-token watcher daemon running",
     )
-    p_auto_off.add_argument(
+    p_auto_down.add_argument(
         "--no-daemon",
         action="store_true",
         help="Update SQLite auto flags without stopping the systemd user daemon",
+    )
+
+    p_auto_serve = auto_sub.add_parser(
+        "serve",
+        parents=[common],
+        help=(
+            "Auto-monitoring companion: wait for the next daemon tick / new decision "
+            "and guard 20%% context rotation (for /hcmd-auto-serve)"
+        ),
+    )
+    p_auto_serve.add_argument(
+        "--interval",
+        type=int,
+        default=DEFAULT_AUTO_REPORT_INTERVAL,
+        help=(
+            f"Seconds to wait between monitoring briefings if no daemon tick arrives "
+            f"(default: {DEFAULT_AUTO_REPORT_INTERVAL})"
+        ),
+    )
+    p_auto_serve.add_argument(
+        "--immediate",
+        action="store_true",
+        help="Return the current monitoring briefing immediately without waiting",
+    )
+    p_auto_serve.add_argument(
+        "--follow-daemon",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Wake immediately when the persistent daemon completes a report/decide tick "
+            "(default: on)"
+        ),
+    )
+    p_auto_serve.add_argument(
+        "--wake-on-decision",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Wake promptly when a new open sticky decision appears in auto.db (default: on)",
+    )
+    p_auto_serve.add_argument(
+        "--cursor",
+        default="default",
+        metavar="NAME",
+        help="Named serve watermark slot preserved across rotations (default: default)",
+    )
+    p_auto_serve.add_argument(
+        "--no-advance",
+        action="store_true",
+        help="Read-only monitoring check without advancing the serve watermark",
+    )
+    p_auto_serve.add_argument(
+        "--no-live",
+        action="store_true",
+        help="Read only WAL SQLite without querying live Herdr snapshot",
+    )
+    p_auto_serve.add_argument(
+        "--rotate-ctx",
+        type=int,
+        default=DEFAULT_ROTATE_CTX,
+        help=(
+            f"Context percentage threshold setting should_rotate=true "
+            f"(default: {DEFAULT_ROTATE_CTX})"
+        ),
+    )
+    p_auto_serve.add_argument(
+        "--rotate-hard-ctx",
+        type=int,
+        default=35,
+        help="Hard context percentage ceiling raising ROTATE_REQUIRED (default: 35)",
+    )
+    p_auto_serve.add_argument(
+        "--rotate-tokens",
+        default=None,
+        metavar="TOKENS",
+        help="Optional absolute token threshold (e.g. 60k) setting should_rotate=true",
+    )
+    p_auto_serve.add_argument(
+        "--poll-interval",
+        type=float,
+        default=2.0,
+        help="Seconds between SQLite watermark polls while waiting (default: 2.0)",
+    )
+
+    p_auto_config = auto_sub.add_parser(
+        "config",
+        parents=[common],
+        help="Inspect or initialize ~/.config/herdr-commander/config.toml",
+    )
+    auto_config_sub = p_auto_config.add_subparsers(dest="config_command", metavar="ACTION")
+    auto_config_sub.add_parser(
+        "show",
+        parents=[common],
+        help="Show resolved config path, effective decider/rotate launchers, and availability",
+    )
+    p_auto_config_init = auto_config_sub.add_parser(
+        "init",
+        parents=[common],
+        help="Write default ~/.config/herdr-commander/config.toml (or HCMD_CONFIG_PATH)",
+    )
+    p_auto_config_init.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing config.toml file",
     )
 
     p_auto_status = auto_sub.add_parser(
@@ -1545,6 +1669,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--workspace",
         default=None,
         help="Filter triage to a single workspace ID, label, or ticket",
+    )
+    p_auto_decide.add_argument(
+        "--launcher",
+        default=None,
+        help="Override registered script-mode LLM launcher (e.g. claude, ay, ai-round)",
     )
     p_auto_decide.add_argument(
         "--model",
@@ -1754,6 +1883,7 @@ def build_parser() -> argparse.ArgumentParser:
         "pane": p_pane,
         "auto": p_auto,
         "decision": p_auto_decision,
+        "config": p_auto_config,
     }
     return parser
 
@@ -1833,11 +1963,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parser.print_help(sys.stdout)
             return EXIT_OK
 
-    if ns.command == "auto" and getattr(ns, "auto_command", None) == "decision":
-        if not getattr(ns, "decision_command", None):
+    if ns.command == "auto" and getattr(ns, "auto_command", None) in {"decision", "config"}:
+        sub_key = ns.auto_command
+        attr_name = f"{sub_key}_command"
+        if not getattr(ns, attr_name, None):
             help_map = getattr(parser, "_subcommand_help_map", {})
-            if "decision" in help_map:
-                help_map["decision"].print_help(sys.stdout)
+            if sub_key in help_map:
+                help_map[sub_key].print_help(sys.stdout)
             return EXIT_OK
 
     self_workspace_id = env.get("HERDR_WORKSPACE_ID") or None
@@ -2149,222 +2281,7 @@ def _dispatch(
         )
 
     if cmd == "wait":
-        if ns.timeout <= 0:
-            raise CliError(
-                "INVALID_TIMEOUT",
-                "--timeout must be positive.",
-                "Pass e.g. `--timeout 300`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.no_advance and not ns.since_last:
-            raise CliError(
-                "INVALID_FLAGS",
-                "--no-advance requires --since-last.",
-                "Add `--since-last` or remove `--no-advance`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.stage_cursor and not ns.since_last:
-            raise CliError(
-                "INVALID_FLAGS",
-                "--stage-cursor requires --since-last.",
-                "Add `--since-last` or remove `--stage-cursor`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.stage_cursor and ns.no_advance:
-            raise CliError(
-                "INVALID_FLAGS",
-                "--stage-cursor cannot be combined with --no-advance.",
-                "Use either `--stage-cursor` or `--no-advance`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.commit_pending and not ns.since_last:
-            raise CliError(
-                "INVALID_FLAGS",
-                "--commit-pending requires --since-last.",
-                "Add `--since-last` or remove `--commit-pending`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.commit_pending and ns.no_advance:
-            raise CliError(
-                "INVALID_FLAGS",
-                "--commit-pending cannot be combined with --no-advance.",
-                "Remove `--no-advance` when using `--commit-pending`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.transitions_only and not ns.since_last:
-            raise CliError(
-                "INVALID_FLAGS",
-                "--transitions-only requires --since-last.",
-                "Add `--since-last` or remove `--transitions-only`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.wait_subtabs_done and not ns.since_last:
-            raise CliError(
-                "INVALID_FLAGS",
-                "--wait-subtabs-done requires --since-last.",
-                "Add `--since-last` or remove `--wait-subtabs-done`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.wake_policy != "all" and not ns.since_last:
-            raise CliError(
-                "INVALID_FLAGS",
-                f"--wake-policy {ns.wake_policy} requires --since-last.",
-                "Add `--since-last` or omit `--wake-policy`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.settle_window < 0:
-            raise CliError(
-                "INVALID_TIMEOUT",
-                "--settle-window cannot be negative.",
-                "Pass 0 or a positive duration in seconds (e.g. `--settle-window 5`).",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.rotate_ctx is not None and not (1 <= ns.rotate_ctx <= 100):
-            raise CliError(
-                "INVALID_ROTATE_CTX",
-                f"--rotate-ctx must be between 1 and 100, got {ns.rotate_ctx}.",
-                f"Pass e.g. `--rotate-ctx {DEFAULT_ROTATE_CTX}`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.rotate_hard_ctx is not None and not (1 <= ns.rotate_hard_ctx <= 100):
-            raise CliError(
-                "INVALID_ROTATE_CTX",
-                f"--rotate-hard-ctx must be between 1 and 100, got {ns.rotate_hard_ctx}.",
-                "Pass e.g. `--rotate-hard-ctx 35`.",
-                exit_code=EXIT_USAGE,
-            )
-        if (
-            ns.rotate_ctx is not None
-            and ns.rotate_hard_ctx is not None
-            and ns.rotate_hard_ctx < ns.rotate_ctx
-        ):
-            raise CliError(
-                "INVALID_ROTATE_CTX",
-                (
-                    f"--rotate-hard-ctx ({ns.rotate_hard_ctx}) cannot be lower than "
-                    f"--rotate-ctx ({ns.rotate_ctx})."
-                ),
-                "Pass e.g. `--rotate-ctx 20 --rotate-hard-ctx 35`.",
-                exit_code=EXIT_USAGE,
-            )
-        wait_rotate_tokens = (
-            parse_token_threshold(ns.rotate_tokens) if ns.rotate_tokens is not None else None
-        )
-        if ns.rotate_hard_ctx is not None:
-            hard_check_ctx = (
-                int(ns.rotate_ctx) if ns.rotate_ctx is not None else int(ns.rotate_hard_ctx)
-            )
-            pre_ctx = _collect_compact_self_context(
-                client,
-                env,
-                rotate_ctx=hard_check_ctx,
-                rotate_tokens=wait_rotate_tokens,
-                state_dir=None,
-            )
-            if (
-                pre_ctx.get("parsed")
-                and pre_ctx.get("ctx_percent") is not None
-                and int(pre_ctx["ctx_percent"]) >= int(ns.rotate_hard_ctx)
-            ):
-                raise CliError(
-                    "ROTATE_REQUIRED",
-                    (
-                        f"Caller context is {pre_ctx['ctx_percent']}% "
-                        f"(>= hard ceiling {ns.rotate_hard_ctx}%); refusing to start wait."
-                    ),
-                    "Run `hcmd rotate --json` before re-arming `hcmd wait`.",
-                    details={"self_context": pre_ctx},
-                )
-        peek_lines = ns.peek_lines if ns.peek_lines is not None else (20 if ns.compact else 40)
-        if peek_lines < 0:
-            raise CliError(
-                "INVALID_LINES",
-                "--peek-lines must be 0 or a positive integer.",
-                "Pass e.g. `--peek-lines 20` or `--peek-lines 0`.",
-                exit_code=EXIT_USAGE,
-            )
-        if ns.max_peek_chars is not None and ns.max_peek_chars <= 0:
-            raise CliError(
-                "INVALID_MAX_PEEK_CHARS",
-                "--max-peek-chars must be a positive integer.",
-                "Pass e.g. `--max-peek-chars 1500`.",
-                exit_code=EXIT_USAGE,
-            )
-
-        until = _parse_until(ns.until)
-        cursor_scope = resolve_cursor_scope(client.socket_path, self_workspace_id, ns.cursor)
-        state_dir = resolve_state_dir(env)
-        cursor_path = resolve_cursor_path(state_dir, cursor_scope)
-        pending_path = resolve_pending_cursor_path(state_dir, cursor_scope)
-        if ns.commit_pending:
-            commit_pending_cursor(cursor_path, pending_path)
-        prev_cursor = None
-        if ns.since_last:
-            prev_cursor, cursor_warn = load_digest_cursor(cursor_path)
-            if cursor_warn and mode.fmt != "json":
-                sys.stderr.write(f"Warning: {cursor_warn}\n")
-
-        tracker_items: list[dict[str, object]] = []
-        if ns.with_tracker:
-            loaded_items, warn = fetch_work_tracker_items()
-            if warn and mode.fmt != "json":
-                sys.stderr.write(f"Warning: {warn}\n")
-            tracker_items = loaded_items
-
-        _record_commander_identity(env)
-
-        result, next_cursor, wait_warnings = execute_wait_with_cursor(
-            client=client,
-            until=until,
-            workspace=ns.workspace,
-            workers_only=not bool(ns.all_workspaces),
-            timeout=float(ns.timeout),
-            verify_busy=bool(ns.verify_busy),
-            self_workspace_id=self_workspace_id,
-            since_last=bool(ns.since_last),
-            prev_cursor=prev_cursor,
-            cursor_scope=cursor_scope,
-            changes_only=bool(ns.changes_only),
-            include_subtabs=bool(ns.include_subtabs),
-            stop_when_idle=bool(ns.stop_when_idle),
-            allow_timeout=bool(ns.allow_timeout),
-            emit_digest=bool(ns.emit_digest),
-            compact=bool(ns.compact),
-            peek_lines=peek_lines,
-            peek_source=ns.source,
-            max_peek_chars=ns.max_peek_chars,
-            read_pane=getattr(client, "read_pane", None),
-            tracker_items=tracker_items,
-            transitions_only=bool(ns.transitions_only),
-            settle_window=float(ns.settle_window),
-            wait_subtabs_done=bool(ns.wait_subtabs_done),
-            wake_policy=ns.wake_policy,
-        )
-        if ns.since_last and not ns.no_advance and next_cursor is not None:
-            if ns.stage_cursor:
-                save_pending_cursor(cursor_path, pending_path, next_cursor)
-                result = replace(result, cursor_staged=True)
-            else:
-                save_digest_cursor(cursor_path, next_cursor)
-        if (
-            ns.rotate_ctx is not None
-            or wait_rotate_tokens is not None
-            or ns.rotate_hard_ctx is not None
-        ):
-            compact_ctx = _collect_compact_self_context(
-                client,
-                env,
-                rotate_ctx=int(ns.rotate_ctx) if ns.rotate_ctx is not None else None,
-                rotate_tokens=wait_rotate_tokens,
-                state_dir=state_dir,
-            )
-            if isinstance(compact_ctx.get("warning"), str):
-                wait_warnings.append(str(compact_ctx["warning"]))
-            result = replace(result, self_context=compact_ctx)
-        if mode.fmt != "json":
-            for warn in wait_warnings:
-                sys.stderr.write(f"Warning: {warn}\n")
-        return format_wait(result, mode)
+        return _execute_wait_command(ns, client, env, self_workspace_id, mode)
 
     if cmd == "ensure":
         if ns.ready_timeout <= 0:
@@ -2708,15 +2625,44 @@ def _dispatch(
             )
             return format_rotate(result, mode)
 
+        cmd_cfg = load_commander_config(env)
+        prev_launcher = (
+            prev_handoff.get("launcher")
+            if isinstance(prev_handoff, dict) and isinstance(prev_handoff.get("launcher"), str)
+            else None
+        )
+        raw_rotate_launcher = (
+            ns.launcher
+            or env.get("HCMD_ROTATE_LAUNCHER")
+            or prev_launcher
+            or cmd_cfg.rotate_launcher
+        )
+        rotate_launcher = (
+            raw_rotate_launcher.strip()
+            if isinstance(raw_rotate_launcher, str) and raw_rotate_launcher.strip()
+            else cmd_cfg.rotate_launcher
+        )
+        inherit_prev_model = ns.launcher is None or rotate_launcher == prev_launcher
+        inherit_cfg_model = rotate_launcher == cmd_cfg.rotate_launcher
         raw_rotate_model = (
             ns.model
             or env.get("HCMD_ROTATE_MODEL")
-            or (prev_handoff.get("model") if isinstance(prev_handoff, dict) else None)
+            or (
+                prev_handoff.get("model")
+                if inherit_prev_model and isinstance(prev_handoff, dict)
+                else None
+            )
+            or (cmd_cfg.rotate_model if inherit_cfg_model else None)
         )
         raw_rotate_effort = (
             ns.effort
             or env.get("HCMD_ROTATE_EFFORT")
-            or (prev_handoff.get("effort") if isinstance(prev_handoff, dict) else None)
+            or (
+                prev_handoff.get("effort")
+                if inherit_prev_model and isinstance(prev_handoff, dict)
+                else None
+            )
+            or (cmd_cfg.rotate_effort if inherit_cfg_model else None)
         )
         rotate_model = (
             raw_rotate_model.strip()
@@ -2748,7 +2694,7 @@ def _dispatch(
         plan = plan_rotate(
             caller=caller,
             tabs=tabs,
-            launcher_name=ns.launcher,
+            launcher_name=rotate_launcher,
             direction=ns.direction,
             rotate_ctx=ns.rotate_ctx,
             cooldown=float(ns.cooldown),
@@ -2806,6 +2752,231 @@ def _dispatch(
         "Run `hcmd --help`.",
         exit_code=EXIT_USAGE,
     )
+
+
+def _execute_wait_command(
+    ns: argparse.Namespace,
+    client: HerdrSocketClient,
+    env: dict[str, str],
+    self_workspace_id: str | None,
+    mode: OutputMode,
+) -> str:
+    if ns.timeout <= 0:
+        raise CliError(
+            "INVALID_TIMEOUT",
+            "--timeout must be positive.",
+            "Pass e.g. `--timeout 300`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.no_advance and not ns.since_last:
+        raise CliError(
+            "INVALID_FLAGS",
+            "--no-advance requires --since-last.",
+            "Add `--since-last` or remove `--no-advance`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.stage_cursor and not ns.since_last:
+        raise CliError(
+            "INVALID_FLAGS",
+            "--stage-cursor requires --since-last.",
+            "Add `--since-last` or remove `--stage-cursor`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.stage_cursor and ns.no_advance:
+        raise CliError(
+            "INVALID_FLAGS",
+            "--stage-cursor cannot be combined with --no-advance.",
+            "Use either `--stage-cursor` or `--no-advance`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.commit_pending and not ns.since_last:
+        raise CliError(
+            "INVALID_FLAGS",
+            "--commit-pending requires --since-last.",
+            "Add `--since-last` or remove `--commit-pending`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.commit_pending and ns.no_advance:
+        raise CliError(
+            "INVALID_FLAGS",
+            "--commit-pending cannot be combined with --no-advance.",
+            "Remove `--no-advance` when using `--commit-pending`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.transitions_only and not ns.since_last:
+        raise CliError(
+            "INVALID_FLAGS",
+            "--transitions-only requires --since-last.",
+            "Add `--since-last` or remove `--transitions-only`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.wait_subtabs_done and not ns.since_last:
+        raise CliError(
+            "INVALID_FLAGS",
+            "--wait-subtabs-done requires --since-last.",
+            "Add `--since-last` or remove `--wait-subtabs-done`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.wake_policy != "all" and not ns.since_last:
+        raise CliError(
+            "INVALID_FLAGS",
+            f"--wake-policy {ns.wake_policy} requires --since-last.",
+            "Add `--since-last` or omit `--wake-policy`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.settle_window < 0:
+        raise CliError(
+            "INVALID_TIMEOUT",
+            "--settle-window cannot be negative.",
+            "Pass 0 or a positive duration in seconds (e.g. `--settle-window 5`).",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.rotate_ctx is not None and not (1 <= ns.rotate_ctx <= 100):
+        raise CliError(
+            "INVALID_ROTATE_CTX",
+            f"--rotate-ctx must be between 1 and 100, got {ns.rotate_ctx}.",
+            f"Pass e.g. `--rotate-ctx {DEFAULT_ROTATE_CTX}`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.rotate_hard_ctx is not None and not (1 <= ns.rotate_hard_ctx <= 100):
+        raise CliError(
+            "INVALID_ROTATE_CTX",
+            f"--rotate-hard-ctx must be between 1 and 100, got {ns.rotate_hard_ctx}.",
+            "Pass e.g. `--rotate-hard-ctx 35`.",
+            exit_code=EXIT_USAGE,
+        )
+    if (
+        ns.rotate_ctx is not None
+        and ns.rotate_hard_ctx is not None
+        and ns.rotate_hard_ctx < ns.rotate_ctx
+    ):
+        raise CliError(
+            "INVALID_ROTATE_CTX",
+            (
+                f"--rotate-hard-ctx ({ns.rotate_hard_ctx}) cannot be lower than "
+                f"--rotate-ctx ({ns.rotate_ctx})."
+            ),
+            "Pass e.g. `--rotate-ctx 20 --rotate-hard-ctx 35`.",
+            exit_code=EXIT_USAGE,
+        )
+    wait_rotate_tokens = (
+        parse_token_threshold(ns.rotate_tokens) if ns.rotate_tokens is not None else None
+    )
+    if ns.rotate_hard_ctx is not None:
+        hard_check_ctx = (
+            int(ns.rotate_ctx) if ns.rotate_ctx is not None else int(ns.rotate_hard_ctx)
+        )
+        pre_ctx = _collect_compact_self_context(
+            client,
+            env,
+            rotate_ctx=hard_check_ctx,
+            rotate_tokens=wait_rotate_tokens,
+            state_dir=None,
+        )
+        if (
+            pre_ctx.get("parsed")
+            and pre_ctx.get("ctx_percent") is not None
+            and int(pre_ctx["ctx_percent"]) >= int(ns.rotate_hard_ctx)
+        ):
+            raise CliError(
+                "ROTATE_REQUIRED",
+                (
+                    f"Caller context is {pre_ctx['ctx_percent']}% "
+                    f"(>= hard ceiling {ns.rotate_hard_ctx}%); refusing to start wait."
+                ),
+                "Run `hcmd rotate --json` before re-arming `hcmd wait`.",
+                details={"self_context": pre_ctx},
+            )
+    peek_lines = ns.peek_lines if ns.peek_lines is not None else (20 if ns.compact else 40)
+    if peek_lines < 0:
+        raise CliError(
+            "INVALID_LINES",
+            "--peek-lines must be 0 or a positive integer.",
+            "Pass e.g. `--peek-lines 20` or `--peek-lines 0`.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.max_peek_chars is not None and ns.max_peek_chars <= 0:
+        raise CliError(
+            "INVALID_MAX_PEEK_CHARS",
+            "--max-peek-chars must be a positive integer.",
+            "Pass e.g. `--max-peek-chars 1500`.",
+            exit_code=EXIT_USAGE,
+        )
+
+    until = _parse_until(ns.until)
+    cursor_scope = resolve_cursor_scope(client.socket_path, self_workspace_id, ns.cursor)
+    state_dir = resolve_state_dir(env)
+    cursor_path = resolve_cursor_path(state_dir, cursor_scope)
+    pending_path = resolve_pending_cursor_path(state_dir, cursor_scope)
+    if ns.commit_pending:
+        commit_pending_cursor(cursor_path, pending_path)
+    prev_cursor = None
+    if ns.since_last:
+        prev_cursor, cursor_warn = load_digest_cursor(cursor_path)
+        if cursor_warn and mode.fmt != "json":
+            sys.stderr.write(f"Warning: {cursor_warn}\n")
+
+    tracker_items: list[dict[str, object]] = []
+    if ns.with_tracker:
+        loaded_items, warn = fetch_work_tracker_items()
+        if warn and mode.fmt != "json":
+            sys.stderr.write(f"Warning: {warn}\n")
+        tracker_items = loaded_items
+
+    _record_commander_identity(env)
+
+    result, next_cursor, wait_warnings = execute_wait_with_cursor(
+        client=client,
+        until=until,
+        workspace=ns.workspace,
+        workers_only=not bool(ns.all_workspaces),
+        timeout=float(ns.timeout),
+        verify_busy=bool(ns.verify_busy),
+        self_workspace_id=self_workspace_id,
+        since_last=bool(ns.since_last),
+        prev_cursor=prev_cursor,
+        cursor_scope=cursor_scope,
+        changes_only=bool(ns.changes_only),
+        include_subtabs=bool(ns.include_subtabs),
+        stop_when_idle=bool(ns.stop_when_idle),
+        allow_timeout=bool(ns.allow_timeout),
+        emit_digest=bool(ns.emit_digest),
+        compact=bool(ns.compact),
+        peek_lines=peek_lines,
+        peek_source=ns.source,
+        max_peek_chars=ns.max_peek_chars,
+        read_pane=getattr(client, "read_pane", None),
+        tracker_items=tracker_items,
+        transitions_only=bool(ns.transitions_only),
+        settle_window=float(ns.settle_window),
+        wait_subtabs_done=bool(ns.wait_subtabs_done),
+        wake_policy=ns.wake_policy,
+    )
+    if ns.since_last and not ns.no_advance and next_cursor is not None:
+        if ns.stage_cursor:
+            save_pending_cursor(cursor_path, pending_path, next_cursor)
+            result = replace(result, cursor_staged=True)
+        else:
+            save_digest_cursor(cursor_path, next_cursor)
+    if (
+        ns.rotate_ctx is not None
+        or wait_rotate_tokens is not None
+        or ns.rotate_hard_ctx is not None
+    ):
+        compact_ctx = _collect_compact_self_context(
+            client,
+            env,
+            rotate_ctx=int(ns.rotate_ctx) if ns.rotate_ctx is not None else None,
+            rotate_tokens=wait_rotate_tokens,
+            state_dir=state_dir,
+        )
+        if isinstance(compact_ctx.get("warning"), str):
+            wait_warnings.append(str(compact_ctx["warning"]))
+        result = replace(result, self_context=compact_ctx)
+    if mode.fmt != "json":
+        for warn in wait_warnings:
+            sys.stderr.write(f"Warning: {warn}\n")
+    return format_wait(result, mode)
 
 
 def _collect_compact_self_context(
@@ -3380,6 +3551,19 @@ def _dispatch_auto(
     lock_path = resolve_auto_daemon_lock_path(state_dir)
 
     if sub == "on":
+        if ns.launcher is not None:
+            cmd_cfg = load_commander_config(env)
+            launchers = cmd_cfg.resolved_launchers()
+            clean_launcher = ns.launcher.strip()
+            if clean_launcher not in launchers:
+                valid = ", ".join(sorted(launchers))
+                raise CliError(
+                    "INVALID_LAUNCHER",
+                    f"Unknown decider launcher {clean_launcher!r}.",
+                    f"Choose one of: {valid}, or register `[llm.launchers.{clean_launcher}]` in "
+                    f"{cmd_cfg.config_path}.",
+                    exit_code=EXIT_USAGE,
+                )
         daemon_action = "skipped"
         daemon_detail: str | None = None
         if not ns.no_daemon:
@@ -3403,6 +3587,7 @@ def _dispatch_auto(
             report_interval_seconds=ns.interval,
             decide_interval_seconds=ns.interval,
             decide_model=ns.decide_model,
+            decide_launcher=ns.launcher,
             user_cooldown_seconds=ns.cooldown,
             max_consecutive_auto_accept=ns.max_auto_accept,
             notify_enabled=ns.notify,
@@ -3418,11 +3603,11 @@ def _dispatch_auto(
         toggle_mode = "watch_only" if ns.watch_only else "full"
         lifecycle_note = (
             "0-token watcher/reporter is ON across sessions "
-            "(LLM auto-decide OFF) until `hcmd-auto off`."
+            "(LLM auto-decide OFF) until `hcmd-auto down`."
             if ns.watch_only
             else (
                 "Stays ON across sessions and chat turns "
-                "until `hcmd-auto off` (or `/hcmd-auto-off`)."
+                "until `hcmd-auto down` (or `/hcmd-auto-off`)."
             )
         )
         store.record_activity_event(
@@ -3446,7 +3631,7 @@ def _dispatch_auto(
             EXIT_OK,
         )
 
-    if sub == "off":
+    if sub in {"down", "off"}:
         daemon_action = "skipped"
         daemon_detail = None
         if ns.watch_only:
@@ -3456,7 +3641,7 @@ def _dispatch_auto(
             toggle_mode = "watch_only"
             lifecycle_note = (
                 "LLM auto-decide is OFF; 0-token watcher/reporter remains ON across sessions "
-                "(run `hcmd-auto off` to stop everything)."
+                "(run `hcmd-auto down` to stop everything)."
             )
         else:
             cfg = store.update_config(enabled=False, auto_decide_enabled=False)
@@ -3489,13 +3674,160 @@ def _dispatch_auto(
         return (
             format_auto_toggle(
                 AutoToggleResult(
-                    action="off",
+                    action=sub,
                     mode=toggle_mode,
                     config=cfg,
                     daemon=daemon,
                     daemon_action=daemon_action,
                     daemon_detail=daemon_detail,
                     lifecycle_note=lifecycle_note,
+                ),
+                mode,
+            ),
+            EXIT_OK,
+        )
+
+    if sub == "serve":
+        if ns.rotate_ctx is not None and not (1 <= ns.rotate_ctx <= 100):
+            raise CliError(
+                "INVALID_ROTATE_CTX",
+                f"--rotate-ctx must be between 1 and 100, got {ns.rotate_ctx}.",
+                f"Pass e.g. `--rotate-ctx {DEFAULT_ROTATE_CTX}`.",
+                exit_code=EXIT_USAGE,
+            )
+        if ns.rotate_hard_ctx is not None and not (1 <= ns.rotate_hard_ctx <= 100):
+            raise CliError(
+                "INVALID_ROTATE_CTX",
+                f"--rotate-hard-ctx must be between 1 and 100, got {ns.rotate_hard_ctx}.",
+                "Pass e.g. `--rotate-hard-ctx 35`.",
+                exit_code=EXIT_USAGE,
+            )
+        if (
+            ns.rotate_ctx is not None
+            and ns.rotate_hard_ctx is not None
+            and ns.rotate_hard_ctx < ns.rotate_ctx
+        ):
+            raise CliError(
+                "INVALID_ROTATE_CTX",
+                (
+                    f"--rotate-hard-ctx ({ns.rotate_hard_ctx}) cannot be lower than "
+                    f"--rotate-ctx ({ns.rotate_ctx})."
+                ),
+                "Pass e.g. `--rotate-ctx 20 --rotate-hard-ctx 35`.",
+                exit_code=EXIT_USAGE,
+            )
+        serve_rotate_tokens = (
+            parse_token_threshold(ns.rotate_tokens) if ns.rotate_tokens is not None else None
+        )
+        explicit_sock = getattr(ns, "socket", None)
+        sock_path = None if ns.no_live else resolve_daemon_socket_path(explicit_sock, env)
+        self_ws = env.get("HERDR_WORKSPACE_ID") if env.get("HERDR_ENV") == "1" else None
+        caller_client = (
+            HerdrSocketClient(sock_path)
+            if (sock_path and (env.get("HERDR_ENV") == "1" or explicit_sock))
+            else None
+        )
+        if caller_client is not None and ns.rotate_hard_ctx is not None:
+            hard_check_ctx = (
+                int(ns.rotate_ctx) if ns.rotate_ctx is not None else int(ns.rotate_hard_ctx)
+            )
+            pre_ctx = _collect_compact_self_context(
+                caller_client,
+                env,
+                rotate_ctx=hard_check_ctx,
+                rotate_tokens=serve_rotate_tokens,
+                state_dir=None,
+            )
+            if (
+                pre_ctx.get("parsed")
+                and pre_ctx.get("ctx_percent") is not None
+                and int(pre_ctx["ctx_percent"]) >= int(ns.rotate_hard_ctx)
+            ):
+                raise CliError(
+                    "ROTATE_REQUIRED",
+                    (
+                        f"Caller context is {pre_ctx['ctx_percent']}% "
+                        f"(>= hard ceiling {ns.rotate_hard_ctx}%); refusing to start auto serve."
+                    ),
+                    "Run `hcmd rotate --json` before resuming `hcmd auto serve`.",
+                    details={"self_context": pre_ctx},
+                )
+        serve_res = run_auto_serve_cycle(
+            store=store,
+            lock_path=lock_path,
+            state_dir=state_dir,
+            env=env,
+            interval=int(ns.interval),
+            immediate=bool(ns.immediate),
+            follow_daemon=bool(ns.follow_daemon),
+            wake_on_decision=bool(ns.wake_on_decision),
+            cursor_name=str(ns.cursor),
+            no_advance=bool(ns.no_advance),
+            no_live=bool(ns.no_live),
+            socket_path=sock_path,
+            self_workspace_id=self_ws,
+            poll_interval=float(ns.poll_interval),
+        )
+        if caller_client is not None and (
+            ns.rotate_ctx is not None
+            or serve_rotate_tokens is not None
+            or ns.rotate_hard_ctx is not None
+        ):
+            compact_ctx = _collect_compact_self_context(
+                caller_client,
+                env,
+                rotate_ctx=int(ns.rotate_ctx) if ns.rotate_ctx is not None else None,
+                rotate_tokens=serve_rotate_tokens,
+                state_dir=state_dir,
+            )
+            serve_res = replace(serve_res, self_context=compact_ctx)
+        return format_auto_serve(serve_res, mode), EXIT_OK
+
+    if sub == "config":
+        csub = ns.config_command
+        if csub == "init":
+            cfg_path = resolve_config_path(env)
+            if cfg_path.exists() and not ns.force:
+                raise CliError(
+                    "CONFIG_EXISTS",
+                    f"Config file already exists: {cfg_path}",
+                    "Pass `--force` to overwrite it.",
+                    exit_code=EXIT_DOMAIN,
+                )
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(render_default_config_toml(), encoding="utf-8")
+        cmd_cfg = load_commander_config(env)
+        db_cfg = store.get_config()
+        spec, eff_model, eff_effort, source = resolve_decider_selection(
+            cmd_cfg,
+            stored_launcher=db_cfg.decide_launcher,
+            stored_model=db_cfg.decide_model,
+            env=env,
+        )
+        launcher_rows = tuple(
+            {
+                **lspec.to_dict(),
+                "executable_path": resolve_executable(lspec.executable, env),
+                "available": resolve_executable(lspec.executable, env) is not None,
+            }
+            for _name, lspec in sorted(cmd_cfg.resolved_launchers().items())
+        )
+        return (
+            format_auto_config_inspect(
+                AutoConfigInspectResult(
+                    action=str(csub),
+                    config_path=cmd_cfg.config_path,
+                    exists=cmd_cfg.exists,
+                    created=(csub == "init"),
+                    effective_decider_launcher=spec.name,
+                    effective_decider_source=source,
+                    effective_decider_model=eff_model,
+                    effective_decider_effort=eff_effort,
+                    rotate_launcher=cmd_cfg.rotate_launcher,
+                    rotate_model=cmd_cfg.rotate_model,
+                    rotate_effort=cmd_cfg.rotate_effort,
+                    decider_timeout_seconds=cmd_cfg.decider_timeout_seconds,
+                    launchers=launcher_rows,
                 ),
                 mode,
             ),
@@ -3534,6 +3866,27 @@ def _dispatch_auto(
                 status="open", workspace_id=ns.workspace, pr_number=ns.pr, limit=50
             )
         )
+        db_cfg = store.get_config()
+        cfg_path_str: str | None = None
+        eff_launcher: str | None = None
+        eff_launcher_source: str | None = None
+        eff_model_str: str | None = None
+        rot_launcher: str | None = None
+        try:
+            cmd_cfg = load_commander_config(env)
+            cfg_path_str = cmd_cfg.config_path
+            rot_launcher = cmd_cfg.rotate_launcher
+            spec, eff_model, _, eff_src = resolve_decider_selection(
+                cmd_cfg,
+                stored_launcher=db_cfg.decide_launcher,
+                stored_model=db_cfg.decide_model,
+                env=env,
+            )
+            eff_launcher = spec.name
+            eff_launcher_source = eff_src
+            eff_model_str = eff_model or ""
+        except CliError:
+            cfg_path_str = str(resolve_config_path(env))
         return (
             format_auto_status(
                 AutoStatusResult(
@@ -3542,9 +3895,14 @@ def _dispatch_auto(
                     audit_path=str(audit_path),
                     recent_audit=recent,
                     db_path=str(db_path),
-                    config=store.get_config(),
+                    config=db_cfg,
                     open_decisions=open_decisions,
                     daemon=store.get_daemon_health(lock_path=lock_path),
+                    config_path=cfg_path_str,
+                    decider_launcher=eff_launcher,
+                    decider_launcher_source=eff_launcher_source,
+                    effective_decide_model=eff_model_str,
+                    rotate_launcher=rot_launcher,
                 ),
                 mode,
             ),
@@ -3639,6 +3997,7 @@ def _dispatch_auto(
             env=env,
             dry_run=bool(ns.dry_run),
             workspace_filter=ns.workspace,
+            launcher_override=ns.launcher,
             model_override=ns.model,
             self_workspace_id=self_ws,
         )

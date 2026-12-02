@@ -2136,12 +2136,14 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         default_plan = plan_rotate(caller=caller, tabs=tabs)
         self.assertEqual(default_plan.rotate_ctx, 20)
         self.assertEqual(default_plan.auto_mode, "foreground")
+        self.assertEqual(default_plan.launcher, "ai-agent")
 
-        # Inherit rotate_ctx, rotate_tokens, cursor_name, auto_config, auto_mode from prev_handoff.
+        # Inherit launcher, rotate_ctx, rotate_tokens, cursor_name, auto_config, auto_mode.
         prev = {
             "generation": 2,
             "status": "failed",
             "created_at": 1000.0,
+            "launcher": "ay",
             "rotate_ctx": 18,
             "rotate_tokens": 60_000,
             "cursor_name": "watch-slot",
@@ -2156,17 +2158,28 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
             now=1010.0,
         )
         self.assertEqual(inherited.generation, 3)
+        self.assertEqual(inherited.launcher, "ay")
         self.assertEqual(inherited.rotate_ctx, 18)
         self.assertEqual(inherited.rotate_tokens, 60_000)
         self.assertEqual(inherited.cursor_name, "watch-slot")
         self.assertEqual(inherited.auto_config, "standing-v1")
         self.assertEqual(inherited.auto_mode, "foreground")
 
+        inherited_claude = plan_rotate(
+            caller=caller,
+            tabs=tabs,
+            prev_handoff={**prev, "launcher": "claude"},
+            cooldown=300.0,
+            now=1010.0,
+        )
+        self.assertEqual(inherited_claude.launcher, "claude")
+
         # Explicit flags override inherited values.
         overridden = plan_rotate(
             caller=caller,
             tabs=tabs,
             prev_handoff=prev,
+            launcher_name="ai-round",
             rotate_ctx=25,
             rotate_tokens=80_000,
             cursor_name="custom",
@@ -2175,6 +2188,7 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
             cooldown=300.0,
             now=1010.0,
         )
+        self.assertEqual(overridden.launcher, "ai-round")
         self.assertEqual(overridden.rotate_ctx, 25)
         self.assertEqual(overridden.rotate_tokens, 80_000)
         self.assertEqual(overridden.cursor_name, "custom")
@@ -2200,7 +2214,8 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
             rotate_tokens=60_000,
             auto_mode="foreground",
         )
-        self.assertIn("explicit foreground `/hcmd-auto-on` `hcmd wait`", fg_prompt)
+        self.assertIn("/hcmd-auto-serve", fg_prompt)
+        self.assertIn("hcmd auto serve", fg_prompt)
         self.assertIn("--rotate-tokens 60000", fg_prompt)
         self.assertIn("/hcmd-init", fg_prompt)
         self.assertNotIn("/herdr-commander-init", fg_prompt)
@@ -2219,7 +2234,8 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
                 "error": "kickoff stalled",
             }
         )
-        self.assertIn("explicit foreground `/hcmd-auto-on` `hcmd wait`", md_fg)
+        self.assertIn("/hcmd-auto-serve", md_fg)
+        self.assertIn("hcmd auto serve", md_fg)
         self.assertIn("--rotate-tokens 60000", md_fg)
         self.assertIn("/hcmd-init", md_fg)
         self.assertNotIn("/herdr-commander-init", md_fg)

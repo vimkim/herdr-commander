@@ -1200,6 +1200,7 @@ class AutoModeConfig:
     user_cooldown_seconds: int = DEFAULT_AUTO_USER_COOLDOWN
     max_consecutive_auto_accept: int = DEFAULT_AUTO_MAX_AUTO_ACCEPT
     notify_enabled: bool = True
+    decide_launcher: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1213,6 +1214,7 @@ class AutoModeConfig:
             "auto_decide_enabled": self.auto_decide_enabled,
             "decide_interval_seconds": self.decide_interval_seconds,
             "decide_model": self.decide_model,
+            "decide_launcher": self.decide_launcher,
             "user_cooldown_seconds": self.user_cooldown_seconds,
             "max_consecutive_auto_accept": self.max_consecutive_auto_accept,
             "notify_enabled": self.notify_enabled,
@@ -1455,7 +1457,7 @@ class AutoDecideResult:
     """Result of one 1-shot `hcmd auto decide` / daemon auto-decide cycle."""
 
     dry_run: bool
-    model: str
+    model: str | None
     triggered_at: float
     llm_called: bool
     total_live_spaces: int
@@ -1463,6 +1465,7 @@ class AutoDecideResult:
     batch_path: str | None
     skipped: tuple[DecideSkipRecord, ...]
     decisions: tuple[DecideActionRecord, ...]
+    launcher: str = "ay"
     llm_usage: dict[str, Any] | None = None
     conversation_id: str | None = None
     error: str | None = None
@@ -1470,6 +1473,7 @@ class AutoDecideResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "dry_run": self.dry_run,
+            "launcher": self.launcher,
             "model": self.model,
             "triggered_at": round(self.triggered_at, 3),
             "llm_called": self.llm_called,
@@ -1576,6 +1580,28 @@ class AutoToggleResult:
 
 
 @dataclass(frozen=True)
+class AutoConfigInspectResult:
+    """Result of `hcmd auto config show` or `hcmd auto config init`."""
+
+    action: str
+    config_path: str
+    exists: bool
+    created: bool
+    effective_decider_launcher: str
+    effective_decider_source: str
+    effective_decider_model: str | None
+    effective_decider_effort: str | None
+    rotate_launcher: str
+    rotate_model: str | None
+    rotate_effort: str | None
+    decider_timeout_seconds: int
+    launchers: tuple[dict[str, Any], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class AutoStatusResult:
     """Snapshot of persisted `hcmd-auto` state, SQLite WAL telemetry, and audit tail."""
 
@@ -1587,6 +1613,11 @@ class AutoStatusResult:
     config: AutoModeConfig | None = None
     open_decisions: tuple[DecisionRecord, ...] = ()
     daemon: DaemonHealth | None = None
+    config_path: str | None = None
+    decider_launcher: str | None = None
+    decider_launcher_source: str | None = None
+    effective_decide_model: str | None = None
+    rotate_launcher: str | None = None
 
     def effective_mode(self) -> str:
         """Classify live auto-mode state across SQLite config and daemon health."""
@@ -1609,7 +1640,7 @@ class AutoStatusResult:
         mode = self.effective_mode()
         if mode == "full":
             return (
-                "Stays ON across sessions and chat turns until `hcmd-auto off` "
+                "Stays ON across sessions and chat turns until `hcmd-auto down` "
                 "(or `/hcmd-auto-off`)."
             )
         if mode == "watch_only":
@@ -1624,7 +1655,7 @@ class AutoStatusResult:
             )
         if mode == "daemon_running_disabled":
             return (
-                "Daemon is running with SQLite auto flags disabled; run `hcmd-auto off` "
+                "Daemon is running with SQLite auto flags disabled; run `hcmd-auto down` "
                 "to stop it or `hcmd-auto on` to re-arm."
             )
         return "Auto mode and watcher daemon are OFF; run `hcmd-auto on` to enable."
@@ -1650,4 +1681,56 @@ class AutoStatusResult:
             payload["open_decisions"] = [d.to_dict() for d in self.open_decisions]
         if self.daemon is not None:
             payload["daemon"] = self.daemon.to_dict()
+        if self.config_path is not None:
+            payload["config_path"] = self.config_path
+        if self.decider_launcher is not None:
+            payload["decider_launcher"] = self.decider_launcher
+        if self.decider_launcher_source is not None:
+            payload["decider_launcher_source"] = self.decider_launcher_source
+        if self.effective_decide_model is not None:
+            payload["effective_decide_model"] = self.effective_decide_model
+        if self.rotate_launcher is not None:
+            payload["rotate_launcher"] = self.rotate_launcher
+        return payload
+
+
+@dataclass(frozen=True)
+class AutoServeResult:
+    """Result of one foreground `hcmd auto serve` monitoring companion cycle."""
+
+    reason: str
+    waited_seconds: float
+    interval_seconds: int
+    effective_mode: str
+    auto_decide: bool
+    daemon_running: bool
+    decider_launcher: str
+    decider_launcher_source: str
+    effective_decide_model: str | None
+    daemon: DaemonHealth
+    report: AutoReportResult
+    new_decisions: tuple[DecisionRecord, ...] = ()
+    latest_report_path: str = ""
+    cursor_name: str = "default"
+    self_context: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "reason": self.reason,
+            "waited_seconds": round(self.waited_seconds, 2),
+            "interval_seconds": self.interval_seconds,
+            "effective_mode": self.effective_mode,
+            "auto_decide": self.auto_decide,
+            "daemon_running": self.daemon_running,
+            "decider_launcher": self.decider_launcher,
+            "decider_launcher_source": self.decider_launcher_source,
+            "effective_decide_model": self.effective_decide_model,
+            "daemon": self.daemon.to_dict(),
+            "report": self.report.to_dict(),
+            "new_decisions": [d.to_dict() for d in self.new_decisions],
+            "latest_report_path": self.latest_report_path,
+            "cursor_name": self.cursor_name,
+        }
+        if self.self_context is not None:
+            payload["self_context"] = self.self_context
         return payload

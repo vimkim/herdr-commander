@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
+from .config import BUILTIN_DECIDER_LAUNCHERS, LlmLauncherSpec, build_decider_argv
 from .models import EXIT_CONFIG, EXIT_DOMAIN, EXIT_TEMP, AutoState, CliError, DigestCursor
 
 _T = TypeVar("_T")
@@ -910,15 +911,30 @@ def resolve_executable(
     *,
     home_dir: Path | None = None,
 ) -> str | None:
-    """Resolve an executable on PATH, falling back to `~/.local/bin/<name>`."""
+    """Resolve an executable via explicit path, PATH, or standard local bin directories."""
+    clean = name.strip()
+    if not clean:
+        return None
+    if "/" in clean or clean.startswith("~"):
+        expanded = Path(clean).expanduser()
+        if expanded.is_file() and os.access(expanded, os.X_OK):
+            return str(expanded)
+        return None
     search_path = (env or os.environ).get("PATH")
-    found = shutil.which(name, path=search_path)
+    found = shutil.which(clean, path=search_path)
     if found:
         return found
     home = home_dir or Path.home()
-    candidate = home / ".local" / "bin" / name
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
+    fallback_dirs = (
+        home / ".local" / "bin",
+        home / ".config" / "my-scripts" / "bin",
+        home / ".local" / "share" / "mise" / "shims",
+        home / ".gemini" / "antigravity-cli" / "bin",
+    )
+    for directory in fallback_dirs:
+        candidate = directory / clean
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     return None
 
 
@@ -945,6 +961,123 @@ def _parse_last_json_object(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+def invoke_llm_decider(
+    *,
+    spec: LlmLauncherSpec,
+    prompt: str,
+    schema_path: Path,
+    schema_json: str,
+    model: str | None = None,
+    effort: str | None = None,
+    cwd: Path,
+    timeout_seconds: int = 120,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Invoke a configured 1-shot script-mode LLM launcher and parse its JSON response."""
+    exe_path = resolve_executable(spec.executable, env)
+    if not exe_path:
+        raise CliError(
+            "DEPENDENCY_MISSING",
+            f"Required decider executable {spec.executable!r} (launcher {spec.name!r}) "
+            "was not found on PATH or standard user bin directories.",
+            f"Install `{spec.executable}` or update `[llm.launchers.{spec.name}]` in "
+            "`~/.config/herdr-commander/config.toml`.",
+            exit_code=EXIT_CONFIG,
+        )
+
+    output_file: Path | None = None
+    if spec.protocol == "codex_exec":
+        cwd.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix="codex-decider-",
+            suffix=".json",
+            dir=str(cwd.resolve()),
+            delete=False,
+        ) as handle:
+            output_file = Path(handle.name)
+
+    try:
+        argv, stdin_text = build_decider_argv(
+            spec,
+            executable_path=exe_path,
+            prompt=prompt,
+            schema_path=schema_path,
+            schema_json=schema_json,
+            model=model,
+            effort=effort,
+            timeout_seconds=timeout_seconds,
+            output_file=output_file,
+        )
+        run_env = dict(env or os.environ)
+        sub_kwargs: dict[str, Any] = (
+            {"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}
+        )
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(cwd.resolve()),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout_seconds) + 15.0,
+                check=False,
+                **sub_kwargs,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CliError(
+                "DECIDER_LLM_TIMEOUT",
+                f"`{spec.name}` script-mode decider timed out after {timeout_seconds}s.",
+                f"Retry or increase timeout; verify `{spec.executable}` quota and connectivity.",
+                exit_code=EXIT_TEMP,
+                transient=True,
+            ) from exc
+        except OSError as exc:
+            raise CliError(
+                "DECIDER_LLM_FAILED",
+                f"Failed to execute `{spec.name}` ({spec.executable}): {exc}",
+                f"Verify `{spec.executable}` permissions and retry.",
+                exit_code=EXIT_DOMAIN,
+            ) from exc
+
+        parsed: dict[str, Any] | None = None
+        if output_file is not None and output_file.exists():
+            try:
+                parsed = _parse_last_json_object(output_file.read_text(encoding="utf-8"))
+            except OSError:
+                parsed = None
+        if parsed is None:
+            parsed = _parse_last_json_object(proc.stdout)
+
+        if proc.returncode != 0:
+            detail = (
+                (parsed.get("error") if isinstance(parsed, dict) else None)
+                or proc.stderr.strip()
+                or proc.stdout.strip()
+                or f"exit code {proc.returncode}"
+            )
+            raise CliError(
+                "DECIDER_LLM_FAILED",
+                f"`{spec.name}` script-mode decider failed: {detail}",
+                f"Inspect `{spec.executable}` status/quota and retry.",
+                exit_code=EXIT_TEMP if proc.returncode != 2 else EXIT_DOMAIN,
+                transient=proc.returncode != 2,
+            )
+        if parsed is None:
+            raise CliError(
+                "DECIDER_LLM_INVALID_JSON",
+                f"`{spec.name}` ({spec.protocol}) returned non-JSON output.",
+                f"Inspect `{spec.executable}` output and retry.",
+                exit_code=EXIT_DOMAIN,
+            )
+        return parsed
+    finally:
+        if output_file is not None:
+            try:
+                output_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def invoke_ay_decider(
     *,
     prompt: str,
@@ -955,78 +1088,16 @@ def invoke_ay_decider(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Invoke stateless 1-shot `ay --print` with JSON schema enforcement."""
-    ay_bin = resolve_executable("ay", env)
-    if not ay_bin:
-        raise CliError(
-            "DEPENDENCY_MISSING",
-            "Required executable 'ay' was not found on PATH or ~/.local/bin.",
-            "Install `ay` (or ensure ~/.local/bin is in PATH) and retry.",
-            exit_code=EXIT_CONFIG,
-        )
-    args = [
-        ay_bin,
-        "--model",
-        model,
-        "--output-format",
-        "json",
-        "--json-schema",
-        str(schema_path.resolve()),
-        "--disable-slash-commands",
-        "--print-timeout",
-        f"{int(timeout_seconds)}s",
-        f"--print={prompt}",
-    ]
-    run_env = dict(env or os.environ)
-    try:
-        proc = subprocess.run(
-            args,
-            stdin=subprocess.DEVNULL,
-            cwd=str(cwd.resolve()),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=float(timeout_seconds) + 15.0,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise CliError(
-            "DECIDER_LLM_TIMEOUT",
-            f"`ay --print` timed out after {timeout_seconds}s.",
-            "Retry or increase timeout; verify `ay` quota and connectivity.",
-            exit_code=EXIT_TEMP,
-            transient=True,
-        ) from exc
-    except OSError as exc:
-        raise CliError(
-            "DECIDER_LLM_FAILED",
-            f"Failed to execute `ay`: {exc}",
-            "Verify `ay` binary permissions and retry.",
-            exit_code=EXIT_DOMAIN,
-        ) from exc
-
-    parsed = _parse_last_json_object(proc.stdout)
-    if proc.returncode != 0:
-        detail = (
-            (parsed.get("error") if isinstance(parsed, dict) else None)
-            or proc.stderr.strip()
-            or proc.stdout.strip()
-            or f"exit code {proc.returncode}"
-        )
-        raise CliError(
-            "DECIDER_LLM_FAILED",
-            f"`ay --print` failed: {detail}",
-            "Inspect `ay` status/quota and retry.",
-            exit_code=EXIT_TEMP if proc.returncode != 2 else EXIT_DOMAIN,
-            transient=proc.returncode != 2,
-        )
-    if parsed is None:
-        raise CliError(
-            "DECIDER_LLM_INVALID_JSON",
-            "`ay --print --output-format json` returned non-JSON output.",
-            "Inspect `ay` output and retry.",
-            exit_code=EXIT_DOMAIN,
-        )
-    return parsed
+    return invoke_llm_decider(
+        spec=BUILTIN_DECIDER_LAUNCHERS["ay"],
+        prompt=prompt,
+        schema_path=schema_path,
+        schema_json="",
+        model=model,
+        cwd=cwd,
+        timeout_seconds=timeout_seconds,
+        env=env,
+    )
 
 
 def notify_hermes(

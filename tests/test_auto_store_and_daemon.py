@@ -20,6 +20,7 @@ from herdr_commander.auto_daemon import (
     resolve_systemd_unit_path,
     run_auto_daemon,
     run_auto_dashboard,
+    run_auto_serve_cycle,
 )
 from herdr_commander.auto_store import (
     AutoStore,
@@ -999,6 +1000,9 @@ class AutoDaemonAndCliTests(unittest.TestCase):
                 self.assertEqual(rc_ok, 0)
                 doc_ok = json.loads(buf.getvalue())["data"]
                 self.assertTrue(doc_ok["ok"])
+                check_names = {c["name"] for c in doc_ok["checks"]}
+                self.assertIn("config_toml", check_names)
+                self.assertIn("decider_launcher_bin", check_names)
 
             doc_req = evaluate_auto_doctor(env=env, require_systemd=True)
             self.assertFalse(doc_req.ok)
@@ -1249,6 +1253,37 @@ class AutoDaemonAndCliTests(unittest.TestCase):
             self.assertFalse(off_data["watcher_enabled"])
             self.assertEqual(off_data["daemon_action"], "stopped")
 
+            # `hcmd-auto on --launcher claude --no-daemon --json` persists launcher cleanly.
+            out_on_cl = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("herdr_commander.cli.sys.stdout", out_on_cl),
+            ):
+                rc_on_cl = cli_main_auto(["on", "--launcher", "claude", "--no-daemon", "--json"])
+            self.assertEqual(rc_on_cl, 0)
+            on_cl_data = json.loads(out_on_cl.getvalue())["data"]
+            self.assertEqual(on_cl_data["config"]["decide_launcher"], "claude")
+            self.assertEqual(on_cl_data["config"]["decide_model"], "")
+
+            # `hcmd-auto down --json` (alias for `off`) stops everything and returns action='down'.
+            out_down = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("herdr_commander.cli.sys.stdout", out_down),
+                mock.patch(
+                    "herdr_commander.cli.control_systemd_daemon",
+                    return_value=("stopped", None),
+                ) as mock_ctrl_down,
+            ):
+                rc_down = cli_main_auto(["down", "--json"])
+            self.assertEqual(rc_down, 0)
+            mock_ctrl_down.assert_called_once_with("stop", env=mock.ANY)
+            down_data = json.loads(out_down.getvalue())["data"]
+            self.assertEqual(down_data["action"], "down")
+            self.assertEqual(down_data["mode"], "off")
+            self.assertFalse(down_data["auto_decide"])
+            self.assertFalse(down_data["watcher_enabled"])
+
             # `hcmd-auto --version` and `hcmd-auto` (no args) succeed cleanly.
             ver_buf = io.StringIO()
             with mock.patch("herdr_commander.cli.sys.stdout", ver_buf):
@@ -1261,7 +1296,9 @@ class AutoDaemonAndCliTests(unittest.TestCase):
                 rc_help = cli_main_auto([])
             self.assertEqual(rc_help, 0)
             self.assertIn("on", help_buf.getvalue())
-            self.assertIn("off", help_buf.getvalue())
+            self.assertIn("down", help_buf.getvalue())
+            self.assertIn("serve", help_buf.getvalue())
+            self.assertIn("config", help_buf.getvalue())
 
     def test_auto_status_effective_modes_and_human_banner(self) -> None:
         human_mode = resolve_output_mode(
@@ -1305,6 +1342,102 @@ class AutoDaemonAndCliTests(unittest.TestCase):
             rendered = format_auto_status(res, human_mode)
             self.assertIn(expected_banner, rendered)
             self.assertIn("Lifecycle:", rendered)
+
+    def test_run_auto_serve_cycle_wakes_on_daemon_tick_decision_and_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state" / "herdr-commander"
+            store = AutoStore(resolve_auto_db_path(state_dir))
+            store.ensure_schema()
+            lock_path = resolve_auto_daemon_lock_path(state_dir)
+            env = {
+                "XDG_STATE_HOME": str(tmp_path / "state"),
+                "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+            }
+
+            # 1) Immediate baseline advances watermark.
+            r0 = run_auto_serve_cycle(
+                store=store,
+                lock_path=lock_path,
+                state_dir=state_dir,
+                env=env,
+                immediate=True,
+                no_live=True,
+                now_fn=lambda: 100.0,
+            )
+            self.assertEqual(r0.reason, "immediate")
+            self.assertEqual(r0.waited_seconds, 0.0)
+            self.assertEqual(store.get_serve_watermark("default"), (100.0, 0))
+
+            # 2) Wakes immediately with `daemon_tick` when daemon updates last_report_at.
+            clock = {"now": 0.0}
+
+            def _mono() -> float:
+                return clock["now"]
+
+            def _sleep_tick(dt: float) -> None:
+                clock["now"] += dt
+                store.build_report(mark_reported=True, now=200.0)
+
+            r_tick = run_auto_serve_cycle(
+                store=store,
+                lock_path=lock_path,
+                state_dir=state_dir,
+                env=env,
+                interval=600,
+                poll_interval=1.0,
+                no_live=True,
+                sleep_fn=_sleep_tick,
+                mono_fn=_mono,
+                now_fn=lambda: 201.0,
+            )
+            self.assertEqual(r_tick.reason, "daemon_tick")
+            self.assertEqual(r_tick.waited_seconds, 1.0)
+
+            # 3) Wakes with `new_decision` when a new open decision lands.
+            clock["now"] = 0.0
+
+            def _sleep_dec(dt: float) -> None:
+                clock["now"] += dt
+                store.add_decision(summary="Need human input", category="decision")
+
+            r_dec = run_auto_serve_cycle(
+                store=store,
+                lock_path=lock_path,
+                state_dir=state_dir,
+                env=env,
+                interval=600,
+                poll_interval=1.0,
+                no_live=True,
+                sleep_fn=_sleep_dec,
+                mono_fn=_mono,
+                now_fn=lambda: 301.0,
+            )
+            self.assertEqual(r_dec.reason, "new_decision")
+            self.assertEqual(len(r_dec.new_decisions), 1)
+            self.assertEqual(r_dec.new_decisions[0].summary, "Need human input")
+
+            # 4) Falls back to `interval` when deadline expires cleanly.
+            clock["now"] = 0.0
+
+            def _sleep_idle(dt: float) -> None:
+                clock["now"] += dt
+
+            r_int = run_auto_serve_cycle(
+                store=store,
+                lock_path=lock_path,
+                state_dir=state_dir,
+                env=env,
+                interval=5,
+                poll_interval=2.0,
+                no_live=True,
+                sleep_fn=_sleep_idle,
+                mono_fn=_mono,
+                now_fn=lambda: 405.0,
+            )
+            self.assertEqual(r_int.reason, "interval")
+            self.assertEqual(r_int.waited_seconds, 5.0)
+            self.assertEqual(r_int.new_decisions, ())
 
 
 if __name__ == "__main__":

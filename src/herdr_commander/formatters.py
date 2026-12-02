@@ -13,12 +13,14 @@ from .models import (
     EXIT_USAGE,
     SCHEMA_VERSION,
     AutoCheckResult,
+    AutoConfigInspectResult,
     AutoDecideResult,
     AutoDoctorResult,
     AutoModeConfig,
     AutoRecordResult,
     AutoReportResult,
     AutoResetResult,
+    AutoServeResult,
     AutoStatusResult,
     AutoToggleResult,
     CallerContext,
@@ -1046,16 +1048,27 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
     ]
     if result.config is not None:
         cfg = result.config
+        eff_launcher = result.decider_launcher or cfg.decide_launcher or "ay"
+        eff_model = (
+            result.effective_decide_model
+            if result.effective_decide_model is not None
+            else (cfg.decide_model or "default")
+        )
         lines.append(
             f"Auto mode: enabled={cfg.enabled}, decide={cfg.auto_decide_enabled}, "
             f"interval={cfg.report_interval_seconds}s, "
             f"decide_interval={cfg.decide_interval_seconds}s, "
-            f"decide_model={cfg.decide_model}, cooldown={cfg.user_cooldown_seconds}s, "
+            f"decide_launcher={eff_launcher}"
+            + (f" ({result.decider_launcher_source})" if result.decider_launcher_source else "")
+            + f", decide_model={eff_model or 'default'}, cooldown={cfg.user_cooldown_seconds}s, "
             f"max_auto_accept={cfg.max_consecutive_auto_accept}, notify={cfg.notify_enabled}, "
             f"wake_policy={cfg.wake_policy}"
+            + (f", rotate_launcher={result.rotate_launcher}" if result.rotate_launcher else "")
             + (f", rotate_model={cfg.rotate_model}" if cfg.rotate_model else "")
             + (f", rotate_effort={cfg.rotate_effort}" if cfg.rotate_effort else "")
         )
+    if result.config_path is not None:
+        lines.append(f"Config: {result.config_path}")
     if result.daemon is not None:
         d = result.daemon
         herdr_str = "-" if d.herdr_connected is None else ("up" if d.herdr_connected else "down")
@@ -1244,7 +1257,8 @@ def format_auto_toggle(result: AutoToggleResult, mode: OutputMode) -> str:
         (
             f"Config: interval={cfg.decide_interval_seconds}s, "
             f"cooldown={cfg.user_cooldown_seconds}s, "
-            f"decide_model={cfg.decide_model}, "
+            + (f"decide_launcher={cfg.decide_launcher}, " if cfg.decide_launcher else "")
+            + f"decide_model={cfg.decide_model or 'default'}, "
             f"max_auto_accept={cfg.max_consecutive_auto_accept}, "
             f"notify={'on' if cfg.notify_enabled else 'off'}"
         ),
@@ -1488,7 +1502,8 @@ def format_auto_decide(result: AutoDecideResult, mode: OutputMode) -> str:
     prefix = "[dry-run] " if result.dry_run else ""
     lines = [
         f"{prefix}Auto-Decider @ {format_epoch_hm(result.triggered_at)} "
-        f"(model={result.model}, live={result.total_live_spaces}, "
+        f"(launcher={result.launcher}, model={result.model or 'default'}, "
+        f"live={result.total_live_spaces}, "
         f"candidates={result.candidate_count}, llm_called={result.llm_called})"
     ]
     if result.batch_path:
@@ -1566,4 +1581,126 @@ def format_auto_doctor(result: AutoDoctorResult, mode: OutputMode) -> str:
         lines.append(f"  [{tag}] {chk.name}: {chk.detail}")
         if not chk.ok and chk.remedy:
             lines.append(f"         remedy: {chk.remedy}")
+    return "\n".join(lines)
+
+
+def format_auto_config_inspect(result: AutoConfigInspectResult, mode: OutputMode) -> str:
+    """Render `hcmd auto config show` / `hcmd auto config init` output."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        rows = [
+            "\t".join(
+                (
+                    "effective",
+                    result.effective_decider_launcher,
+                    result.effective_decider_source,
+                    result.effective_decider_model or "-",
+                    result.rotate_launcher,
+                    result.config_path,
+                )
+            )
+        ]
+        for entry in result.launchers:
+            rows.append(
+                "\t".join(
+                    (
+                        "launcher",
+                        str(entry.get("name") or "-"),
+                        str(entry.get("protocol") or "-"),
+                        str(entry.get("executable") or "-"),
+                        "available" if entry.get("available") else "missing",
+                        str(entry.get("executable_path") or "-"),
+                    )
+                )
+            )
+        return "\n".join(rows)
+
+    state_tag = "created" if result.created else ("loaded" if result.exists else "defaults")
+    lines = [
+        f"Commander Config ({state_tag}): {result.config_path}",
+        (
+            f"Decider: launcher={result.effective_decider_launcher} "
+            f"(source={result.effective_decider_source}), "
+            f"model={result.effective_decider_model or 'default'}, "
+            f"effort={result.effective_decider_effort or 'default'}, "
+            f"timeout={result.decider_timeout_seconds}s"
+        ),
+        (
+            f"Rotate: launcher={result.rotate_launcher}, "
+            f"model={result.rotate_model or 'default'}, "
+            f"effort={result.rotate_effort or 'default'}"
+        ),
+        f"Registered Script-Mode Launchers ({len(result.launchers)}):",
+    ]
+    for entry in result.launchers:
+        avail = entry.get("executable_path") if entry.get("available") else "missing"
+        tag = "built-in" if entry.get("builtin") else "custom"
+        dmodel = f", default_model={entry['default_model']}" if entry.get("default_model") else ""
+        lines.append(
+            f"  - {entry['name']} [{tag}, {entry['protocol']}] -> {entry['executable']} "
+            f"({avail}{dmodel})"
+        )
+    return "\n".join(lines)
+
+
+def format_auto_serve(result: AutoServeResult, mode: OutputMode) -> str:
+    """Render `hcmd auto serve` monitoring companion output in json, plain, or human format."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    ctx = result.self_context or {}
+    should_rotate = bool(ctx.get("should_rotate")) if isinstance(ctx, Mapping) else False
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                result.reason,
+                result.effective_mode,
+                "daemon:running" if result.daemon_running else "daemon:stopped",
+                result.decider_launcher,
+                str(len(result.report.open_decisions)),
+                str(len(result.new_decisions)),
+                "rotate:yes" if should_rotate else "rotate:no",
+            )
+        )
+
+    daemon_flag = "RUNNING" if result.daemon_running else "STOPPED"
+    pid_part = f" pid={result.daemon.pid}" if result.daemon.pid else ""
+    lines = [
+        f"Auto Serve [{result.reason}] waited={result.waited_seconds:.1f}s/"
+        f"{result.interval_seconds}s | Mode={result.effective_mode} | "
+        f"Daemon={daemon_flag}{pid_part}",
+        f"Decider: launcher={result.decider_launcher} ({result.decider_launcher_source}), "
+        f"model={result.effective_decide_model or 'default'}, "
+        f"last_report={format_epoch_hm(result.daemon.last_report_at)}, "
+        f"last_decide={format_epoch_hm(result.daemon.last_decide_at)}",
+        f"Spaces: counts={result.report.counts} | "
+        f"Open decisions={len(result.report.open_decisions)} (new={len(result.new_decisions)})",
+    ]
+    if result.new_decisions:
+        lines.append(f"New Decisions ({len(result.new_decisions)}):")
+        for d in result.new_decisions:
+            loc = d.label or d.workspace_id or d.ticket or "-"
+            lines.append(f"  - [#{d.id} | {d.category} | {loc}] {d.summary}")
+            if d.recommendation:
+                lines.append(f"    recommendation: {d.recommendation}")
+    elif result.report.open_decisions:
+        lines.append(f"Open Decisions ({len(result.report.open_decisions)}):")
+        for d in result.report.open_decisions[:5]:
+            loc = d.label or d.workspace_id or d.ticket or "-"
+            lines.append(f"  - [#{d.id} | {d.category} | {loc}] {d.summary}")
+    if result.report.recent_events:
+        lines.append(f"Recent Activity ({len(result.report.recent_events)}):")
+        for ev in result.report.recent_events[-10:]:
+            ws = ev.workspace_id or "-"
+            lines.append(f"  - {format_epoch_hm(ev.ts)} [{ws}] {ev.summary}")
+    if result.latest_report_path:
+        lines.append(f"Latest report: {result.latest_report_path}")
+    if isinstance(ctx, Mapping) and ctx.get("parsed"):
+        rot = "YES" if should_rotate else "no"
+        lines.append(
+            f"Self context: {ctx.get('ctx_percent')}% "
+            f"(rotate_ctx={ctx.get('rotate_ctx')}%, should_rotate={rot})"
+        )
+    elif isinstance(ctx, Mapping) and ctx.get("warning"):
+        lines.append(f"Warning: {ctx['warning']}")
     return "\n".join(lines)

@@ -3665,8 +3665,7 @@ def render_handoff_markdown(payload: Mapping[str, Any]) -> str:
         "3. Verify `/hcmd-auto-status` daemon mode and return control."
         if auto_mode == "daemon"
         else (
-            "3. Resume explicit foreground `/hcmd-auto-on` `hcmd wait` loop "
-            "(Section 2; do not exit in daemon-only mode) with "
+            "3. Resume foreground auto mode via `/hcmd-auto-serve` (`hcmd auto serve`) with "
             f"`--rotate-ctx {rotate_ctx}`{tokens_hint}."
         )
     )
@@ -3750,8 +3749,7 @@ def build_rotate_bootstrap_prompt(
         "4. Verify `/hcmd-auto-status` daemon mode and return control."
         if auto_mode == "daemon"
         else (
-            "4. Resume explicit foreground `/hcmd-auto-on` `hcmd wait` monitoring loop "
-            "(Section 2 of `/hcmd-auto-on`; do NOT exit in daemon-only mode; "
+            "4. Resume foreground auto mode via `/hcmd-auto-serve` (`hcmd auto serve`, "
             f"context rotation threshold `--rotate-ctx {rotate_ctx}`{tokens_hint}{cursor_hint})."
         )
     )
@@ -3793,7 +3791,7 @@ def plan_rotate(
     *,
     caller: CallerContext,
     tabs: Sequence[WorkspaceTabInfo],
-    launcher_name: str = "ay",
+    launcher_name: str | None = None,
     direction: str = "right",
     rotate_ctx: int | None = None,
     cooldown: float = DEFAULT_ROTATE_COOLDOWN,
@@ -3817,12 +3815,25 @@ def plan_rotate(
             "Run `hcmd rotate` from the primary Commander pane (`panes[0]`).",
             details=caller.to_dict(),
         )
-    spec = LAUNCHERS.get(launcher_name)
+    prev = prev_handoff if isinstance(prev_handoff, Mapping) else None
+    resolved_launcher = (
+        launcher_name.strip() if isinstance(launcher_name, str) and launcher_name.strip() else None
+    )
+    if resolved_launcher is None and prev is not None:
+        raw_prev_launcher = prev.get("launcher")
+        if isinstance(raw_prev_launcher, str) and raw_prev_launcher.strip():
+            prev_spec = LAUNCHERS.get(raw_prev_launcher.strip())
+            if prev_spec is not None and prev_spec.launches_agent:
+                resolved_launcher = prev_spec.name
+    if resolved_launcher is None:
+        resolved_launcher = "ai-agent"
+
+    spec = LAUNCHERS.get(resolved_launcher)
     if spec is None or not spec.launches_agent:
         valid = ", ".join(k for k, v in LAUNCHERS.items() if v.launches_agent)
         raise CliError(
             "INVALID_LAUNCHER",
-            f"Rotation requires an AI agent launcher, got {launcher_name!r}.",
+            f"Rotation requires an AI agent launcher, got {resolved_launcher!r}.",
             f"Choose one of: {valid}.",
             exit_code=EXIT_USAGE,
         )
@@ -3834,8 +3845,6 @@ def plan_rotate(
             f"Choose one of: {', '.join(VALID_SPLIT_DIRECTIONS)}.",
             exit_code=EXIT_USAGE,
         )
-
-    prev = prev_handoff if isinstance(prev_handoff, Mapping) else None
 
     resolved_rotate_ctx = rotate_ctx
     if resolved_rotate_ctx is None and prev is not None:

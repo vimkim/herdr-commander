@@ -399,6 +399,7 @@ class AutoStore:
             self._ensure_column_locked(
                 conn, "auto_config", "notify_enabled", "INTEGER NOT NULL DEFAULT 1"
             )
+            self._ensure_column_locked(conn, "auto_config", "decide_launcher", "TEXT")
             self._ensure_column_locked(
                 conn, "space_bindings", "paused", "INTEGER NOT NULL DEFAULT 0"
             )
@@ -716,10 +717,15 @@ class AutoStore:
             updated_at=float(row["updated_at"]),
             auto_decide_enabled=bool(row["auto_decide_enabled"]),
             decide_interval_seconds=int(row["decide_interval_seconds"]),
-            decide_model=str(row["decide_model"] or DEFAULT_AUTO_DECIDE_MODEL),
+            decide_model=(
+                str(row["decide_model"])
+                if row["decide_model"] is not None
+                else DEFAULT_AUTO_DECIDE_MODEL
+            ),
             user_cooldown_seconds=int(row["user_cooldown_seconds"]),
             max_consecutive_auto_accept=int(row["max_consecutive_auto_accept"]),
             notify_enabled=bool(row["notify_enabled"]),
+            decide_launcher=(str(row["decide_launcher"]) if row["decide_launcher"] else None),
         )
 
     def update_config(
@@ -734,6 +740,7 @@ class AutoStore:
         auto_decide_enabled: bool | None = None,
         decide_interval_seconds: int | None = None,
         decide_model: str | None = None,
+        decide_launcher: str | None = None,
         user_cooldown_seconds: int | None = None,
         max_consecutive_auto_accept: int | None = None,
         notify_enabled: bool | None = None,
@@ -768,11 +775,18 @@ class AutoStore:
                 "Pass e.g. `--max-auto-accept 5`.",
                 exit_code=EXIT_USAGE,
             )
-        if decide_model is not None and not decide_model.strip():
+        if decide_model is not None and decide_model != "" and not decide_model.strip():
             raise CliError(
                 "INVALID_MODEL",
-                "--decide-model cannot be empty.",
+                "--decide-model cannot be whitespace.",
                 f"Pass a model slug such as `{DEFAULT_AUTO_DECIDE_MODEL}`.",
+                exit_code=EXIT_USAGE,
+            )
+        if decide_launcher is not None and decide_launcher != "" and not decide_launcher.strip():
+            raise CliError(
+                "INVALID_LAUNCHER",
+                "--launcher cannot be whitespace.",
+                "Pass a registered launcher name such as `claude`, `ay`, or `ai-round`.",
                 exit_code=EXIT_USAGE,
             )
         if wake_policy is not None and wake_policy not in VALID_WAKE_POLICIES:
@@ -824,11 +838,28 @@ class AutoStore:
                     if decide_interval_seconds is None
                     else int(decide_interval_seconds)
                 )
-                new_decide_model = (
-                    str(cur["decide_model"] or DEFAULT_AUTO_DECIDE_MODEL)
-                    if decide_model is None
-                    else decide_model.strip()
+                new_decide_launcher = (
+                    cur["decide_launcher"]
+                    if decide_launcher is None
+                    else (decide_launcher.strip() or None)
                 )
+                cur_decide_model = (
+                    str(cur["decide_model"])
+                    if cur["decide_model"] is not None
+                    else DEFAULT_AUTO_DECIDE_MODEL
+                )
+                if decide_model is None:
+                    if (
+                        decide_launcher is not None
+                        and new_decide_launcher not in (None, "ay")
+                        and cur["decide_launcher"] != new_decide_launcher
+                        and cur_decide_model == DEFAULT_AUTO_DECIDE_MODEL
+                    ):
+                        new_decide_model = ""
+                    else:
+                        new_decide_model = cur_decide_model
+                else:
+                    new_decide_model = decide_model.strip()
                 new_cooldown = (
                     int(cur["user_cooldown_seconds"])
                     if user_cooldown_seconds is None
@@ -855,6 +886,7 @@ class AutoStore:
                         auto_decide_enabled = ?,
                         decide_interval_seconds = ?,
                         decide_model = ?,
+                        decide_launcher = ?,
                         user_cooldown_seconds = ?,
                         max_consecutive_auto_accept = ?,
                         notify_enabled = ?
@@ -871,6 +903,7 @@ class AutoStore:
                         new_decide_enabled,
                         new_decide_interval,
                         new_decide_model,
+                        new_decide_launcher,
                         new_cooldown,
                         new_max_accept,
                         new_notify,
@@ -2244,6 +2277,53 @@ class AutoStore:
         ws = mapping.get("commander_workspace_id") or None
         cwd = _norm_cwd(mapping.get("commander_cwd"))
         return ws, cwd
+
+    def get_serve_watermark(self, cursor_name: str = "default") -> tuple[float | None, int]:
+        """Return `(seen_ts, last_decision_id)` for the given `auto serve` cursor."""
+        clean = (cursor_name or "default").strip() or "default"
+        ts_key = f"serve_seen_ts:{clean}"
+        dec_key = f"serve_seen_decision_id:{clean}"
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM meta WHERE key IN (?, ?)",
+                (ts_key, dec_key),
+            ).fetchall()
+        mapping = {str(r["key"]): str(r["value"]) for r in rows}
+        seen_ts: float | None = None
+        if ts_key in mapping:
+            try:
+                seen_ts = float(mapping[ts_key])
+            except ValueError:
+                seen_ts = None
+        last_dec_id = 0
+        if dec_key in mapping:
+            try:
+                last_dec_id = int(mapping[dec_key])
+            except ValueError:
+                last_dec_id = 0
+        return seen_ts, last_dec_id
+
+    def set_serve_watermark(
+        self,
+        cursor_name: str = "default",
+        *,
+        seen_ts: float,
+        last_decision_id: int,
+    ) -> None:
+        """Persist `(seen_ts, last_decision_id)` watermark for `auto serve`."""
+        clean = (cursor_name or "default").strip() or "default"
+        ts_key = f"serve_seen_ts:{clean}"
+        dec_key = f"serve_seen_decision_id:{clean}"
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (ts_key, str(float(seen_ts))),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (dec_key, str(int(last_decision_id))),
+                )
 
     def record_audit_entry(
         self,

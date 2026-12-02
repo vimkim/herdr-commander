@@ -15,11 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from .auto_store import AutoStore, binding_key_for_space, extract_pr_hint, is_commander_self_space
+from .config import load_commander_config, resolve_decider_selection
 from .herdr_client import (
     HerdrSocketClient,
     agent_prompt,
     agent_send_keys,
-    invoke_ay_decider,
+    invoke_llm_decider,
     notify_hermes,
     workspace_close,
 )
@@ -423,22 +424,39 @@ def enforce_hard_stops(
     }
 
 
-def parse_ay_decider_response(
+def parse_decider_response(
     payload: Mapping[str, Any],
+    *,
+    launcher_name: str = "ay",
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str | None]:
-    """Extract per-workspace decisions, usage telemetry, and conversation ID from `ay` JSON."""
+    """Extract per-workspace decisions, usage telemetry, and session/conversation ID."""
     status = payload.get("status")
     if isinstance(status, str) and status.upper() != "SUCCESS":
         raise CliError(
             "DECIDER_LLM_FAILED",
-            f"`ay --print` returned non-success status {status!r}.",
-            "Inspect `ay` quota/logs and retry.",
+            f"`{launcher_name}` returned non-success status {status!r}.",
+            f"Inspect `{launcher_name}` quota/logs and retry.",
+            transient=True,
+        )
+
+    is_error = payload.get("is_error")
+    subtype = payload.get("subtype")
+    if is_error is True or (isinstance(subtype, str) and subtype.startswith("error")):
+        detail = (
+            (payload.get("result") if isinstance(payload.get("result"), str) else None)
+            or (payload.get("error") if isinstance(payload.get("error"), str) else None)
+            or (str(subtype) if subtype else "error")
+        )
+        raise CliError(
+            "DECIDER_LLM_FAILED",
+            f"`{launcher_name}` returned error response: {detail}",
+            f"Inspect `{launcher_name}` quota/logs and retry.",
             transient=True,
         )
 
     usage = payload.get("usage")
     usage_dict = dict(usage) if isinstance(usage, Mapping) else None
-    conv_id = payload.get("conversation_id")
+    conv_id = payload.get("conversation_id") or payload.get("session_id")
     conv_str = str(conv_id) if isinstance(conv_id, str) and conv_id else None
 
     decisions_raw: Any = None
@@ -449,12 +467,17 @@ def parse_ay_decider_response(
         decisions_raw = payload["decisions"]
     elif isinstance(payload.get("response"), str):
         decisions_raw = _extract_decisions_from_text(payload["response"])
+    elif isinstance(payload.get("result"), str):
+        decisions_raw = _extract_decisions_from_text(payload["result"])
+    elif isinstance(payload.get("text"), str):
+        decisions_raw = _extract_decisions_from_text(payload["text"])
 
     if not isinstance(decisions_raw, list):
         raise CliError(
             "DECIDER_LLM_INVALID_JSON",
-            "`ay --print` JSON response did not include `structured_output.decisions`.",
-            "Verify `--json-schema` support on `ay` and retry.",
+            f"`{launcher_name}` JSON response did not include `structured_output.decisions` "
+            "or `decisions`.",
+            f"Verify JSON schema / script-mode support on `{launcher_name}` and retry.",
         )
 
     by_ws: dict[str, dict[str, Any]] = {}
@@ -465,6 +488,13 @@ def parse_ay_decider_response(
         if isinstance(wid, str) and wid.strip():
             by_ws[wid.strip()] = dict(item)
     return by_ws, usage_dict, conv_str
+
+
+def parse_ay_decider_response(
+    payload: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str | None]:
+    """Backwards-compatible wrapper for parsing `ay --print` JSON envelopes."""
+    return parse_decider_response(payload, launcher_name="ay")
 
 
 def _extract_decisions_from_text(raw_text: str) -> list[Any] | None:
@@ -740,9 +770,11 @@ def run_auto_decide_cycle(
     env: Mapping[str, str],
     dry_run: bool = False,
     workspace_filter: str | None = None,
+    launcher_override: str | None = None,
     model_override: str | None = None,
     self_workspace_id: str | None = None,
-    ay_runner: Callable[..., dict[str, Any]] = invoke_ay_decider,
+    llm_runner: Callable[..., dict[str, Any]] | None = None,
+    ay_runner: Callable[..., dict[str, Any]] | None = None,
     notify_fn: Callable[..., dict[str, Any]] = notify_hermes,
     prompt_fn: PromptAgentFn = agent_prompt,
     send_keys: SendKeysFn = agent_send_keys,
@@ -752,7 +784,15 @@ def run_auto_decide_cycle(
     """Run one 0-token pre-filtered 1-shot auto-decide cycle across eligible Herdr Spaces."""
     now = now_fn()
     config = store.get_config()
-    model = (model_override or config.decide_model or DEFAULT_AUTO_DECIDE_MODEL).strip()
+    cmd_cfg = load_commander_config(env)
+    launcher_spec, resolved_model, resolved_effort, _launcher_source = resolve_decider_selection(
+        cmd_cfg,
+        cli_launcher=launcher_override,
+        stored_launcher=config.decide_launcher,
+        cli_model=model_override,
+        stored_model=config.decide_model,
+        env=env,
+    )
     cmd_ws, cmd_cwd = (
         (self_workspace_id, None) if self_workspace_id else store.get_commander_identity()
     )
@@ -927,7 +967,8 @@ def run_auto_decide_cycle(
             store.set_last_decide_meta(now, f"0/{total_live} eligible (0 LLM calls)")
         return AutoDecideResult(
             dry_run=dry_run,
-            model=model,
+            launcher=launcher_spec.name,
+            model=resolved_model,
             triggered_at=now,
             llm_called=False,
             total_live_spaces=total_live,
@@ -939,6 +980,7 @@ def run_auto_decide_cycle(
 
     batches_dir = state_dir / "batches"
     schema_path = batches_dir / "decider-schema.json"
+    schema_json = json.dumps(DECIDER_JSON_SCHEMA, ensure_ascii=False, separators=(",", ":"))
     stamp = datetime.fromtimestamp(now).astimezone().strftime("%Y%m%d-%H%M%S")
     batch_path = batches_dir / f"batch-{stamp}.json"
     _write_json_atomic(schema_path, DECIDER_JSON_SCHEMA)
@@ -946,7 +988,8 @@ def run_auto_decide_cycle(
         batch_path,
         {
             "triggered_at": now,
-            "model": model,
+            "launcher": launcher_spec.name,
+            "model": resolved_model,
             "dry_run": dry_run,
             "candidates": [c.to_batch_dict() for c in candidates],
         },
@@ -954,15 +997,31 @@ def run_auto_decide_cycle(
     _prune_old_batches(batches_dir)
 
     prompt = build_decider_prompt(candidates)
-    raw_envelope = ay_runner(
-        prompt=prompt,
-        schema_path=schema_path,
-        model=model,
-        cwd=batches_dir,
-        timeout_seconds=120,
-        env=env,
+    if ay_runner is not None:
+        raw_envelope = ay_runner(
+            prompt=prompt,
+            schema_path=schema_path,
+            model=resolved_model or DEFAULT_AUTO_DECIDE_MODEL,
+            cwd=batches_dir,
+            timeout_seconds=cmd_cfg.decider_timeout_seconds,
+            env=env,
+        )
+    else:
+        runner = llm_runner or invoke_llm_decider
+        raw_envelope = runner(
+            spec=launcher_spec,
+            prompt=prompt,
+            schema_path=schema_path,
+            schema_json=schema_json,
+            model=resolved_model,
+            effort=resolved_effort,
+            cwd=batches_dir,
+            timeout_seconds=cmd_cfg.decider_timeout_seconds,
+            env=env,
+        )
+    decisions_by_ws, llm_usage, conv_id = parse_decider_response(
+        raw_envelope, launcher_name=launcher_spec.name
     )
-    decisions_by_ws, llm_usage, conv_id = parse_ay_decider_response(raw_envelope)
 
     results: list[DecideActionRecord] = []
     for candidate in candidates:
@@ -1254,7 +1313,8 @@ def run_auto_decide_cycle(
         )
     return AutoDecideResult(
         dry_run=dry_run,
-        model=model,
+        launcher=launcher_spec.name,
+        model=resolved_model,
         triggered_at=now,
         llm_called=True,
         total_live_spaces=total_live,

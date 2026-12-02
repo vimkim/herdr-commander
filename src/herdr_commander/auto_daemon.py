@@ -24,6 +24,7 @@ from .auto_store import (
     resolve_latest_report_path,
     resolve_reports_log_path,
 )
+from .config import load_commander_config, resolve_config_path, resolve_decider_selection
 from .formatters import OutputMode, format_auto_report
 from .herdr_client import (
     HerdrSocketClient,
@@ -39,9 +40,12 @@ from .models import (
     DEFAULT_AUTO_DECIDE_INTERVAL,
     DEFAULT_AUTO_REPORT_INTERVAL,
     DEFAULT_ROTATE_PENDING_ACK_TIMEOUT,
+    EXIT_USAGE,
     AutoDoctorCheck,
     AutoDoctorResult,
     AutoReportResult,
+    AutoServeResult,
+    AutoStatusResult,
     CliError,
     RebindResult,
     SpaceSnapshot,
@@ -817,10 +821,13 @@ def evaluate_auto_doctor(
         )
 
     # 2. SQLite WAL health
+    auto_cfg = None
     try:
         store = AutoStore(db_path, legacy_state_path=resolve_auto_state_path(state_dir))
         store.ensure_schema()
         wal_ok, j_mode, q_msg = store.quick_check()
+        if wal_ok:
+            auto_cfg = store.get_config()
         checks.append(
             AutoDoctorCheck(
                 name="sqlite_wal",
@@ -841,6 +848,35 @@ def evaluate_auto_doctor(
             )
         )
 
+    # 2b. TOML config (`~/.config/herdr-commander/config.toml`)
+    cfg_path = resolve_config_path(env)
+    cmd_cfg = None
+    try:
+        cmd_cfg = load_commander_config(env, config_path=cfg_path)
+        checks.append(
+            AutoDoctorCheck(
+                name="config_toml",
+                ok=True,
+                required=True,
+                detail=(
+                    f"{cmd_cfg.config_path} (loaded, decider={cmd_cfg.decider_launcher}, "
+                    f"rotate={cmd_cfg.rotate_launcher})"
+                    if cmd_cfg.exists
+                    else f"{cmd_cfg.config_path} (not created; using defaults)"
+                ),
+            )
+        )
+    except CliError as exc:
+        checks.append(
+            AutoDoctorCheck(
+                name="config_toml",
+                ok=False,
+                required=True,
+                detail=exc.message,
+                remedy=exc.fix,
+            )
+        )
+
     # 3. `hcmd` binary discoverable on PATH
     hcmd_bin = shutil.which("hcmd", path=env.get("PATH"))
     checks.append(
@@ -853,17 +889,49 @@ def evaluate_auto_doctor(
         )
     )
 
-    # 3b. `ay` and `hermes-notify` binaries (advisory unless auto-decide is used)
-    ay_bin = resolve_executable("ay", env)
-    checks.append(
-        AutoDoctorCheck(
-            name="ay_bin",
-            ok=ay_bin is not None,
-            required=False,
-            detail=ay_bin or "not found on PATH or ~/.local/bin",
-            remedy=None if ay_bin else "Ensure `ay` is installed in ~/.local/bin or PATH.",
-        )
-    )
+    # 3b. Configured decider launcher and `hermes-notify` binaries
+    if cmd_cfg is not None:
+        try:
+            decider_spec, _, _, _src = resolve_decider_selection(
+                cmd_cfg,
+                stored_launcher=auto_cfg.decide_launcher if auto_cfg is not None else None,
+                stored_model=auto_cfg.decide_model if auto_cfg is not None else None,
+                env=env,
+            )
+            decider_bin = resolve_executable(decider_spec.executable, env)
+            checks.append(
+                AutoDoctorCheck(
+                    name="decider_launcher_bin",
+                    ok=decider_bin is not None,
+                    required=False,
+                    detail=(
+                        f"{decider_spec.name} ({decider_spec.protocol}) -> {decider_bin}"
+                        if decider_bin
+                        else (
+                            f"{decider_spec.name} ({decider_spec.protocol}): "
+                            f"{decider_spec.executable!r} not found on PATH or local bin dirs"
+                        )
+                    ),
+                    remedy=(
+                        None
+                        if decider_bin
+                        else (
+                            f"Ensure `{decider_spec.executable}` is installed or update "
+                            f"{cmd_cfg.config_path}."
+                        )
+                    ),
+                )
+            )
+        except CliError as exc:
+            checks.append(
+                AutoDoctorCheck(
+                    name="decider_launcher_bin",
+                    ok=False,
+                    required=False,
+                    detail=exc.message,
+                    remedy=exc.fix,
+                )
+            )
     hermes_bin = resolve_executable("hermes-notify", env)
     checks.append(
         AutoDoctorCheck(
@@ -940,4 +1008,147 @@ def evaluate_auto_doctor(
         db_path=str(db_path),
         socket_path=sock_path,
         checks=tuple(checks),
+    )
+
+
+def run_auto_serve_cycle(
+    *,
+    store: AutoStore,
+    lock_path: Path,
+    state_dir: Path,
+    env: Mapping[str, str],
+    interval: int = DEFAULT_AUTO_REPORT_INTERVAL,
+    immediate: bool = False,
+    follow_daemon: bool = True,
+    wake_on_decision: bool = True,
+    cursor_name: str = "default",
+    no_advance: bool = False,
+    no_live: bool = False,
+    socket_path: str | None = None,
+    self_workspace_id: str | None = None,
+    poll_interval: float = 2.0,
+    client_factory: Callable[[str], HerdrSocketClient] = HerdrSocketClient,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.time,
+    mono_fn: Callable[[], float] = time.monotonic,
+) -> AutoServeResult:
+    """Wait for the next daemon tick / new decision / interval and return a monitoring frame."""
+    if interval <= 0:
+        raise CliError(
+            "INVALID_INTERVAL",
+            f"--interval must be a positive integer, got {interval!r}.",
+            "Pass e.g. `--interval 600`.",
+            exit_code=EXIT_USAGE,
+        )
+    if poll_interval <= 0:
+        raise CliError(
+            "INVALID_TIMEOUT",
+            f"--poll-interval must be positive, got {poll_interval!r}.",
+            "Pass e.g. `--poll-interval 2`.",
+            exit_code=EXIT_USAGE,
+        )
+
+    clean_cursor = (cursor_name or "default").strip() or "default"
+    prev_seen_ts, prev_max_dec_id = store.get_serve_watermark(clean_cursor)
+
+    base_daemon = store.get_daemon_health(lock_path=lock_path)
+    base_report_at = base_daemon.last_report_at or 0.0
+    base_open = store.list_decisions(status="open", limit=200)
+    base_max_open_id = max((d.id for d in base_open), default=0)
+
+    if immediate:
+        reason = "immediate"
+        waited = 0.0
+    else:
+        start_mono = mono_fn()
+        deadline = start_mono + float(interval)
+        reason = "interval"
+        while True:
+            remaining = deadline - mono_fn()
+            if remaining <= 0:
+                break
+            sleep_fn(min(float(poll_interval), remaining))
+            cur_daemon_poll = store.get_daemon_health(lock_path=lock_path)
+            if follow_daemon and (cur_daemon_poll.last_report_at or 0.0) > base_report_at:
+                reason = "daemon_tick"
+                break
+            if wake_on_decision:
+                cur_open = store.list_decisions(status="open", limit=200)
+                cur_max_open_id = max((d.id for d in cur_open), default=0)
+                if cur_max_open_id > base_max_open_id:
+                    reason = "new_decision"
+                    break
+        waited = max(0.0, mono_fn() - start_mono)
+
+    cur_daemon = store.get_daemon_health(lock_path=lock_path)
+    live_refreshed = False
+    if not no_live and reason != "daemon_tick" and socket_path:
+        try:
+            run_auto_daemon_cycle(
+                store,
+                client_factory(socket_path),
+                self_workspace_id=self_workspace_id,
+                verify_busy=True,
+            )
+            live_refreshed = True
+        except (CliError, OSError):
+            live_refreshed = False
+
+    report = store.build_report(
+        since_ts=prev_seen_ts,
+        mark_reported=False,
+        live_refreshed=live_refreshed,
+        lock_path=lock_path,
+    )
+    if prev_seen_ts is None and prev_max_dec_id == 0:
+        new_decisions = report.open_decisions
+    else:
+        new_decisions = tuple(d for d in report.open_decisions if d.id > prev_max_dec_id)
+
+    if not no_advance:
+        next_max_id = max([prev_max_dec_id, *(d.id for d in report.open_decisions)])
+        store.set_serve_watermark(
+            clean_cursor,
+            seen_ts=now_fn(),
+            last_decision_id=next_max_id,
+        )
+
+    db_cfg = store.get_config()
+    try:
+        cmd_cfg = load_commander_config(env)
+        spec, eff_model, _, src = resolve_decider_selection(
+            cmd_cfg,
+            stored_launcher=db_cfg.decide_launcher,
+            stored_model=db_cfg.decide_model,
+            env=env,
+        )
+        eff_launcher = spec.name
+    except CliError:
+        eff_launcher = db_cfg.decide_launcher or "ay"
+        src = "default"
+        eff_model = db_cfg.decide_model or None
+
+    eff_mode = AutoStatusResult(
+        state=store.load_auto_state(),
+        state_path="",
+        audit_path="",
+        config=db_cfg,
+        daemon=cur_daemon,
+    ).effective_mode()
+
+    return AutoServeResult(
+        reason=reason,
+        waited_seconds=waited,
+        interval_seconds=int(interval),
+        effective_mode=eff_mode,
+        auto_decide=bool(db_cfg.auto_decide_enabled),
+        daemon_running=bool(cur_daemon.running),
+        decider_launcher=eff_launcher,
+        decider_launcher_source=src,
+        effective_decide_model=eff_model,
+        daemon=cur_daemon,
+        report=report,
+        new_decisions=new_decisions,
+        latest_report_path=str(resolve_latest_report_path(state_dir)),
+        cursor_name=clean_cursor,
     )

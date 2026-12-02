@@ -22,14 +22,15 @@ setup:
     mkdir -p "$unit_dir" "$state_home/herdr-commander"
     tmp_unit="$(mktemp "${unit_dir}/.herdr-commander-auto.XXXXXX")"
     trap 'rm -f "${tmp_unit:?}"' EXIT
-    path_entries="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/usr/bin:/bin"
-    HCMD_BIN="$hcmd_bin" HERDR_SOCKET="$herdr_sock" XDG_STATE_HOME="$state_home" PATH_ENV="$path_entries" \
+    path_entries="$HOME/.local/bin:$HOME/.config/my-scripts/bin:$HOME/.local/share/mise/shims:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/usr/bin:/bin"
+    HCMD_BIN="$hcmd_bin" HERDR_SOCKET="$herdr_sock" XDG_CONFIG_HOME="$cfg_home" XDG_STATE_HOME="$state_home" PATH_ENV="$path_entries" \
         python3 -c '
     import os, pathlib, sys
     tpl = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
     out = (
         tpl.replace("@HCMD_BIN@", os.environ["HCMD_BIN"])
         .replace("@HERDR_SOCKET@", os.environ["HERDR_SOCKET"])
+        .replace("@XDG_CONFIG_HOME@", os.environ["XDG_CONFIG_HOME"])
         .replace("@XDG_STATE_HOME@", os.environ["XDG_STATE_HOME"])
         .replace("@PATH_ENV@", os.environ["PATH_ENV"])
     )

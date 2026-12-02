@@ -1,26 +1,26 @@
 ---
 name: hcmd-auto-on
-description: Turn ON persistent background hcmd-auto monitoring and 10-minute 1-shot LLM auto-decider (`hcmd-auto on`), with 0-token pre-filters, `cubrid pr merge` and `/close-gate` hard stops, `hermes-notify` alerts, and an explicit opt-in foreground `hcmd wait` fallback. Stays ON across sessions and chat turns until `/hcmd-auto-off`.
+description: Turn ON persistent background hcmd-auto monitoring and 10-minute 1-shot LLM auto-decider (`hcmd auto on` / `hcmd-auto on`), configured via registered script-mode launchers in `~/.config/herdr-commander/config.toml`, with 0-token pre-filters, hard stops, and `hermes-notify` alerts. Stays ON across sessions until `hcmd auto down` (`/hcmd-auto-off`). Pair with `/hcmd-auto-serve` when you also want a live 10-minute screen-printing monitor session.
 ---
 
 # Herdr Auto ON (`hcmd-auto-on`)
 
 Turn ON persistent autonomous Commander monitoring (`herdr-commander-auto.service` + `auto_decide_enabled=1`) and return control immediately (**0 ongoing Commander tokens**).
 
-> **Lifecycle rule**: Once turned ON, `hcmd-auto` runs in the background `systemd --user` daemon and **stays ON across sessions, terminals, and chat turns** until you explicitly run `/hcmd-auto-off` or `hcmd-auto off`. Talking to or closing the calling session does **not** stop it.
+> **Lifecycle rule**: Once turned ON, `hcmd-auto` runs in the background `systemd --user` daemon and **stays ON across sessions, terminals, and chat turns** until you explicitly run `/hcmd-auto-off`, `hcmd auto down`, or `hcmd-auto off`. Talking to or closing the calling session does **not** stop it.
 
-Activate only when the user explicitly requests turning autonomous monitoring on (e.g. `/hcmd-auto-on`, "자동 모드 켜줘", "지켜봐줘", "자동으로 돌리면서 체크해줘").
+Activate only when the user explicitly requests turning persistent autonomous monitoring on (e.g. `/hcmd-auto-on`, "자동 모드 켜줘", "지켜봐줘", "자동으로 돌리면서 체크해줘"). To keep a foreground session printing ~10-minute summaries alongside the daemon (with 20% context pane rotation), invoke `/hcmd-auto-serve` (`hcmd auto serve`) after `/hcmd-init`.
 
 ## 1. Persistent Daemon Mode (Default)
-
-When `/hcmd-auto-on` is invoked **without** an explicit request for a foreground/interactive `hcmd wait` loop (and **not** resuming a `hcmd rotate` handoff whose `auto_mode` is `foreground`):
 
 1. **Turn ON persistent auto mode and start the daemon**:
    ```bash
    hcmd-auto on --json
    ```
+   - Pass `--launcher <name>` to select any registered `-p` / script-mode launcher (`ay`, `claude`, `ai-round`, `ai-best`, `ai-agent`, `codex`, or custom `[llm.launchers.<name>]` in `~/.config/herdr-commander/config.toml`).
+   - Inspect or initialize launcher config anytime via `hcmd auto config show --json` / `hcmd auto config init`.
    - Pass `--watch-only` if the user explicitly asks for 0-token periodic reporting only (LLM auto-decide OFF).
-   - Custom overrides supported on `hcmd-auto on`: `--interval 600 --cooldown 300 --decide-model gemini-4-hydrogen-medium --max-auto-accept 5 --notify`.
+   - Custom overrides supported on `hcmd-auto on`: `--launcher claude --interval 600 --cooldown 300 --decide-model <slug> --max-auto-accept 5 --notify`.
    - If `AUTO_DAEMON_START_FAILED` reports a missing systemd unit, inspect prerequisites and render/enable the unit first:
      ```bash
      hcmd-auto doctor --require-systemd --json
@@ -28,9 +28,9 @@ When `/hcmd-auto-on` is invoked **without** an explicit request for a foreground
      hcmd-auto on --json
      ```
 2. **Verify status & summarize in Korean, then return control immediately**:
-   Run `hcmd-auto status --tail 0 --json` (and optionally read `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/latest-report.md`), present a concise Korean summary (Auto-decide ON/OFF, Watcher daemon RUNNING + PID, interval/cooldown/model, Space counts, open sticky decisions, and explicit reminder that it stays ON until `/hcmd-auto-off` or `hcmd-auto off`), and **return control immediately (0 ongoing Commander tokens)**.
+   Run `hcmd-auto status --tail 0 --json` (and optionally read `${XDG_STATE_HOME:-~/.local/state}/herdr-commander/latest-report.md`), present a concise Korean summary (Auto-decide ON/OFF, configured `decider_launcher` + model, Watcher daemon RUNNING + PID, interval/cooldown, Space counts, open sticky decisions, and explicit reminder that it stays ON until `/hcmd-auto-off` / `hcmd auto down`), and **return control immediately (0 ongoing Commander tokens)**.
 3. **No duplicate foreground loop**:
-   **NEVER** start a duplicate foreground `hcmd wait` loop while `auto_decide == true` unless the user explicitly asks for an interactive session-bound foreground loop.
+   **NEVER** start an ad-hoc `hcmd wait` loop on `/hcmd-auto-on`. If the user wants live 10-minute screen briefings alongside the running daemon, use `/hcmd-auto-serve` (`hcmd auto serve`), which observes daemon ticks and `auto.db` without duplicating daemon dispatches.
 
 ### Active Daemon Policy & Controls
 - **0-Token Pre-Filters (before any LLM call)**:
@@ -45,41 +45,17 @@ When `/hcmd-auto-on` is invoked **without** an explicit request for a foreground
 - **Push Alerts (`hermes-notify`)**:
   - `escalate_merge`, `escalate_human`, and `circuit_breaker_tripped` persist a sticky decision in `auto.db`, pause that Space only, and best-effort enqueue a Discord alert via `hermes-notify enqueue --flush --json`.
 - **Control Commands**:
-  - `hcmd-auto decide --dry-run [--workspace <ws>] --json` (read-only preview of pre-filters, LLM decisions, and hard stops)
-  - `hcmd-auto decide [--workspace <ws>] --json` (run one immediate 1-shot decider pass)
+  - `hcmd-auto decide --dry-run [--launcher <name>] [--workspace <ws>] --json` (read-only preview of pre-filters, LLM decisions, and hard stops)
+  - `hcmd-auto decide [--launcher <name>] [--workspace <ws>] --json` (run one immediate 1-shot decider pass)
+  - `hcmd-auto config show --json` / `hcmd-auto config init` (inspect or initialize registered script-mode LLM launchers in `~/.config/herdr-commander/config.toml`)
   - `hcmd-auto pause <ws>` / `hcmd-auto resume <ws>` (pause or resume a single Space and reset its breaker)
-  - `hcmd-auto off --watch-only --json` (turn off LLM auto-decide while keeping 0-token watcher/reporter running)
-  - `hcmd-auto off --json` (turn off both auto-decide and the systemd watcher daemon)
+  - `hcmd-auto down --watch-only --json` (or `off --watch-only --json`: turn off LLM auto-decide while keeping 0-token watcher/reporter running)
+  - `hcmd-auto down --json` (or `off --json`: turn off both auto-decide and the systemd watcher daemon)
+  - `hcmd-auto serve --json` (or `/hcmd-auto-serve`: foreground auto-monitoring companion keeping the daemon ON, printing ~10-minute screen briefs with 20% context rotation)
   - `hcmd tab spawn --launcher shell --cmd "hcmd-auto dashboard --interval 600"` (0-token live shell dashboard)
 
 ---
 
-## 2. Explicit Opt-In Fallback: Foreground `hcmd wait` Core Loop
+## 2. Foreground Auto-Monitoring Companion (`/hcmd-auto-serve`)
 
-Use this foreground loop **only** when the user explicitly requests foreground/interactive `hcmd wait` monitoring or when resuming from a `hcmd rotate` handoff with `auto_mode == "foreground"` (unlike the persistent daemon, this loop lives inside the calling session and stops on `no_active_work`, escalation, or user interruption).
-
-Initial cycle:
-```bash
-hcmd wait --since-last --stage-cursor --transitions-only --wait-subtabs-done --settle-window 15 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 20 --rotate-hard-ctx 35 --json
-```
-
-Subsequent re-arms:
-```bash
-hcmd wait --since-last --commit-pending --stage-cursor --transitions-only --wait-subtabs-done --settle-window 15 --include-subtabs --emit-digest --compact --peek-lines 15 --max-peek-chars 800 --stop-when-idle --allow-timeout --timeout 1800 --verify-busy --rotate-ctx 20 --rotate-hard-ctx 35 --json
-```
-
-Pass `--cursor <name>` if a named cursor was provided, and add `--wake-policy urgent-only` when workers need no intermediate steering.
-
-On each wakeup:
-1. **`reason == "no_active_work"`**: commit staged cursor (`hcmd digest --commit-cursor [--cursor <name>] --json`), report final summary via `hcmd-check` format, and **auto-stop**.
-2. **`reason == "changed"`**: inspect `data.digest` and `data.self_context`, apply Fail-Closed Safety Policy (Hard Blocklist: no `gh pr merge`, no direct push outside `vk/*` / `tc/pr-<N>`, no re-requesting `APPROVED` reviewers, no JIRA mutations, no workspace/worktree close without `/close-gate` pass, no ambiguous design choices), enforce per-Space circuit breaker (`hcmd send <ws> --auto-action ...` / `hcmd-auto record ...`, max 2 `sync + /run all` per PR per session), persist escalations via `hcmd-auto decision add ...`, and re-arm if routine and `should_rotate != true`.
-3. **`reason == "timeout"`**: re-arm with `--commit-pending` if `has_active_work == true`, otherwise commit and exit cleanly.
-
-### Safe Same-Tab Rotation (`hcmd rotate`)
-When `data.self_context.should_rotate == true` (or `--rotate-hard-ctx 35` / `--rotate-tokens 60k` triggers `ROTATE_REQUIRED`):
-1. Commit any processed pending cursor (or leave unprocessed staged cursor so `has_pending_cursor: true` is recorded).
-2. Summarize rolling state (`--note`), pending decisions (`--decision`), and standing policy (`--auto-config`) via `hcmd rotate`:
-   ```bash
-   hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --model gemini-4-hydrogen-medium --json
-   ```
-3. Confirm `data.status == "pending_ack"` and `data.agent_status == "working"`, then yield without calling `--ack` from the old pane.
+When you want a foreground Commander session to stay open alongside the running daemon, print ~10-minute monitoring briefings to the screen, and rotate cleanly at 20% context (`hcmd rotate`), invoke **`/hcmd-auto-serve`** ([`skills/hcmd-auto-serve/SKILL.md`](../hcmd-auto-serve/SKILL.md)). Unlike `hcmd wait`, `hcmd auto serve` keeps `herdr-commander-auto.service` ON and does not duplicate daemon dispatches.

@@ -17,17 +17,21 @@ from herdr_commander.auto_decider import (
     enforce_hard_stops,
     has_verified_close_gate_pass,
     parse_ay_decider_response,
+    parse_decider_response,
     run_auto_decide_cycle,
 )
 from herdr_commander.auto_store import AutoStore, resolve_auto_db_path
 from herdr_commander.cli import main as cli_main
+from herdr_commander.config import load_commander_config
 from herdr_commander.herdr_client import (
     HerdrSocketClient,
     invoke_ay_decider,
+    invoke_llm_decider,
     notify_hermes,
     resolve_auto_audit_path,
     resolve_auto_state_path,
 )
+from herdr_commander.models import CliError
 from herdr_commander.snapshot import (
     classify_agy_detection,
     has_non_empty_prompt_buffer,
@@ -1554,6 +1558,193 @@ class SubprocessWrappersAndCliTests(unittest.TestCase):
                 )
             self.assertEqual(rc_d, 0)
             spy_decide.assert_called_once()
+
+    def test_parse_decider_response_and_invoke_llm_decider_claude_codex(self) -> None:
+        # Claude `-p --output-format json` with structured_output & session_id
+        by_ws, usage, sid = parse_decider_response(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": "sess-123",
+                "usage": {"input_tokens": 50},
+                "structured_output": {
+                    "decisions": [{"workspace_id": "w1", "action": "wait_external"}]
+                },
+            },
+            launcher_name="claude",
+        )
+        self.assertEqual(by_ws["w1"]["action"], "wait_external")
+        self.assertEqual(sid, "sess-123")
+        self.assertEqual(usage, {"input_tokens": 50})
+
+        # Claude fenced JSON inside `result`
+        fenced_payload = (
+            '```json\n{"decisions":[{"workspace_id":"w2","action":"escalate_human"}]}\n```'
+        )
+        by_ws2, _, _ = parse_decider_response(
+            {
+                "is_error": False,
+                "result": fenced_payload,
+            },
+            launcher_name="claude",
+        )
+        self.assertEqual(by_ws2["w2"]["action"], "escalate_human")
+
+        # Claude error raises DECIDER_LLM_FAILED
+        with self.assertRaises(CliError) as cl_err:
+            parse_decider_response(
+                {"is_error": True, "subtype": "error_during_execution", "result": "quota out"},
+                launcher_name="claude",
+            )
+        self.assertEqual(cl_err.exception.code, "DECIDER_LLM_FAILED")
+
+        # Codex top-level decisions
+        by_ws3, _, _ = parse_decider_response(
+            {"decisions": [{"workspace_id": "w3", "action": "accept_recommended"}]},
+            launcher_name="codex",
+        )
+        self.assertEqual(by_ws3["w3"]["action"], "accept_recommended")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            schema_path = tmp_path / "schema.json"
+            schema_path.write_text('{"type":"object"}', encoding="utf-8")
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            fake_claude = fake_bin / "claude"
+            fake_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_claude.chmod(0o755)
+            fake_codex = fake_bin / "codex"
+            fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_codex.chmod(0o755)
+
+            cfg = load_commander_config()
+            env = {"PATH": str(fake_bin)}
+
+            # claude_print sends prompt via stdin and inline schema JSON
+            captured_cl: list[dict] = []
+
+            def _fake_sub_claude(argv, **kwargs):
+                captured_cl.append({"argv": list(argv), "input": kwargs.get("input")})
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "is_error": False,
+                            "structured_output": {
+                                "decisions": [{"workspace_id": "w1", "action": "wait_external"}]
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+
+            with mock.patch(
+                "herdr_commander.herdr_client.subprocess.run", side_effect=_fake_sub_claude
+            ):
+                res_cl = invoke_llm_decider(
+                    spec=cfg.resolved_launchers()["claude"],
+                    prompt="decide this",
+                    schema_path=schema_path,
+                    schema_json='{"type":"object"}',
+                    model="sonnet",
+                    cwd=tmp_path,
+                    env=env,
+                )
+            self.assertEqual(res_cl["structured_output"]["decisions"][0]["workspace_id"], "w1")
+            self.assertEqual(captured_cl[0]["input"], "decide this")
+            self.assertIn("-p", captured_cl[0]["argv"])
+            self.assertIn('{"type":"object"}', captured_cl[0]["argv"])
+
+            # codex_exec reads --output-last-message file and cleans it up
+            captured_cx: list[dict] = []
+
+            def _fake_sub_codex(argv, **kwargs):
+                captured_cx.append({"argv": list(argv), "input": kwargs.get("input")})
+                idx = argv.index("--output-last-message")
+                out_p = Path(argv[idx + 1])
+                out_p.write_text(
+                    json.dumps({"decisions": [{"workspace_id": "w1", "action": "wait_external"}]}),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with mock.patch(
+                "herdr_commander.herdr_client.subprocess.run", side_effect=_fake_sub_codex
+            ):
+                res_cx = invoke_llm_decider(
+                    spec=cfg.resolved_launchers()["codex"],
+                    prompt="codex prompt",
+                    schema_path=schema_path,
+                    schema_json='{"type":"object"}',
+                    model=None,
+                    cwd=tmp_path,
+                    env=env,
+                )
+            self.assertEqual(res_cx["decisions"][0]["workspace_id"], "w1")
+            self.assertEqual(captured_cx[0]["input"], "codex prompt")
+            idx = captured_cx[0]["argv"].index("--output-last-message")
+            self.assertFalse(Path(captured_cx[0]["argv"][idx + 1]).exists())
+
+    def test_run_auto_decide_cycle_uses_config_launcher_without_ay_model_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            cfg_path = tmp_path / "config.toml"
+            cfg_path.write_text('[llm]\ndecider_launcher = "claude"\n', encoding="utf-8")
+            env = {
+                "XDG_STATE_HOME": str(tmp_path / "xdg_state"),
+                "HCMD_CONFIG_PATH": str(cfg_path),
+            }
+            store = AutoStore(resolve_auto_db_path(state_dir))
+            store.ensure_schema()
+            # Default DB has `decide_model='gemini-4-hydrogen-medium'` and `decide_launcher=None`.
+            self.assertEqual(store.get_config().decide_model, "gemini-4-hydrogen-medium")
+
+            snap = _single_worker_snap(
+                tmp_path, ws_id="w1", label="CBRD-28378", agent="claude", status="done"
+            )
+            fake_client = _FakeClient(
+                lambda: snap,
+                detections={"w1:p1": "───\n>\n───\n"},
+                recents={"w1:p1": "Should I push?\n1. Yes (Recommended)"},
+            )
+            seen_calls: list[dict] = []
+
+            def _fake_llm_runner(**kwargs):
+                seen_calls.append(kwargs)
+                return {
+                    "is_error": False,
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "wait_external",
+                                "summary": "waiting",
+                                "reason": "ci",
+                            }
+                        ]
+                    },
+                }
+
+            res = run_auto_decide_cycle(
+                store=store,
+                client=fake_client,
+                state_dir=state_dir,
+                env=env,
+                dry_run=True,
+                llm_runner=_fake_llm_runner,
+            )
+            self.assertEqual(res.launcher, "claude")
+            self.assertIsNone(res.model)
+            self.assertTrue(res.llm_called)
+            self.assertEqual(seen_calls[0]["spec"].name, "claude")
+            self.assertIsNone(seen_calls[0]["model"])
+            batch_data = json.loads(Path(res.batch_path).read_text(encoding="utf-8"))
+            self.assertEqual(batch_data["launcher"], "claude")
+            self.assertIsNone(batch_data["model"])
 
 
 if __name__ == "__main__":

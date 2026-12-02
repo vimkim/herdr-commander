@@ -29,9 +29,10 @@
 ```bash
 just sync
 hcmd status
+hcmd-auto config init
 hcmd-auto on
 hcmd-auto status
-hcmd-auto off
+hcmd-auto down   # 별칭: hcmd-auto off
 ```
 
 `just --choose`를 실행하면 [`justfile`](./justfile), [`hcmd.just`](./hcmd.just), [`daemon.just`](./daemon.just)에 정의된 레시피를 골라 실행할 수 있습니다.
@@ -46,31 +47,35 @@ hcmd-auto off
   </picture>
 </p>
 
-기본 `hcmd-auto` 모드는 명령을 내린 채팅 세션 내부가 아니라 `systemd --user` 서비스(`herdr-commander-auto.service`)에서 돕니다. 따라서 `on`을 실행한 세션에 다시 말을 걸거나 그 창을 닫아도 꺼지지 않으며, `hcmd-auto off`(또는 `/hcmd-auto-off`)를 호출할 때까지 계속 켜져 있습니다.
+기본 `hcmd-auto` 모드는 명령을 내린 채팅 세션 내부가 아니라 `systemd --user` 서비스(`herdr-commander-auto.service`)에서 돕니다. 따라서 `on`을 실행한 세션에 다시 말을 걸거나 그 창을 닫아도 꺼지지 않으며, `hcmd-auto down`(또는 `hcmd-auto off` / `/hcmd-auto-off`)을 호출할 때까지 계속 켜져 있습니다.
+
+`-p`/스크립트 모드 LLM 런처(`ay`, `claude`, `ai-round`, `ai-best`, `ai-agent`, `codex`, 또는 사용자 정의 `[llm.launchers.<name>]`)와 `rotate_launcher` 기본값은 `~/.config/herdr-commander/config.toml`에 등록합니다(`~/.config/herdr/config.toml`은 `herdr config check`가 알 수 없는 섹션을 거부하므로 분리).
 
 ### 생명주기 및 종료 조건
 
 | 모드 또는 동작 | 실행 방법 | 동작 내용 | 종료 또는 해제 시점 |
 | --- | --- | --- | --- |
-| 전체 자동 모드 | `hcmd-auto on` 또는 `/hcmd-auto-on` | `auto.db`에 `enabled=1, auto_decide_enabled=1`을 기록하고 `herdr-commander-auto.service`를 기동 (10분 감시, 리포트, 1-shot `ay --print` 판단) | 세션이나 대화 턴과 무관하게 `hcmd-auto off` 또는 `/hcmd-auto-off` 전까지 계속 ON |
-| 0-토큰 감시 전용 | `hcmd-auto on --watch-only` 또는 `hcmd-auto off --watch-only` | `auto.db`에 `enabled=1, auto_decide_enabled=0`을 기록하고 LLM 호출 없이 10분 리포트만 생성 | `hcmd-auto off`를 실행할 때까지 계속 ON |
-| 전체 끄기 (기본) | `hcmd-auto off` 또는 `/hcmd-auto-off` | `enabled=0, auto_decide_enabled=0`으로 전환하고 `herdr-commander-auto.service`를 중지 (미해결 sticky decision은 보존) | 즉시 꺼지며 다음 `hcmd-auto on` 전까지 OFF 유지 |
-| 상태 조회 | `hcmd-auto status` 또는 `/hcmd-auto-status` | `auto_decide`, `daemon_running`, `effective_mode`, 마지막 리포트·판단 시각, 미해결 결정, circuit breaker 상태를 읽기 전용으로 조회 | 상태 변경 없음 |
+| 전체 자동 모드 | `hcmd-auto on` 또는 `/hcmd-auto-on` | `auto.db`에 `enabled=1, auto_decide_enabled=1`을 기록하고 `herdr-commander-auto.service`를 기동 (10분 감시, 리포트, 설정된 스크립트 모드 LLM 1-shot 판단) | 세션이나 대화 턴과 무관하게 `hcmd-auto down` (`off`) 또는 `/hcmd-auto-off` 전까지 계속 ON |
+| 0-토큰 감시 전용 | `hcmd-auto on --watch-only` 또는 `hcmd-auto down --watch-only` | `auto.db`에 `enabled=1, auto_decide_enabled=0`을 기록하고 LLM 호출 없이 10분 리포트만 생성 | `hcmd-auto down` (`off`)을 실행할 때까지 계속 ON |
+| 전체 끄기 (기본) | `hcmd-auto down`, `hcmd-auto off`, 또는 `/hcmd-auto-off` | `enabled=0, auto_decide_enabled=0`으로 전환하고 `herdr-commander-auto.service`를 중지 (미해결 sticky decision은 보존) | 즉시 꺼지며 다음 `hcmd-auto on` 전까지 OFF 유지 |
+| 상태 조회 | `hcmd-auto status` 또는 `/hcmd-auto-status` | `auto_decide`, 활성 `decider_launcher`, `daemon_running`, `effective_mode`, 마지막 리포트·판단 시각, 미해결 결정, circuit breaker 상태를 읽기 전용으로 조회 | 상태 변경 없음 |
 | 개별 Space 일시정지 / 쿨다운 | `hcmd-auto pause <ws>`, `escalate_merge`, `escalate_human`, 연속 한도(기본 5회), 수동 입력 | 에스컬레이션이나 한도 초과 시 해당 Space만 정지하며, 수동 포커스나 입력창 초안이 감지되면 300초 동안 해당 Space만 건너뜀 | `hcmd-auto resume <ws>`, `hcmd-auto reset --workspace <ws>`, 또는 300초 경과 시 해제 |
-| 포그라운드 대기 루프 (선택) | 사용자가 특정 세션에서 `hcmd wait` 루프를 명시적으로 요청한 경우 | 해당 세션 안에서 소켓 이벤트 루프(`hcmd wait --since-last ...`)와 동일 탭 순환(`hcmd rotate`)을 실행 | `no_active_work`, 사람 판단 요청, 또는 해당 세션 중단 시 종료 |
+| 포그라운드 자동 모니터링 | `hcmd auto serve` 또는 `/hcmd-auto-serve` | `herdr-commander-auto.service`를 계속 켜 둔 채 ~10분 데몬 틱·신규 결정을 기다려 화면 브리핑을 출력하고, 20% 도달 시 `hcmd rotate`로 자동 교체 | 사용자가 중단할 때까지 계속 모니터링하며, 데몬은 `hcmd auto down` 전까지 ON 유지 |
 
 ### CLI와 스킬 대응표
 
 | CLI 명령 | 스킬 | 역할 |
 | --- | --- | --- |
-| `hcmd-auto on --json` | `/hcmd-auto-on` | `auto.db` 플래그를 켜고 `herdr-commander-auto.service`를 기동한 뒤 즉시 제어권 반환 |
-| `hcmd-auto off --json` | `/hcmd-auto-off` | 플래그를 끄고 `herdr-commander-auto.service` 중지 (`--watch-only`는 0-토큰 감시 유지) |
-| `hcmd-auto status --tail 5 --json` | `/hcmd-auto-status` | Auto-decide ON/OFF, 데몬 PID, 최근 실행 시각, 미해결 결정 목록을 읽기 전용으로 출력 |
-| `hcmd-auto decide --dry-run --json` | | 실제 전송 없이 0-토큰 사전 필터, 1-shot LLM 판단, 하드 스톱 결과만 미리 확인 |
-| `hcmd-auto pause <ws>` / `resume <ws>` | | 특정 Space만 일시정지하거나 재개하면서 circuit-breaker 카운터 초기화 |
-| `hcmd-auto decision list` / `resolve <id>` | | WAL SQLite에 남아 있는 사람 확인 대기 항목 조회 및 해결 처리 |
+| `hcmd auto on [--launcher <name>] --json` | `/hcmd-auto-on` | `auto.db` 플래그를 켜고 `herdr-commander-auto.service`를 기동한 뒤 즉시 제어권 반환 |
+| `hcmd auto down --json` (`off`) | `/hcmd-auto-off` | 플래그를 끄고 `herdr-commander-auto.service` 중지 (`--watch-only`는 0-토큰 감시 유지) |
+| `hcmd auto status --tail 5 --json` | `/hcmd-auto-status` | Auto-decide ON/OFF, 활성 `decider_launcher`, 데몬 PID, 최근 실행 시각, 미해결 결정 목록을 읽기 전용으로 출력 |
+| `hcmd auto serve --json` | `/hcmd-auto-serve` | 백그라운드 데몬을 유지한 채 ~10분마다 화면 브리핑을 출력하는 포그라운드 자동 모니터링 (20% `hcmd rotate` 연동) |
+| `hcmd auto config show` / `init` | | `~/.config/herdr-commander/config.toml`에 등록된 스크립트 모드 LLM 런처 조회 및 초기화 |
+| `hcmd auto decide --dry-run [--launcher <name>] --json` | | 실제 전송 없이 0-토큰 사전 필터, 1-shot LLM 판단, 하드 스톱 결과만 미리 확인 |
+| `hcmd auto pause <ws>` / `resume <ws>` | | 특정 Space만 일시정지하거나 재개하면서 circuit-breaker 카운터 초기화 |
+| `hcmd auto decision list` / `resolve <id>` | | WAL SQLite에 남아 있는 사람 확인 대기 항목 조회 및 해결 처리 |
 
-10분 주기마다 `auto_decider.py`는 `ay --print`를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다.
+10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`ay --print`, `claude -p`, `ai-round -p`, `codex exec`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다.
 
 새 호스트에서 `systemd --user` 서비스 유닛을 처음 등록할 때는 아래 순서를 한 번 실행합니다.
 
@@ -127,9 +132,10 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 | 구성 요소 | 역할 |
 | --- | --- |
 | [`src/herdr_commander/models.py`](./src/herdr_commander/models.py) | 도메인 데이터클래스, attention 정렬 순서, 종료 코드, `CliError` |
-| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix 소켓 RPC/이벤트 클라이언트 및 `herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, `ay`, `hermes-notify` 어댑터 |
+| [`src/herdr_commander/config.py`](./src/herdr_commander/config.py) | TOML 설정 로더(`~/.config/herdr-commander/config.toml`) 및 `-p`/스크립트 모드 LLM 런처 레지스트리 |
+| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix 소켓 RPC/이벤트 클라이언트 및 `herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, 스크립트 모드 LLM 런처, `hermes-notify` 어댑터 |
 | [`src/herdr_commander/auto_store.py`](./src/herdr_commander/auto_store.py) | WAL 모드 SQLite 저장소(`auto.db`), 재부팅 후 키 재결합, 쿨다운, sticky decision, 감사 로그, circuit breaker |
-| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-토큰 사전 필터, 1-shot `ay --print` 판단기, Python 하드 스톱(`cubrid pr merge`, `/close-gate`), 에스컬레이션 처리 |
+| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-토큰 사전 필터, 1-shot 스크립트 모드 LLM 판단기, Python 하드 스톱(`cubrid pr merge`, `/close-gate`), 에스컬레이션 처리 |
 | [`src/herdr_commander/auto_daemon.py`](./src/herdr_commander/auto_daemon.py) | `systemd --user` 서비스 제어, 소켓 이벤트 감시 루프, 10분 리포트 생성기, 셸 대시보드, doctor 점검 |
 | [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | 스냅샷 파싱, `tabs[0]`/`panes[0]` 해석, 계층 권한 검사, `busy_bg` 판별, `work-tracker` 매칭 |
 | [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | `ensure`, `send`, `wait`, `tab`, `pane`, `rotate` 순수 계획 및 실행 |
@@ -138,9 +144,10 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Commander 스킬 안내 전용 가이드 |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | 비동기 워크스페이스 초기화, 중복 검사, `--handoff` 인계 스킬 |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | 변경분만 수거해 한국어 브리핑을 만드는 수동 점검 스킬 |
-| [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 켜기 (및 명시적 포그라운드 폴백) 스킬 |
-| [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 끄기 (`--watch-only` 선택 가능) 스킬 |
-| [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | `hcmd-auto` 데몬 상태, 최근 실행 시각, 미해결 결정을 읽는 전용 스킬 |
+| [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 켜기 스킬 |
+| [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 끄기 (`hcmd auto down` / `off`, `--watch-only` 선택 가능) 스킬 |
+| [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | `hcmd-auto` 데몬 상태, 설정된 런처, 최근 실행 시각, 미해결 결정을 읽는 전용 스킬 |
+| [`skills/hcmd-auto-serve/SKILL.md`](./skills/hcmd-auto-serve/SKILL.md) | 데몬을 유지한 채 ~10분마다 화면 브리핑을 출력하는 포그라운드 모니터링(`hcmd auto serve`) 및 20% `hcmd rotate` 스킬 |
 
 ## 개발
 

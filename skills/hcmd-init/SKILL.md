@@ -10,7 +10,7 @@ Act strictly as the async-first coordinator in your own Herdr workspace. Execute
 - **All tasks run asynchronously in Herdr Spaces**: Dispatch every piece of task work — implementation, debugging, investigation, code review, builds, tests, docs, or PR/CI work — into a Herdr Space (Tab 1 via `hcmd ensure` and `hcmd send`). Once dispatched, record the workspace ID in `work-tracker`, report the live Herdr location, and **return control immediately**.
   - Do **not** run `hcmd wait` or `hcmd send --wait` by default after dispatching.
   - Do **not** ask *"should I wait here?"* — background async execution is the default.
-  - Blocking waits (`hcmd wait` / `hcmd send --wait`) are strictly **opt-in** (or run inside explicit foreground `hcmd wait` loops documented in `/hcmd-auto-on`).
+  - Blocking waits (`hcmd wait` / `hcmd send --wait` / `hcmd auto serve`) are strictly **opt-in** (or run inside explicit foreground `/hcmd-auto-serve` loops).
 - **`hcmd`-only inspection & reporting**: Inspect Space status, blockers, and results **strictly via `hcmd`** (`hcmd digest`, `hcmd status`, `hcmd peek [--tab/--pane]`, `hcmd find`, `hcmd ensure`, `hcmd send`, `hcmd self-context`, `hcmd rotate`).
   - **Forbidden bypasses**: Never call raw `herdr pane read` / `herdr agent read` / `herdr api snapshot`, never probe worker worktrees directly (`git -C`, `cat`, `rg`), and never execute task work inside the Commander session or bypass Herdr with in-process subagents or swarms.
   - **Permitted coordination tools**: `work-tracker`, `daily-schedule` sheets, `cubrid-tcr` (read-only blocker/unblock lookups), `my-cubrid-prs` (read-only PR action/status inspection via `--no-fallback`), and `ai-agent --dry-run` (quota preflight).
@@ -26,6 +26,7 @@ Delegate sibling concerns to existing skills rather than duplicating their rules
 
 - On-demand delta check-ins, harvest, and `cubrid-tcr` wakeup checks: `hcmd-check`
 - Persistent autonomous watch controls: `hcmd-auto-on`, `hcmd-auto-off`, `hcmd-auto-status`
+- Interactive foreground auto mode with 20% context rotation: `hcmd-auto-serve`
 - Daily priorities and wrap-up sheets: `daily-schedule`
 - Persistent item status and notes: `track-work` (`work-tracker`)
 - CUBRID ticket worktree naming and safety: `cubrid-worktree`
@@ -154,7 +155,7 @@ When launched as a successor pane from `hcmd rotate` (or invoked with `--handoff
 1. Read the handoff file (`${XDG_STATE_HOME:-~/.local/state}/herdr-commander/handoff/<ws>.md` and `.json`) to recover:
    - Retiring `old_pane_id`
    - Digest `cursor_name` and `has_pending_cursor`
-   - `rotate_ctx` threshold, optional `rotate_tokens`, `auto_mode` (`foreground` vs `daemon`), `model`/`effort`, `cursor_name`, and `auto_config` (all automatically inherited on subsequent `hcmd rotate`), plus `auto_state` (also inspect live counters via `hcmd auto status --json`)
+   - `rotate_ctx` threshold, optional `rotate_tokens`, `auto_mode` (`foreground` vs `daemon`), `launcher`, `model`/`effort`, `cursor_name`, and `auto_config` (all automatically inherited on subsequent `hcmd rotate`), plus `auto_state` (also inspect live counters via `hcmd auto status --json`)
    - `pending_decisions`, `note` (rolling summary), and `recent_audit` tail
 2. Inspect live Spaces **without** consuming unread deltas:
    ```bash
@@ -167,7 +168,7 @@ When launched as a successor pane from `hcmd rotate` (or invoked with `--handoff
    hcmd rotate --ack <old_pane_id> --json
    ```
    Never run `--ack` before reading the handoff and verifying state, and never close `tabs[0]` or a pane other than `old_pane_id`.
-5. Surface any `pending_decisions` first, then resume auto watch: when handoff `auto_mode` is `foreground` (default), resume the Section 2 explicit foreground `hcmd wait` loop of `hcmd-auto-on` (do not exit in daemon-only mode) with the handoff's `--rotate-ctx`, optional `--rotate-tokens`, and `--cursor` settings. When `auto_mode` is `daemon`, verify status with `hcmd-auto-status` and return control.
+5. Surface any `pending_decisions` first, then resume auto watch: when handoff `auto_mode` is `foreground` (default), resume the `/hcmd-auto-serve` monitoring companion (`hcmd auto serve --json`, keeping the background daemon ON and inheriting `--rotate-ctx`, optional `--rotate-tokens`, and `--cursor`). When `auto_mode` is `daemon`, verify status with `hcmd-auto-status` and return control.
 
 ## 6. Ongoing checks and wrap up
 

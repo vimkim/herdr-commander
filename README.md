@@ -29,9 +29,10 @@ Install the CLIs (`herdr-commander`, `hcmd`, `hcmd-auto`, `hss`) and skills from
 ```bash
 just sync
 hcmd status
+hcmd-auto config init
 hcmd-auto on
 hcmd-auto status
-hcmd-auto off
+hcmd-auto down   # alias: hcmd-auto off
 ```
 
 Run `just --choose` to browse interactive recipes across [`justfile`](./justfile), [`hcmd.just`](./hcmd.just), and [`daemon.just`](./daemon.just).
@@ -46,31 +47,35 @@ Run `just --choose` to browse interactive recipes across [`justfile`](./justfile
   </picture>
 </p>
 
-Default `hcmd-auto` mode runs inside `herdr-commander-auto.service` (`systemd --user`), not inside the chat session that turned it on. Talking to the calling session or closing that pane does not stop the daemon; it stays active until you run `hcmd-auto off` (or `/hcmd-auto-off`).
+Default `hcmd-auto` mode runs inside `herdr-commander-auto.service` (`systemd --user`), not inside the chat session that turned it on. Talking to the calling session or closing that pane does not stop the daemon; it stays active until you run `hcmd-auto down` (or `hcmd-auto off` / `/hcmd-auto-off`).
+
+Script-mode (`-p`) LLM launchers (`ay`, `claude`, `ai-round`, `ai-best`, `ai-agent`, `codex`, or custom `[llm.launchers.<name>]`) and `rotate_launcher` defaults live in `~/.config/herdr-commander/config.toml` (separate from `~/.config/herdr/config.toml`, because `herdr config check` rejects unknown sections).
 
 ### Lifecycle and stop conditions
 
 | Mode or action | How to trigger | What runs | When it stops |
 | --- | --- | --- | --- |
-| Full auto mode | `hcmd-auto on` or `/hcmd-auto-on` | `auto.db` sets `enabled=1, auto_decide_enabled=1` and starts `herdr-commander-auto.service` (10m watcher, reports, and 1-shot `ay --print` decider) | Stays ON across sessions and chat turns until `hcmd-auto off` or `/hcmd-auto-off` |
-| Watch-only mode | `hcmd-auto on --watch-only` or `hcmd-auto off --watch-only` | `auto.db` sets `enabled=1, auto_decide_enabled=0`; `herdr-commander-auto.service` writes 0-token reports without LLM calls | Stays ON across sessions until `hcmd-auto off` |
-| Off (default) | `hcmd-auto off` or `/hcmd-auto-off` | Sets `enabled=0, auto_decide_enabled=0` and stops `herdr-commander-auto.service`; preserves open sticky decisions | Stopped immediately until the next `hcmd-auto on` |
-| Live status | `hcmd-auto status` or `/hcmd-auto-status` | Read-only check of `auto_decide`, `daemon_running`, `effective_mode`, tick timestamps, open decisions, and circuit breakers | Read-only (no state change) |
+| Full auto mode | `hcmd-auto on` or `/hcmd-auto-on` | `auto.db` sets `enabled=1, auto_decide_enabled=1` and starts `herdr-commander-auto.service` (10m watcher, reports, and 1-shot configured script-mode LLM decider) | Stays ON across sessions and chat turns until `hcmd-auto down` (`off`) or `/hcmd-auto-off` |
+| Watch-only mode | `hcmd-auto on --watch-only` or `hcmd-auto down --watch-only` | `auto.db` sets `enabled=1, auto_decide_enabled=0`; `herdr-commander-auto.service` writes 0-token reports without LLM calls | Stays ON across sessions until `hcmd-auto down` (`off`) |
+| Off (default) | `hcmd-auto down`, `hcmd-auto off`, or `/hcmd-auto-off` | Sets `enabled=0, auto_decide_enabled=0` and stops `herdr-commander-auto.service`; preserves open sticky decisions | Stopped immediately until the next `hcmd-auto on` |
+| Live status | `hcmd-auto status` or `/hcmd-auto-status` | Read-only check of `auto_decide`, active `decider_launcher`, `daemon_running`, `effective_mode`, tick timestamps, open decisions, and circuit breakers | Read-only (no state change) |
 | Per-Space pause or cooldown | `hcmd-auto pause <ws>`, `escalate_merge`, `escalate_human`, circuit breaker, or manual input | Pauses only that Space on escalation/breaker cap (default 5) or skips it for 300s after manual focus or unsent draft text | Clears on `hcmd-auto resume <ws>`, `hcmd-auto reset --workspace <ws>`, or after 300s cooldown |
-| Foreground wait loop (opt-in) | Explicit user request for `hcmd wait` inside a session | Session-bound socket event loop (`hcmd wait --since-last ...`) with same-tab rotation (`hcmd rotate`) | Stops on `no_active_work`, human escalation, or interruption in that session |
+| Foreground auto mode | `hcmd auto serve` or `/hcmd-auto-serve` | Companion session keeping `herdr-commander-auto.service` ON, waiting for ~10m daemon ticks / new decisions, printing screen briefs, and rotating at 20% context (`hcmd rotate`) | Stops on user interruption or when stopped by the user; daemon stays ON until `hcmd auto down` |
 
 ### CLI and skill mapping
 
 | CLI command | Skill | Role |
 | --- | --- | --- |
-| `hcmd-auto on --json` | `/hcmd-auto-on` | Enable `auto.db` flags, start `herdr-commander-auto.service`, and return control immediately |
-| `hcmd-auto off --json` | `/hcmd-auto-off` | Disable flags and stop `herdr-commander-auto.service` (`--watch-only` keeps 0-token reports) |
-| `hcmd-auto status --tail 5 --json` | `/hcmd-auto-status` | Read-only view of Auto-decide ON/OFF, daemon PID, last ticks, and open decisions |
-| `hcmd-auto decide --dry-run --json` | | Preview 0-token pre-filters, 1-shot LLM triage, and hard stops without dispatching |
-| `hcmd-auto pause <ws>` / `resume <ws>` | | Pause a single Space or resume it and reset its circuit-breaker counter |
-| `hcmd-auto decision list` / `resolve <id>` | | Inspect or resolve sticky human decisions stored in WAL SQLite |
+| `hcmd auto on [--launcher <name>] --json` | `/hcmd-auto-on` | Enable `auto.db` flags, start `herdr-commander-auto.service`, and return control immediately |
+| `hcmd auto down --json` (`off`) | `/hcmd-auto-off` | Disable flags and stop `herdr-commander-auto.service` (`--watch-only` keeps 0-token reports) |
+| `hcmd auto status --tail 5 --json` | `/hcmd-auto-status` | Read-only view of Auto-decide ON/OFF, active `decider_launcher`, daemon PID, last ticks, and open decisions |
+| `hcmd auto serve --json` | `/hcmd-auto-serve` | Foreground auto-monitoring companion keeping the daemon ON, printing ~10m screen briefs, and rotating at 20% context |
+| `hcmd auto config show` / `init` | | Inspect or initialize registered script-mode LLM launchers in `~/.config/herdr-commander/config.toml` |
+| `hcmd auto decide --dry-run [--launcher <name>] --json` | | Preview 0-token pre-filters, 1-shot LLM triage, and hard stops without dispatching |
+| `hcmd auto pause <ws>` / `resume <ws>` | | Pause a single Space or resume it and reset its circuit-breaker counter |
+| `hcmd auto decision list` / `resolve <id>` | | Inspect or resolve sticky human decisions stored in WAL SQLite |
 
-Before invoking `ay --print` on any 10-minute tick, `auto_decider.py` runs 0-token pre-filters: `verify_agent_busy` for Claude and Antigravity (`busy_bg`), a 300-second user activity cooldown, non-empty prompt-buffer detection, paused/excluded/circuit-breaker checks, and a normalized 40-line SHA-256 content-hash check. When zero candidates qualify, the daemon skips the LLM call completely. After the LLM returns JSON, Python hard stops deterministically convert any PR merge instruction into `escalate_merge`, block workspace closure unless `/close-gate` passed with zero `HOLD` items, pause the Space, record a sticky decision in `auto.db`, and enqueue a `hermes-notify` alert.
+Before invoking the configured script-mode LLM decider (`ay --print`, `claude -p`, `ai-round -p`, `codex exec`, or custom `argv_json`) on any 10-minute tick, `auto_decider.py` runs 0-token pre-filters: `verify_agent_busy` for Claude and Antigravity (`busy_bg`), a 300-second user activity cooldown, non-empty prompt-buffer detection, paused/excluded/circuit-breaker checks, and a normalized 40-line SHA-256 content-hash check. When zero candidates qualify, the daemon skips the LLM call completely. After the LLM returns JSON, Python hard stops deterministically convert any PR merge instruction into `escalate_merge`, block workspace closure unless `/close-gate` passed with zero `HOLD` items, pause the Space, record a sticky decision in `auto.db`, and enqueue a `hermes-notify` alert.
 
 First-time host setup for the `systemd --user` service unit:
 
@@ -127,9 +132,10 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, and `formatters.py
 | Component | Responsibility |
 | --- | --- |
 | [`src/herdr_commander/models.py`](./src/herdr_commander/models.py) | Domain dataclasses, attention order, exit codes, and `CliError` |
-| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix socket RPC/event client and subprocess adapters (`herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, `ay`, `hermes-notify`) |
+| [`src/herdr_commander/config.py`](./src/herdr_commander/config.py) | TOML config loader (`~/.config/herdr-commander/config.toml`) and registered `-p`/script-mode LLM launchers |
+| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix socket RPC/event client and subprocess adapters (`herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, script-mode LLM launchers, `hermes-notify`) |
 | [`src/herdr_commander/auto_store.py`](./src/herdr_commander/auto_store.py) | WAL-mode SQLite store (`auto.db`), reboot rebinding, cooldowns, sticky decisions, audit log, and circuit breaker |
-| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-token pre-filters, 1-shot `ay --print` decider, Python hard stops (`cubrid pr merge`, `/close-gate`), and escalation handler |
+| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-token pre-filters, 1-shot script-mode LLM decider, Python hard stops (`cubrid pr merge`, `/close-gate`), and escalation handler |
 | [`src/herdr_commander/auto_daemon.py`](./src/herdr_commander/auto_daemon.py) | `systemd --user` control, socket event watcher, 10-minute report writer, shell dashboard, and prerequisite doctor |
 | [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | Pure snapshot parsing, `tabs[0]` / `panes[0]` resolution, role checks, `busy_bg` detection, and tracker correlation |
 | [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | Pure planning and execution for `ensure`, `send`, `wait`, `tab`, `pane`, and `rotate` |
@@ -138,9 +144,10 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, and `formatters.py
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Explanation-only guide for Commander skills |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | Async workspace bootstrap, pre-launch dedup, and `--handoff` resume skill |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | On-demand delta harvest and Korean brief skill |
-| [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | Turn ON persistent `hcmd-auto` background daemon (and opt-in foreground fallback) |
-| [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | Turn OFF persistent `hcmd-auto` daemon (`--watch-only` optional) |
-| [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | Read-only status brief for `hcmd-auto` daemon, ticks, and open decisions |
+| [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | Turn ON persistent `hcmd-auto` background daemon |
+| [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | Turn OFF persistent `hcmd-auto` daemon (`hcmd auto down` / `off`, `--watch-only` optional) |
+| [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | Read-only status brief for `hcmd-auto` daemon, configured launcher, ticks, and open decisions |
+| [`skills/hcmd-auto-serve/SKILL.md`](./skills/hcmd-auto-serve/SKILL.md) | Foreground auto-monitoring companion (`hcmd auto serve`) keeping daemon ON, with 20% `hcmd rotate` |
 
 ## Development
 

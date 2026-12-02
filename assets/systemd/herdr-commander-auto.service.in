@@ -6,6 +6,7 @@ After=default.target
 Type=simple
 Environment=PYTHONUNBUFFERED=1
 Environment=PATH=@PATH_ENV@
+Environment=XDG_CONFIG_HOME=@XDG_CONFIG_HOME@
 Environment=XDG_STATE_HOME=@XDG_STATE_HOME@
 ExecStart=@HCMD_BIN@ auto daemon --socket @HERDR_SOCKET@
 Restart=on-failure
