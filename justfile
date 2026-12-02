@@ -1,3 +1,5 @@
+ARCHIFY := env("ARCHIFY", env("HOME") + "/.agents/skills/archify")
+
 mod hcmd
 mod daemon
 
@@ -86,6 +88,10 @@ test:
 # Build distribution artifacts.
 build:
     uv build
+
+# Regenerate code-backed README Archify diagrams (light/dark SVGs).
+readme-diagrams:
+    ARCHIFY="{{ARCHIFY}}" ./scripts/render-readme-diagrams.sh
 
 # Run all verification checks.
 check: lint test build

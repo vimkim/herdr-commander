@@ -1,0 +1,153 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/hero-light.svg">
+    <img src="./assets/readme/hero-light.svg" width="100%" alt="herdr-commander (hcmd, hcmd-auto) Herdr 워크스페이스 제어 및 영구 백그라운드 자동 모드">
+  </picture>
+</p>
+
+<p align="center"><a href="./README.md">English</a> · <strong>한국어</strong></p>
+
+`herdr-commander` (`hcmd`, `hcmd-auto`, 구 별칭 `hss`)는 Herdr 워크스페이스의 첫 번째 탭을 레이아웃 순서로 조회하고, `sleep` 폴링 대신 Unix 소켓 이벤트를 구독하며, 결정적 Python 가드레일이 포함된 백그라운드 자동 감시 데몬을 제어하는 CLI 도구입니다. Python 3.11 이상 표준 라이브러리만으로 동작하며 외부 런타임 의존성이 없습니다.
+
+## 동작 방식
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/how-it-works-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/how-it-works-light.svg">
+    <img src="./assets/readme/how-it-works-light.svg" width="100%" alt="herdr-commander 제어 흐름도: CLI, Snapshot 파서, Orchestrator, Auto 데몬, Herdr Unix 소켓 연결">
+  </picture>
+</p>
+
+`hcmd`는 Herdr Unix 소켓(`HerdrSocketClient`)에 연결한 뒤 각 Space의 첫 번째 탭을 `t1`이나 `number == 1`로 가정하지 않고 레이아웃 순서의 `tabs[0]`과 `panes[0]`으로 해석합니다. 작업을 띄우거나 프롬프트를 보내기 전에 `snapshot.py`가 Claude와 Antigravity 감지 버퍼에서 `busy_bg` 상태를 확인하고, `orchestrate.py`가 4계층 생성 제한과 `work-tracker` 연동을 처리합니다. 별도 진입점인 `hcmd-auto`는 `auto.db` 설정을 바꾸고 사용자 단위 `systemd` 감시 데몬을 켜고 끕니다.
+
+## 빠른 시작
+
+깨끗한 `main` 체크아웃에서 CLI(`herdr-commander`, `hcmd`, `hcmd-auto`, `hss`)와 스킬을 설치하고 기본 흐름을 실행합니다.
+
+```bash
+just sync
+hcmd status
+hcmd-auto on
+hcmd-auto status
+hcmd-auto off
+```
+
+`just --choose`를 실행하면 [`justfile`](./justfile), [`hcmd.just`](./hcmd.just), [`daemon.just`](./daemon.just)에 정의된 레시피를 골라 실행할 수 있습니다.
+
+## Auto 모드 아키텍처
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/auto-mode-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/auto-mode-light.svg">
+    <img src="./assets/readme/auto-mode-light.svg" width="100%" alt="hcmd-auto 영구 systemd 데몬, SQLite WAL 상태, 0-토큰 사전 필터, 1-shot LLM 판단기, Python 하드 스톱, hermes-notify 알림 구조">
+  </picture>
+</p>
+
+기본 `hcmd-auto` 모드는 명령을 내린 채팅 세션 내부가 아니라 `systemd --user` 서비스(`herdr-commander-auto.service`)에서 돕니다. 따라서 `on`을 실행한 세션에 다시 말을 걸거나 그 창을 닫아도 꺼지지 않으며, `hcmd-auto off`(또는 `/hcmd-auto-off`)를 호출할 때까지 계속 켜져 있습니다.
+
+### 생명주기 및 종료 조건
+
+| 모드 또는 동작 | 실행 방법 | 동작 내용 | 종료 또는 해제 시점 |
+| --- | --- | --- | --- |
+| 전체 자동 모드 | `hcmd-auto on` 또는 `/hcmd-auto-on` | `auto.db`에 `enabled=1, auto_decide_enabled=1`을 기록하고 `herdr-commander-auto.service`를 기동 (10분 감시, 리포트, 1-shot `ay --print` 판단) | 세션이나 대화 턴과 무관하게 `hcmd-auto off` 또는 `/hcmd-auto-off` 전까지 계속 ON |
+| 0-토큰 감시 전용 | `hcmd-auto on --watch-only` 또는 `hcmd-auto off --watch-only` | `auto.db`에 `enabled=1, auto_decide_enabled=0`을 기록하고 LLM 호출 없이 10분 리포트만 생성 | `hcmd-auto off`를 실행할 때까지 계속 ON |
+| 전체 끄기 (기본) | `hcmd-auto off` 또는 `/hcmd-auto-off` | `enabled=0, auto_decide_enabled=0`으로 전환하고 `herdr-commander-auto.service`를 중지 (미해결 sticky decision은 보존) | 즉시 꺼지며 다음 `hcmd-auto on` 전까지 OFF 유지 |
+| 상태 조회 | `hcmd-auto status` 또는 `/hcmd-auto-status` | `auto_decide`, `daemon_running`, `effective_mode`, 마지막 리포트·판단 시각, 미해결 결정, circuit breaker 상태를 읽기 전용으로 조회 | 상태 변경 없음 |
+| 개별 Space 일시정지 / 쿨다운 | `hcmd-auto pause <ws>`, `escalate_merge`, `escalate_human`, 연속 한도(기본 5회), 수동 입력 | 에스컬레이션이나 한도 초과 시 해당 Space만 정지하며, 수동 포커스나 입력창 초안이 감지되면 300초 동안 해당 Space만 건너뜀 | `hcmd-auto resume <ws>`, `hcmd-auto reset --workspace <ws>`, 또는 300초 경과 시 해제 |
+| 포그라운드 대기 루프 (선택) | 사용자가 특정 세션에서 `hcmd wait` 루프를 명시적으로 요청한 경우 | 해당 세션 안에서 소켓 이벤트 루프(`hcmd wait --since-last ...`)와 동일 탭 순환(`hcmd rotate`)을 실행 | `no_active_work`, 사람 판단 요청, 또는 해당 세션 중단 시 종료 |
+
+### CLI와 스킬 대응표
+
+| CLI 명령 | 스킬 | 역할 |
+| --- | --- | --- |
+| `hcmd-auto on --json` | `/hcmd-auto-on` | `auto.db` 플래그를 켜고 `herdr-commander-auto.service`를 기동한 뒤 즉시 제어권 반환 |
+| `hcmd-auto off --json` | `/hcmd-auto-off` | 플래그를 끄고 `herdr-commander-auto.service` 중지 (`--watch-only`는 0-토큰 감시 유지) |
+| `hcmd-auto status --tail 5 --json` | `/hcmd-auto-status` | Auto-decide ON/OFF, 데몬 PID, 최근 실행 시각, 미해결 결정 목록을 읽기 전용으로 출력 |
+| `hcmd-auto decide --dry-run --json` | | 실제 전송 없이 0-토큰 사전 필터, 1-shot LLM 판단, 하드 스톱 결과만 미리 확인 |
+| `hcmd-auto pause <ws>` / `resume <ws>` | | 특정 Space만 일시정지하거나 재개하면서 circuit-breaker 카운터 초기화 |
+| `hcmd-auto decision list` / `resolve <id>` | | WAL SQLite에 남아 있는 사람 확인 대기 항목 조회 및 해결 처리 |
+
+10분 주기마다 `auto_decider.py`는 `ay --print`를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다.
+
+새 호스트에서 `systemd --user` 서비스 유닛을 처음 등록할 때는 아래 순서를 한 번 실행합니다.
+
+```bash
+just daemon::setup
+just daemon::doctor
+just daemon::enable
+hcmd-auto on
+```
+
+## 명령어 및 가드레일
+
+모든 명령은 `--json`, `--plain`, `--no-color`, `--socket PATH` 공통 옵션을 받습니다. `--json` 모드에서는 성공 시 표준 출력에 `{ "ok": true, "schema_version": 1, "data": ... }`를 출력하고, 실패 시 표준 에러에 `{ "ok": false, "error": { ... } }`를 남깁니다.
+
+### 주요 `hcmd` 명령
+
+```bash
+hcmd digest --since-last --compact --json
+hcmd status --workers-only --verify-busy --with-tracker --json
+hcmd find --ticket CBRD-10002 --verify-busy --json
+hcmd ensure --ticket CBRD-10002 --on-existing fail --launcher ai-agent --json
+hcmd send w1 --kickoff --tracker "#1124" --prompt "Objective: run unit tests." --json
+hcmd peek w1 --lines 60
+hcmd self-context --rotate-ctx 20 --rotate-tokens 60k --json
+hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
+```
+
+### 4계층 구조 및 기본 제한
+
+| 계층 | 범위 | CLI 하위 명령 | 기본 상한 및 환경 변수 |
+| --- | --- | --- | --- |
+| Commander | 전체 워크스페이스 비동기 조율 | `hcmd` | 자신의 `HERDR_WORKSPACE_ID` 제외 |
+| Space Lead | `tabs[0]`, `panes[0]` | `hcmd tab` | `HCMD_MAX_SUB_TABS=8`, `HCMD_MAX_SPACE_AGENTS=4`, `HCMD_MAX_SESSION_AGENTS=10` |
+| Tab Lead | `tabs[1..8]`, `panes[0]` | `hcmd pane` | `HCMD_MAX_WORKER_PANES=3` (새 탭 생성 금지) |
+| Pane Worker | `panes[1..3]` | | 할당된 작업만 수행 (탭·패널 분할 차단) |
+
+`--launcher shell`로 띄운 서브 탭과 분할 패널은 탭·패널 슬롯 상한 안에서는 AI 에이전트 동시 실행 제한을 받지 않습니다.
+
+### 종료 코드
+
+| 종료 코드 | 의미 |
+| --- | --- |
+| `0` | 성공 |
+| `1` | 도메인 실패 (대상 없음, 패널 점유, blocked/busy 상태, 타임아웃) |
+| `2` | 잘못된 CLI 인자 또는 플래그 |
+| `75` | 재시도 가능한 일시적 Herdr 소켓 오류 |
+| `78` | 환경 또는 설정 오류 (`HERDR_ENV != 1`, unit 또는 실행 파일 누락) |
+| `130` | `SIGINT` 중단 |
+
+## 아키텍처 및 모듈 구성
+
+도메인 로직은 `snapshot.py`, `orchestrate.py`, `formatters.py`에 순수 함수로 두고, 소켓·서브프로세스 입출력은 `herdr_client.py`와 `auto_daemon.py`에, 스트림 출력과 프로세스 종료 처리는 `cli.py`에 격리합니다.
+
+| 구성 요소 | 역할 |
+| --- | --- |
+| [`src/herdr_commander/models.py`](./src/herdr_commander/models.py) | 도메인 데이터클래스, attention 정렬 순서, 종료 코드, `CliError` |
+| [`src/herdr_commander/herdr_client.py`](./src/herdr_commander/herdr_client.py) | Unix 소켓 RPC/이벤트 클라이언트 및 `herdr`, `cubrid-worktree`, `herdr-next-to-current`, `work-tracker`, `ay`, `hermes-notify` 어댑터 |
+| [`src/herdr_commander/auto_store.py`](./src/herdr_commander/auto_store.py) | WAL 모드 SQLite 저장소(`auto.db`), 재부팅 후 키 재결합, 쿨다운, sticky decision, 감사 로그, circuit breaker |
+| [`src/herdr_commander/auto_decider.py`](./src/herdr_commander/auto_decider.py) | 0-토큰 사전 필터, 1-shot `ay --print` 판단기, Python 하드 스톱(`cubrid pr merge`, `/close-gate`), 에스컬레이션 처리 |
+| [`src/herdr_commander/auto_daemon.py`](./src/herdr_commander/auto_daemon.py) | `systemd --user` 서비스 제어, 소켓 이벤트 감시 루프, 10분 리포트 생성기, 셸 대시보드, doctor 점검 |
+| [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | 스냅샷 파싱, `tabs[0]`/`panes[0]` 해석, 계층 권한 검사, `busy_bg` 판별, `work-tracker` 매칭 |
+| [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | `ensure`, `send`, `wait`, `tab`, `pane`, `rotate` 순수 계획 및 실행 |
+| [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | 출력 모드 판별 및 `human`, `plain`, `json` 포매터 |
+| [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` 및 `hcmd-auto` CLI 진입점 |
+| [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Commander 스킬 안내 전용 가이드 |
+| [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | 비동기 워크스페이스 초기화, 중복 검사, `--handoff` 인계 스킬 |
+| [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | 변경분만 수거해 한국어 브리핑을 만드는 수동 점검 스킬 |
+| [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 켜기 (및 명시적 포그라운드 폴백) 스킬 |
+| [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 끄기 (`--watch-only` 선택 가능) 스킬 |
+| [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | `hcmd-auto` 데몬 상태, 최근 실행 시각, 미해결 결정을 읽는 전용 스킬 |
+
+## 개발
+
+```bash
+just check
+just sync
+just readme-diagrams
+```
+
+`just check`는 `ruff check .`, `ruff format --check .`, `unittest discover -s tests -v`, `uv build`를 순서대로 검증합니다. `just sync`는 `uv tool install --reinstall .`로 CLI를 재설치하고 `skills/*` 하위 스킬을 `~/.agents/skills`, Claude, Codex, Antigravity 경로에 연결합니다. `just readme-diagrams`는 [`scripts/render-readme-diagrams.sh`](./scripts/render-readme-diagrams.sh)를 통해 라이트·다크 Archify SVG를 다시 생성합니다.

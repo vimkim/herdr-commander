@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "hcmd-auto Persistent Daemon & Guardrails",
+    "output": "auto-mode.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/vimkim/herdr-commander.git",
+      "provider": "github",
+      "link_mode": "web",
+      "revision": "2a49946e8f09d695fbfcb39d90c0ee1f282fb576"
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "toggle_cli",
+      "type": "external",
+      "label": "hcmd-auto CLI & Skills",
+      "sublabel": "on / off / status",
+      "sources": [
+        { "path": "src/herdr_commander/cli.py", "line": 1880, "end_line": 1886, "label": "main_auto" },
+        { "path": "src/herdr_commander/cli.py", "line": 3382, "end_line": 3484, "label": "on and off handlers" }
+      ]
+    },
+    {
+      "id": "systemd_ctl",
+      "type": "cloud",
+      "label": "systemd --user",
+      "sublabel": "herdr-commander-auto.service",
+      "sources": [
+        { "path": "src/herdr_commander/auto_daemon.py", "line": 78, "end_line": 147, "label": "control_systemd_daemon" },
+        { "path": "assets/systemd/herdr-commander-auto.service.in", "line": 1, "end_line": 17, "label": "systemd unit template" }
+      ]
+    },
+    {
+      "id": "auto_db",
+      "type": "database",
+      "label": "auto.db (SQLite WAL)",
+      "sublabel": "flags, decisions, state",
+      "sources": [
+        { "path": "src/herdr_commander/auto_store.py", "line": 199, "end_line": 236, "label": "AutoStore WAL init" },
+        { "path": "src/herdr_commander/auto_store.py", "line": 725, "end_line": 755, "label": "update_config" }
+      ]
+    },
+    {
+      "id": "watcher",
+      "type": "backend",
+      "label": "Daemon Event Loop",
+      "sublabel": "socket events + 10m report",
+      "sources": [
+        { "path": "src/herdr_commander/auto_daemon.py", "line": 422, "end_line": 550, "label": "run_auto_daemon" }
+      ]
+    },
+    {
+      "id": "herdr_sock",
+      "type": "messagebus",
+      "label": "Herdr Unix Socket",
+      "sublabel": "snapshot, detect, send",
+      "sources": [
+        { "path": "src/herdr_commander/herdr_client.py", "line": 61, "end_line": 118, "label": "HerdrSocketClient" }
+      ]
+    },
+    {
+      "id": "prefilter",
+      "type": "security",
+      "label": "0-Token Pre-Filters",
+      "sublabel": "busy, 300s cooldown, hash",
+      "sources": [
+        { "path": "src/herdr_commander/auto_decider.py", "line": 800, "end_line": 938, "label": "pre-filter gate" }
+      ]
+    },
+    {
+      "id": "llm_decider",
+      "type": "cloud",
+      "label": "1-Shot LLM Decider",
+      "sublabel": "ay --print 1-shot",
+      "sources": [
+        { "path": "src/herdr_commander/auto_decider.py", "line": 940, "end_line": 966, "label": "batch + ay call" },
+        { "path": "src/herdr_commander/herdr_client.py", "line": 948, "end_line": 980, "label": "invoke_ay_decider" }
+      ]
+    },
+    {
+      "id": "hard_stops",
+      "type": "security",
+      "label": "Python Hard Stops",
+      "sublabel": "cubrid pr merge & /close-gate",
+      "sources": [
+        { "path": "src/herdr_commander/auto_decider.py", "line": 319, "end_line": 365, "label": "enforce_hard_stops" },
+        { "path": "src/herdr_commander/auto_decider.py", "line": 978, "end_line": 1000, "label": "post-LLM enforcement" }
+      ]
+    },
+    {
+      "id": "notifier",
+      "type": "external",
+      "label": "hermes-notify",
+      "sublabel": "Discord alert + Space pause",
+      "sources": [
+        { "path": "src/herdr_commander/auto_decider.py", "line": 1034, "end_line": 1040, "label": "escalation handler" },
+        { "path": "src/herdr_commander/herdr_client.py", "line": 1032, "end_line": 1065, "label": "notify_hermes" }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Background Daemon (Session-Independent)",
+      "wraps": ["systemd_ctl", "watcher", "prefilter", "hard_stops"]
+    }
+  ],
+  "connections": [
+    { "id": "cli-to-db", "from": "toggle_cli", "to": "auto_db", "label": "set flags", "variant": "emphasis" },
+    { "id": "cli-to-systemd", "from": "toggle_cli", "to": "systemd_ctl", "label": "start / stop", "variant": "emphasis" },
+    { "id": "systemd-to-watcher", "from": "systemd_ctl", "to": "watcher" },
+    { "id": "watcher-to-db", "from": "watcher", "to": "auto_db", "label": "sync & report" },
+    { "id": "watcher-to-sock", "from": "watcher", "to": "herdr_sock", "label": "subscribe" },
+    { "id": "watcher-to-pre", "from": "watcher", "to": "prefilter", "label": "10m tick", "variant": "emphasis" },
+    { "id": "pre-to-llm", "from": "prefilter", "to": "llm_decider", "label": ">=1 pass", "variant": "emphasis" },
+    { "id": "llm-to-stops", "from": "llm_decider", "to": "hard_stops", "label": "JSON", "variant": "emphasis" },
+    { "id": "stops-to-sock", "from": "hard_stops", "to": "herdr_sock", "label": "send", "variant": "dashed" },
+    { "id": "stops-to-notify", "from": "hard_stops", "to": "notifier", "label": "escalate", "variant": "security" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Session-Independent Lifecycle",
+      "items": [
+        "Stays ON across sessions and chat turns until hcmd-auto off",
+        "hcmd-auto off --watch-only keeps 0-token reporting without LLM calls"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Deterministic Guardrails",
+      "items": [
+        "0 LLM calls when busy_bg, 300s cooldown, draft text, or same hash",
+        "Python blocks cubrid pr merge and unverified workspace close"
+      ]
+    }
+  ]
+}

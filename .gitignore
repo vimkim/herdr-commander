@@ -10,3 +10,6 @@ build/
 .coverage
 htmlcov/
 .agent-evidence/
+assets/readme/source/*.finalize*.json
+assets/readme/source/*.delivery.json
+.archify/

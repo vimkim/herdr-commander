@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "herdr-commander Control Plane",
+    "output": "how-it-works.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/vimkim/herdr-commander.git",
+      "provider": "github",
+      "link_mode": "web",
+      "revision": "2a49946e8f09d695fbfcb39d90c0ee1f282fb576"
+    }
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "commander",
+      "type": "external",
+      "label": "Commander / CLI",
+      "sublabel": "hcmd and hcmd-auto",
+      "sources": [
+        { "path": "src/herdr_commander/cli.py", "line": 1794, "end_line": 1886, "label": "CLI entry points" }
+      ]
+    },
+    {
+      "id": "parser",
+      "type": "backend",
+      "label": "Snapshot & Role Gate",
+      "sublabel": "tabs[0], panes[0], busy_bg",
+      "sources": [
+        { "path": "src/herdr_commander/snapshot.py", "line": 203, "end_line": 260, "label": "First-tab parser" },
+        { "path": "src/herdr_commander/snapshot.py", "line": 493, "end_line": 530, "label": "Busy verification" }
+      ]
+    },
+    {
+      "id": "orchestrator",
+      "type": "backend",
+      "label": "Orchestrator",
+      "sublabel": "ensure, send, wait, rotate",
+      "sources": [
+        { "path": "src/herdr_commander/orchestrate.py", "line": 765, "end_line": 820, "label": "execute_ensure" },
+        { "path": "src/herdr_commander/orchestrate.py", "line": 1315, "end_line": 1370, "label": "execute_send" }
+      ]
+    },
+    {
+      "id": "auto_daemon",
+      "type": "backend",
+      "label": "Auto Daemon & Store",
+      "sublabel": "systemd + auto.db WAL",
+      "sources": [
+        { "path": "src/herdr_commander/auto_daemon.py", "line": 422, "end_line": 460, "label": "run_auto_daemon" },
+        { "path": "src/herdr_commander/auto_store.py", "line": 199, "end_line": 236, "label": "AutoStore WAL" }
+      ]
+    },
+    {
+      "id": "herdr_socket",
+      "type": "messagebus",
+      "label": "Herdr Unix Socket",
+      "sublabel": "JSON-lines RPC + events",
+      "sources": [
+        { "path": "src/herdr_commander/herdr_client.py", "line": 61, "end_line": 120, "label": "HerdrSocketClient" }
+      ]
+    },
+    {
+      "id": "spaces",
+      "type": "cloud",
+      "label": "4-Tier Herdr Spaces",
+      "sublabel": "Lead -> Tab -> Pane workers",
+      "sources": [
+        { "path": "src/herdr_commander/orchestrate.py", "line": 2482, "end_line": 2530, "label": "execute_tab_spawn" },
+        { "path": "src/herdr_commander/orchestrate.py", "line": 2889, "end_line": 2930, "label": "execute_pane_spawn" }
+      ]
+    },
+    {
+      "id": "worktree_tools",
+      "type": "external",
+      "label": "Worktree & Tracker",
+      "sublabel": "cubrid-worktree, work-tracker",
+      "sources": [
+        { "path": "src/herdr_commander/herdr_client.py", "line": 481, "end_line": 570, "label": "Worktree adapters" },
+        { "path": "src/herdr_commander/herdr_client.py", "line": 873, "end_line": 910, "label": "Tracker fetch" }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "herdr-commander (Python stdlib)",
+      "wraps": ["parser", "orchestrator", "auto_daemon"]
+    }
+  ],
+  "connections": [
+    { "id": "cli-to-parser", "from": "commander", "to": "parser", "label": "inspect" },
+    { "id": "cli-to-orch", "from": "commander", "to": "orchestrator", "label": "dispatch", "variant": "emphasis" },
+    { "id": "cli-to-auto", "from": "commander", "to": "auto_daemon", "label": "on / off / status", "variant": "dashed" },
+    { "id": "parser-to-sock", "from": "parser", "to": "herdr_socket", "label": "snapshot" },
+    { "id": "orch-to-sock", "from": "orchestrator", "to": "herdr_socket", "label": "RPC / events", "variant": "emphasis" },
+    { "id": "auto-to-sock", "from": "auto_daemon", "to": "herdr_socket", "label": "10m watch", "variant": "dashed" },
+    { "id": "sock-to-spaces", "from": "herdr_socket", "to": "spaces", "label": "prompts & status", "variant": "emphasis" },
+    { "id": "orch-to-tools", "from": "orchestrator", "to": "worktree_tools", "label": "ensure & match", "variant": "dashed" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "First-Tab Invariant",
+      "items": [
+        "Resolves tabs[0] and panes[0] in layout order",
+        "Verifies busy_bg via Claude and agy detection buffers"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "4-Tier Guardrails",
+      "items": [
+        "Commander dispatches async; Space Lead caps at 8 sub-tabs",
+        "Tab Lead caps at 3 worker panes; Pane Worker cannot spawn"
+      ]
+    }
+  ]
+}
