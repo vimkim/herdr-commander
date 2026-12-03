@@ -55,9 +55,16 @@ Map each task to its target directory, Space label, and launcher before calling 
 
 | Task type | Target flags | Default launcher |
 | --- | --- | --- |
-| Implementation, debug, or PR review in a worktree | `--cwd /path/to/repo --label <name>` | `ai-agent` (or `ai-best` for hard tasks) |
+| Implementation or debug in a worktree | `--cwd /path/to/repo --label <name>` | `ai-agent` (or `ai-best` for hard tasks) |
+| PR review in a review worktree | `--cwd <review-worktree> --label <space_label>` | `ai-agent` |
 | Parallel medium work, tests, or docs | `--cwd /path/to/repo --label <name>` | `ai-agent` |
 | Independent code review | `--cwd /path/to/repo --label <name>` | `ai-agent` |
+
+PR review Space labels:
+
+- Label a PR review Space `<TICKET>-pr-<N>-review`, or `PR-<N>-review` when the PR has no ticket. Do not compose the label. When the review tooling reports a Space label (for example a `space_label` field in its JSON), copy that value.
+- `review-pr-<N>` is a sub-tab label inside an existing ticket Space only. `ensure` rejects it as a Space label with `RESERVED_REVIEW_LABEL`.
+- When you write a kickoff brief that tells another agent to open review Spaces, include this rule. Never write a label pattern of your own in the brief.
 
 Launcher meanings:
 

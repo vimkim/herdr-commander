@@ -263,6 +263,48 @@ class OrchestrateTests(unittest.TestCase):
         numeric = sanitize_agent_name("1234", set())
         self.assertTrue(numeric[0].isalpha())
 
+    def test_plan_ensure_rejects_review_subtab_label_for_space(self) -> None:
+        raw = load_fixture()
+        spaces = parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ticket_dir = Path(tmpdir) / "CBRD-27508"
+            ticket_dir.mkdir()
+            plain_dir = Path(tmpdir) / "develop"
+            plain_dir.mkdir()
+
+            # A ticket worktree yields an exact canonical suggestion.
+            with self.assertRaises(CliError) as ctx:
+                plan_ensure(
+                    spaces,
+                    label="review-pr-8052",
+                    cwd=str(ticket_dir),
+                    launcher_name="ai-round",
+                    on_existing="fail",
+                )
+            self.assertEqual(ctx.exception.code, "RESERVED_REVIEW_LABEL")
+            self.assertEqual(ctx.exception.exit_code, EXIT_USAGE)
+            self.assertIn("CBRD-27508-pr-8052-review", ctx.exception.fix)
+            self.assertEqual(
+                (ctx.exception.details or {}).get("suggested_label"), "CBRD-27508-pr-8052-review"
+            )
+
+            # Case and separator variants are caught; without a ticket dir no exact guess is made.
+            for variant in ("Review-PR-8052", "review_pr_8052", "reviewpr8052"):
+                with self.assertRaises(CliError) as ctx:
+                    plan_ensure(spaces, label=variant, cwd=str(plain_dir), launcher_name="ai-round")
+                self.assertEqual(ctx.exception.code, "RESERVED_REVIEW_LABEL")
+                self.assertIn("PR-8052-review", ctx.exception.fix)
+                self.assertIsNone((ctx.exception.details or {}).get("suggested_label"))
+
+            # Canonical review Space labels and ordinary labels pass the guard.
+            ok_labels = ("CBRD-27508-pr-8052-review", "PR-8052-review", "review", "my-review-pr")
+            for ok_label in ok_labels:
+                plan = plan_ensure(
+                    spaces, label=ok_label, cwd=str(ticket_dir), launcher_name="ai-round"
+                )
+                self.assertEqual(plan.label, ok_label)
+
     def test_plan_ensure_force_new_for_cwd(self) -> None:
         raw = load_fixture()
         parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)

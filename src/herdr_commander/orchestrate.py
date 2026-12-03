@@ -455,6 +455,38 @@ def resolve_backend_agent(backend: str) -> str:
     return agent
 
 
+_REVIEW_SUBTAB_LABEL_RE = re.compile(r"(?i)^review[-_]?pr[-_]?(\d+)$")
+_TICKET_DIR_RE = re.compile(r"(?i)^([a-z][a-z0-9]*-\d+)(?:$|[-_])")
+
+
+def guard_space_label(label: str | None, cwd: str | None) -> None:
+    """Reject `review-pr-<N>` as a Space label: that name is reserved for review sub-tabs.
+
+    A PR review Space is labeled `<TICKET>-pr-<N>-review` (or `PR-<N>-review` without a
+    ticket); review tooling reports the exact value, typically as a `space_label` field.
+    """
+    match = _REVIEW_SUBTAB_LABEL_RE.match((label or "").strip())
+    if match is None:
+        return
+    pr_number = match.group(1)
+    ticket_match = _TICKET_DIR_RE.match(Path(cwd).name) if cwd else None
+    suggested = f"{ticket_match.group(1).upper()}-pr-{pr_number}-review" if ticket_match else None
+    shown = (
+        f"`{suggested}`"
+        if suggested
+        else f"`<TICKET>-pr-{pr_number}-review` (or `PR-{pr_number}-review` without a ticket)"
+    )
+    raise CliError(
+        "RESERVED_REVIEW_LABEL",
+        f"Space label {label!r} is reserved for a review sub-tab inside a ticket Space.",
+        f"Label a PR review Space {shown}; copy the exact value from the `space_label` "
+        "that your review tooling reports instead of composing one. "
+        "To reach a Space that already exists, pass `--reuse <workspace>`.",
+        exit_code=EXIT_USAGE,
+        details={"label": label, "suggested_label": suggested},
+    )
+
+
 def plan_ensure(
     spaces: Sequence[SpaceSnapshot],
     *,
@@ -542,6 +574,7 @@ def plan_ensure(
                 )
 
         derived_label = label or (Path(norm_cwd).name if norm_cwd else "")
+        guard_space_label(derived_label, norm_cwd)
         if policy == "fail":
             find_result = find_matching_spaces(
                 spaces,
