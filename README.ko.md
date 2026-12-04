@@ -107,12 +107,12 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 
 | 계층 | 범위 | CLI 하위 명령 | 기본 상한 및 환경 변수 |
 | --- | --- | --- | --- |
-| Commander | 전체 워크스페이스 비동기 조율 | `hcmd` | 자신의 `HERDR_WORKSPACE_ID` 제외 |
-| Space Lead | `tabs[0]`, `panes[0]` | `hcmd tab` | `HCMD_MAX_SUB_TABS=16`, `HCMD_MAX_SPACE_AGENTS=8`, `HCMD_MAX_SESSION_AGENTS=20` |
-| Tab Lead | `tabs[1..16]`, `panes[0]` | `hcmd pane` | `HCMD_MAX_WORKER_PANES=6` (새 탭 생성 금지) |
-| Pane Worker | `panes[1..6]` | | 할당된 작업만 수행 (탭·패널 분할 차단) |
+| Commander | 전체 워크스페이스 비동기 조율 | `hcmd ensure` | 자신의 `HERDR_WORKSPACE_ID` 제외; `HCMD_MAX_SESSION_AGENTS=50` |
+| Space Lead | `tabs[0]`, `panes[0]` | `hcmd tab` | `HCMD_MAX_SESSION_AGENTS=50`; `HCMD_MAX_SUB_TABS`, `HCMD_MAX_SPACE_AGENTS` 무제한(`0`) |
+| Tab Lead | `tabs[1..]`, `panes[0]` | `hcmd pane` | `HCMD_MAX_SESSION_AGENTS=50`; `HCMD_MAX_WORKER_PANES` 무제한(`0`) (새 탭 생성 금지) |
+| Pane Worker | `panes[1..]` | | 할당된 작업만 수행 (탭·패널 분할 차단) |
 
-`--launcher shell`로 띄운 서브 탭과 분할 패널은 탭·패널 슬롯 상한 안에서는 AI 에이전트 동시 실행 제한을 받지 않습니다.
+기본 상한은 `HCMD_MAX_SESSION_AGENTS=50` 하나뿐입니다. Herdr 세션 전체에서 살아 있는 AI 에이전트 패널(상태 무관, Space Lead 포함)은 최대 50개입니다. 상한에 도달하면 `hcmd ensure`, `hcmd tab spawn`, `hcmd pane spawn`은 새 AI 에이전트를 띄우지 않습니다. 실행 중인 에이전트 재사용과 `--launcher shell`은 막지 않습니다. 서브 탭, Space별 에이전트, 워커 패널 상한은 기본적으로 꺼져 있으며 각 `--max-*` 플래그나 `HCMD_MAX_*` 환경 변수로 켤 수 있습니다.
 
 ### 종료 코드
 

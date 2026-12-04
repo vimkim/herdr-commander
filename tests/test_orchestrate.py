@@ -162,6 +162,45 @@ class OrchestrateTests(unittest.TestCase):
         self.assertEqual(plan_new.agent_action, "launch")
         self.assertEqual(plan_new.label, "new-feature")
 
+    def test_plan_ensure_enforces_session_agent_cap_only_for_new_agents(self) -> None:
+        raw = load_fixture()
+        spaces = parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
+
+        # A new Space with an AI launcher is refused at the default cap of 50.
+        with self.assertRaises(CliError) as ctx:
+            plan_ensure(
+                spaces, label="new-feature", cwd=None, launcher_name="ai-best", session_agents=50
+            )
+        self.assertEqual(ctx.exception.code, "SESSION_AGENT_LIMIT_REACHED")
+        ok = plan_ensure(
+            spaces, label="new-feature", cwd=None, launcher_name="ai-best", session_agents=49
+        )
+        self.assertEqual(ok.workspace_action, "create_cwd")
+
+        # Launching an agent into an existing shell Space is a new agent too.
+        with self.assertRaises(CliError) as ctx:
+            plan_ensure(spaces, label="cli-tools", cwd=None, launcher_name="ay", session_agents=50)
+        self.assertEqual(ctx.exception.code, "SESSION_AGENT_LIMIT_REACHED")
+
+        # Reusing a running agent, shell launches, and 0=unlimited are never refused.
+        reuse = plan_ensure(
+            spaces, label="api-server", cwd=None, launcher_name="ay", session_agents=99
+        )
+        self.assertEqual(reuse.agent_action, "reuse")
+        shell = plan_ensure(
+            spaces, label="new-shell", cwd=None, launcher_name="shell", session_agents=99
+        )
+        self.assertEqual(shell.agent_action, "none")
+        unlimited = plan_ensure(
+            spaces,
+            label="new-feature",
+            cwd=None,
+            launcher_name="ai-best",
+            session_agents=99,
+            max_session_agents=0,
+        )
+        self.assertEqual(unlimited.agent_action, "launch")
+
     def test_execute_ensure_launches_and_waits_until_ready(self) -> None:
         snap0 = load_fixture()
         snap1 = copy.deepcopy(snap0)

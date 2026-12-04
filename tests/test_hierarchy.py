@@ -28,7 +28,7 @@ from herdr_commander.orchestrate import (
     plan_tab_spawn,
 )
 from herdr_commander.snapshot import (
-    count_session_working_agents,
+    count_session_agents,
     count_workspace_non_primary_agents,
     parse_workspace_tabs,
     resolve_caller_context,
@@ -130,8 +130,9 @@ class HierarchySnapshotTests(unittest.TestCase):
         tabs = parse_workspace_tabs(raw, "w1", path_exists=lambda _p: True)
         # w1:p1 is primary; w1:p2 (agy) and w1:p4 (codex) are non-primary agents.
         self.assertEqual(count_workspace_non_primary_agents(tabs), 2)
-        # w1:p2 and w4:p1 are working in fixture.
-        self.assertEqual(count_session_working_agents(raw), 2)
+        # Every AI agent pane counts regardless of status (done/working/blocked/idle);
+        # shell panes w2:p5 and w5:p1 do not.
+        self.assertEqual(count_session_agents(raw), 7)
 
 
 class HierarchyOrchestrateTests(unittest.TestCase):
@@ -207,7 +208,7 @@ class HierarchyOrchestrateTests(unittest.TestCase):
                 launcher_name="ay",
                 max_space_agents=4,
                 max_session_agents=2,
-                session_working_agents=2,
+                session_agents=2,
                 dir_exists=lambda _p: True,
             )
         self.assertEqual(ctx.exception.code, "SESSION_AGENT_LIMIT_REACHED")
@@ -349,11 +350,11 @@ class HierarchyOrchestrateTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "PANE_LIMIT_REACHED")
 
-    def test_default_caps_are_doubled(self) -> None:
-        self.assertEqual(DEFAULT_MAX_SESSION_AGENTS, 20)
-        self.assertEqual(DEFAULT_MAX_SPACE_AGENTS, 8)
-        self.assertEqual(DEFAULT_MAX_SUB_TABS, 16)
-        self.assertEqual(DEFAULT_MAX_WORKER_PANES, 6)
+    def test_default_caps_only_limit_session_total(self) -> None:
+        self.assertEqual(DEFAULT_MAX_SESSION_AGENTS, 50)
+        self.assertEqual(DEFAULT_MAX_SPACE_AGENTS, 0)
+        self.assertEqual(DEFAULT_MAX_SUB_TABS, 0)
+        self.assertEqual(DEFAULT_MAX_WORKER_PANES, 0)
 
     def test_pane_auto_layout_splits_largest_pane_beyond_2x2(self) -> None:
         raw = load_fixture()
@@ -388,7 +389,7 @@ class HierarchyOrchestrateTests(unittest.TestCase):
         legacy = parse_workspace_tabs(load_fixture(), "w2", self_tab_id="w2:t4")
         self.assertEqual([(p.width, p.height) for p in legacy[0].panes], [(None, None)] * 2)
 
-    def test_pane_spawn_default_cap_allows_six_workers(self) -> None:
+    def test_pane_and_tab_spawn_defaults_are_unlimited_except_session(self) -> None:
         raw = load_fixture()
         tabs = parse_workspace_tabs(raw, "w2", self_tab_id="w2:t4", self_pane_id="w2:p4")
         tab_lead = resolve_caller_context(
@@ -406,23 +407,57 @@ class HierarchyOrchestrateTests(unittest.TestCase):
             panes = (base, *(dataclasses.replace(base, pane_id=f"w2:w{i}") for i in range(n)))
             return [dataclasses.replace(tabs[0], panes=panes), *tabs[1:]]
 
+        # 40 existing AI workers: no pane or Space cap applies by default.
+        many = with_workers(40)
         plan = plan_pane_spawn(
             caller=tab_lead,
-            tabs=with_workers(5),
+            tabs=many,
             cwd="/tmp",
-            launcher_name="shell",
+            launcher_name="ai-agent",
+            session_agents=49,
             dir_exists=lambda _p: True,
         )
-        self.assertEqual(plan.max_worker_panes, 6)
+        self.assertEqual((plan.max_worker_panes, plan.max_space_agents), (0, 0))
+        self.assertEqual(plan.max_session_agents, 50)
+        # The 51st live AI agent in the session is refused; shell is not.
         with self.assertRaises(CliError) as ctx:
             plan_pane_spawn(
                 caller=tab_lead,
-                tabs=with_workers(6),
+                tabs=many,
                 cwd="/tmp",
-                launcher_name="shell",
+                launcher_name="ai-agent",
+                session_agents=50,
                 dir_exists=lambda _p: True,
             )
-        self.assertEqual(ctx.exception.code, "PANE_LIMIT_REACHED")
+        self.assertEqual(ctx.exception.code, "SESSION_AGENT_LIMIT_REACHED")
+        shell = plan_pane_spawn(
+            caller=tab_lead,
+            tabs=many,
+            cwd="/tmp",
+            launcher_name="shell",
+            session_agents=50,
+            dir_exists=lambda _p: True,
+        )
+        self.assertEqual(shell.launcher, "shell")
+
+        space_lead = resolve_caller_context(
+            raw,
+            {"HERDR_WORKSPACE_ID": "w2", "HERDR_TAB_ID": "w2:t4", "HERDR_PANE_ID": "w2:p4"},
+        )
+        many_tabs = [
+            tabs[0],
+            *(dataclasses.replace(tabs[0], tab_id=f"w2:x{i}", is_primary=False) for i in range(30)),
+        ]
+        tab_plan = plan_tab_spawn(
+            caller=space_lead,
+            tabs=many_tabs,
+            label="extra",
+            cwd="/tmp",
+            launcher_name="ai-agent",
+            session_agents=10,
+            dir_exists=lambda _p: True,
+        )
+        self.assertEqual(tab_plan.max_sub_tabs, 0)
 
     def test_close_guards_for_primary_tab_and_primary_pane(self) -> None:
         raw = load_fixture()

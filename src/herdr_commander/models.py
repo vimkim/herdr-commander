@@ -28,10 +28,12 @@ VALID_SORT_MODES = ("attention", "number")
 VALID_WAIT_STATES = frozenset(ATTENTION_ORDER.keys()) | {"busy_bg"}
 DEFAULT_WAIT_STATES = ("blocked", "done")
 
-DEFAULT_MAX_SUB_TABS = 16
-DEFAULT_MAX_WORKER_PANES = 6
-DEFAULT_MAX_SPACE_AGENTS = 8
-DEFAULT_MAX_SESSION_AGENTS = 20
+# Layout and per-Space caps are off by default (0 = unlimited); only the session-wide
+# live AI agent total is capped. Each can still be set via its --max-* flag or HCMD_MAX_* env.
+DEFAULT_MAX_SUB_TABS = 0
+DEFAULT_MAX_WORKER_PANES = 0
+DEFAULT_MAX_SPACE_AGENTS = 0
+DEFAULT_MAX_SESSION_AGENTS = 50
 
 DEFAULT_MAX_PEEK_CHARS = 1500
 DEFAULT_ROTATE_CTX = 20
@@ -779,7 +781,7 @@ class TabSpawnPlan:
     max_sub_tabs: int
     space_agents: int
     max_space_agents: int
-    session_working_agents: int
+    session_agents: int
     max_session_agents: int
     model: str | None = None
     effort: str | None = None
@@ -859,7 +861,7 @@ class PaneSpawnPlan:
     max_worker_panes: int
     space_agents: int
     max_space_agents: int
-    session_working_agents: int
+    session_agents: int
     max_session_agents: int
     model: str | None = None
     effort: str | None = None

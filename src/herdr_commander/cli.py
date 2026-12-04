@@ -173,7 +173,7 @@ from .snapshot import (
     collect_live_agent_names,
     collect_workspace_panes,
     compute_find_recommendation,
-    count_session_working_agents,
+    count_session_agents,
     evaluate_should_rotate,
     filter_spaces,
     find_matching_spaces,
@@ -673,6 +673,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip pre-trusting the workspace directory in Claude/Codex/agy configs",
     )
     p_ensure.add_argument(
+        "--max-session-agents",
+        type=int,
+        default=None,
+        help=(
+            "Max live AI agents across the whole Herdr session, checked before launching "
+            f"a new agent (default: {DEFAULT_MAX_SESSION_AGENTS}, 0=unlimited)"
+        ),
+    )
+    p_ensure.add_argument(
         "--dry-run",
         action="store_true",
         help="Plan changes without creating workspaces or starting agents",
@@ -790,7 +799,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tab_spawn = tab_sub.add_parser(
         "spawn",
         parents=[common, tab_common],
-        help="Create a worker sub-tab inside the target Space (up to 16 sub-tabs)",
+        help="Create a worker sub-tab inside the target Space",
     )
     p_tab_spawn.add_argument(
         "--label",
@@ -844,7 +853,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Max working AI agents across the Herdr session "
+            "Max live AI agents across the whole Herdr session "
             f"(default: {DEFAULT_MAX_SESSION_AGENTS}, 0=unlimited)"
         ),
     )
@@ -956,7 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pane_spawn = pane_sub.add_parser(
         "spawn",
         parents=[common],
-        help="Split a worker pane inside the caller's tab (up to 6 worker panes)",
+        help="Split a worker pane inside the caller's tab",
     )
     p_pane_spawn.add_argument(
         "--direction",
@@ -1017,7 +1026,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Max working AI agents across the Herdr session "
+            "Max live AI agents across the whole Herdr session "
             f"(default: {DEFAULT_MAX_SESSION_AGENTS}, 0=unlimited)"
         ),
     )
@@ -2255,6 +2264,13 @@ def _dispatch(
             existing_agent_names=collect_live_agent_names(raw_snap),
             model=ns.model,
             effort=ns.effort,
+            max_session_agents=_resolve_cap(
+                ns.max_session_agents,
+                env,
+                ("HCMD_MAX_SESSION_AGENTS", "HSS_MAX_SESSION_AGENTS"),
+                DEFAULT_MAX_SESSION_AGENTS,
+            ),
+            session_agents=count_session_agents(raw_snap),
         )
         result = execute_ensure(
             plan,
@@ -3127,7 +3143,7 @@ def _dispatch_tab(
                 ("HCMD_MAX_SESSION_AGENTS", "HSS_MAX_SESSION_AGENTS"),
                 DEFAULT_MAX_SESSION_AGENTS,
             ),
-            session_working_agents=count_session_working_agents(raw_snap),
+            session_agents=count_session_agents(raw_snap),
             existing_agent_names=collect_live_agent_names(raw_snap),
             model=ns.model,
             effort=ns.effort,
@@ -3310,7 +3326,7 @@ def _dispatch_pane(
                 ("HCMD_MAX_SESSION_AGENTS", "HSS_MAX_SESSION_AGENTS"),
                 DEFAULT_MAX_SESSION_AGENTS,
             ),
-            session_working_agents=count_session_working_agents(raw_snap),
+            session_agents=count_session_agents(raw_snap),
             existing_agent_names=collect_live_agent_names(raw_snap),
             model=ns.model,
             effort=ns.effort,

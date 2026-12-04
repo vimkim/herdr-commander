@@ -64,7 +64,7 @@ from .models import (
 from .snapshot import (
     collect_live_agent_names,
     compute_find_recommendation,
-    count_session_working_agents,
+    count_session_agents,
     count_workspace_non_primary_agents,
     find_matching_spaces,
     has_active_work,
@@ -504,8 +504,14 @@ def plan_ensure(
     dir_exists: Callable[[str], bool] = os.path.isdir,
     model: str | None = None,
     effort: str | None = None,
+    max_session_agents: int = DEFAULT_MAX_SESSION_AGENTS,
+    session_agents: int = 0,
 ) -> EnsurePlan:
-    """Create a validated, idempotent plan for `ensure` without side effects."""
+    """Create a validated, idempotent plan for `ensure` without side effects.
+
+    Launching a new AI agent (a new Space or a shell primary pane) must stay within the
+    session-wide live AI agent cap; reusing a running agent is always allowed.
+    """
     spec = LAUNCHERS.get(launcher_name)
     if spec is None:
         raise CliError(
@@ -669,6 +675,14 @@ def plan_ensure(
                     "expected_agents": list(spec.expected_agents),
                 },
             )
+        if agent_action == "launch":
+            _validate_agent_quota_caps(
+                spec=spec,
+                space_agents=0,
+                max_space_agents=0,
+                session_agents=session_agents,
+                max_session_agents=max_session_agents,
+            )
         return EnsurePlan(
             workspace_action="reuse",
             agent_action=agent_action,
@@ -689,6 +703,13 @@ def plan_ensure(
             effort=clean_effort,
         )
 
+    _validate_agent_quota_caps(
+        spec=spec,
+        space_agents=0,
+        max_space_agents=0,
+        session_agents=session_agents,
+        max_session_agents=max_session_agents,
+    )
     return EnsurePlan(
         workspace_action="create_cwd",
         agent_action="launch" if spec.launches_agent else "none",
@@ -1025,7 +1046,7 @@ def build_commander_kickoff_envelope(
             "summaries self-contained and decision-first for both the user and `hcmd digest`."
         ),
         (
-            "Delegation: Use `hcmd tab` (max 16 sub-tabs) for heavy/parallel work, keep "
+            "Delegation: Use `hcmd tab` for heavy/parallel work, keep "
             "same-worktree writes single-writer, close created sub-tabs when done, and never "
             "close `tabs[0]`."
         ),
@@ -1699,7 +1720,7 @@ def _validate_agent_quota_caps(
     spec: LauncherSpec,
     space_agents: int,
     max_space_agents: int,
-    session_working_agents: int,
+    session_agents: int,
     max_session_agents: int,
 ) -> None:
     if not spec.launches_agent:
@@ -1717,19 +1738,19 @@ def _validate_agent_quota_caps(
             ),
             details={"space_agents": space_agents, "max_space_agents": max_space_agents},
         )
-    if max_session_agents > 0 and session_working_agents >= max_session_agents:
+    if max_session_agents > 0 and session_agents >= max_session_agents:
         raise CliError(
             "SESSION_AGENT_LIMIT_REACHED",
             (
-                f"Herdr session already has {session_working_agents} working AI agent(s) "
+                f"Herdr session already has {session_agents} live AI agent(s) "
                 f"(cap: {max_session_agents})."
             ),
             (
-                "Wait for active agents to settle, use `--launcher shell`, "
+                "Close finished AI agent tabs/panes/Spaces, use `--launcher shell`, "
                 "or raise `--max-session-agents` / `HCMD_MAX_SESSION_AGENTS`."
             ),
             details={
-                "session_working_agents": session_working_agents,
+                "session_agents": session_agents,
                 "max_session_agents": max_session_agents,
             },
         )
@@ -2190,7 +2211,7 @@ def plan_tab_spawn(
     max_sub_tabs: int = DEFAULT_MAX_SUB_TABS,
     max_space_agents: int = DEFAULT_MAX_SPACE_AGENTS,
     max_session_agents: int = DEFAULT_MAX_SESSION_AGENTS,
-    session_working_agents: int = 0,
+    session_agents: int = 0,
     existing_agent_names: set[str] | frozenset[str] = frozenset(),
     dir_exists: Callable[[str], bool] = os.path.isdir,
     model: str | None = None,
@@ -2254,7 +2275,7 @@ def plan_tab_spawn(
         spec=spec,
         space_agents=space_agents,
         max_space_agents=max_space_agents,
-        session_working_agents=session_working_agents,
+        session_agents=session_agents,
         max_session_agents=max_session_agents,
     )
 
@@ -2275,7 +2296,7 @@ def plan_tab_spawn(
         max_sub_tabs=max_sub_tabs,
         space_agents=space_agents,
         max_space_agents=max_space_agents,
-        session_working_agents=session_working_agents,
+        session_agents=session_agents,
         max_session_agents=max_session_agents,
         model=clean_model,
         effort=clean_effort,
@@ -2595,7 +2616,7 @@ def plan_pane_spawn(
     max_worker_panes: int = DEFAULT_MAX_WORKER_PANES,
     max_space_agents: int = DEFAULT_MAX_SPACE_AGENTS,
     max_session_agents: int = DEFAULT_MAX_SESSION_AGENTS,
-    session_working_agents: int = 0,
+    session_agents: int = 0,
     existing_agent_names: set[str] | frozenset[str] = frozenset(),
     dir_exists: Callable[[str], bool] = os.path.isdir,
     model: str | None = None,
@@ -2676,7 +2697,7 @@ def plan_pane_spawn(
         spec=spec,
         space_agents=space_agents,
         max_space_agents=max_space_agents,
-        session_working_agents=session_working_agents,
+        session_agents=session_agents,
         max_session_agents=max_session_agents,
     )
 
@@ -2702,7 +2723,7 @@ def plan_pane_spawn(
         max_worker_panes=max_worker_panes,
         space_agents=space_agents,
         max_space_agents=max_space_agents,
-        session_working_agents=session_working_agents,
+        session_agents=session_agents,
         max_session_agents=max_session_agents,
         model=clean_model,
         effort=clean_effort,
@@ -4115,14 +4136,14 @@ def collect_tab_spawn_inputs(
     *,
     caller: CallerContext,
 ) -> tuple[list[WorkspaceTabInfo], int, set[str]]:
-    """Extract tabs, session working count, and live agent names from a raw snapshot."""
+    """Extract tabs, session live AI agent count, and live agent names from a raw snapshot."""
     tabs = parse_workspace_tabs(
         raw,
         caller.workspace_id,
         self_tab_id=caller.tab_id,
         self_pane_id=caller.pane_id,
     )
-    return tabs, count_session_working_agents(raw), collect_live_agent_names(raw)
+    return tabs, count_session_agents(raw), collect_live_agent_names(raw)
 
 
 def _sanitize_audit_text(value: str | None, *, default: str = "") -> str:

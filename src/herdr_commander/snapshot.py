@@ -925,22 +925,22 @@ def count_workspace_non_primary_agents(tabs: Sequence[WorkspaceTabInfo]) -> int:
     return count
 
 
-def count_session_working_agents(raw: dict[str, Any]) -> int:
-    """Count AI agent panes across the entire Herdr session currently in working state."""
+def count_session_agents(raw: dict[str, Any]) -> int:
+    """Count live AI agent panes across the entire Herdr session, whatever their status."""
     agents_by_pane: dict[str, dict[str, Any]] = {}
     for agent in raw.get("agents", []):
         pid = agent.get("pane_id")
         if isinstance(pid, str) and pid:
             agents_by_pane[pid] = agent
-    working = 0
+    live = 0
     for pane in raw.get("panes", []):
         pid = pane.get("pane_id")
         if (
             isinstance(pid, str)
-            and _pane_effective_status(pane, agents_by_pane.get(pid)) == "working"
+            and _pane_effective_status(pane, agents_by_pane.get(pid)) != "shell"
         ):
-            working += 1
-    return working
+            live += 1
+    return live
 
 
 def verify_panes_claude_busy(

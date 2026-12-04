@@ -14,11 +14,12 @@ Act strictly as the async-first coordinator in your own Herdr workspace. Execute
 - **`hcmd`-only inspection & reporting**: Inspect Space status, blockers, and results **strictly via `hcmd`** (`hcmd digest`, `hcmd status`, `hcmd peek [--tab/--pane]`, `hcmd find`, `hcmd ensure`, `hcmd send`, `hcmd self-context`, `hcmd rotate`).
   - **Forbidden bypasses**: Never call raw `herdr pane read` / `herdr agent read` / `herdr api snapshot`, never probe worker worktrees directly (`git -C`, `cat`, `rg`), and never execute task work inside the Commander session or bypass Herdr with in-process subagents or swarms.
   - **Permitted coordination tools**: `ai-agent --dry-run` (quota preflight) and any user-provided external issue/PR/task tools invoked outside `hcmd`.
-- **4-tier hierarchy & hard caps**:
+- **4-tier hierarchy & session cap**:
   - **Herdr Commander** (this session): dispatches and monitors Spaces asynchronously via `hcmd` (`hss` works as a compatibility alias).
-  - **Space Lead** (`tabs[0]`, `panes[0]`): manages its own Space and may spawn up to **16 sub-tabs** (17 tabs total) via `hcmd tab spawn --label <role>` (`ai-agent` default; default guards of 8 live non-primary AI agents per Space and 20 working agents session-wide; `--launcher shell` unrestricted within the 16-tab cap).
-  - **Tab Lead** (`tabs[1..16]`, `panes[0]`): may split up to **6 worker panes** (7 panes total: a 2×2 grid, then the largest pane is split) inside its own tab via `hcmd pane spawn`; never creates new tabs.
+  - **Space Lead** (`tabs[0]`, `panes[0]`): manages its own Space and may spawn sub-tabs via `hcmd tab spawn --label <role>` (`ai-agent` default; no default sub-tab or per-Space agent cap; `--launcher shell` is never capped).
+  - **Tab Lead** (`tabs[1..]`, `panes[0]`): may split worker panes (a 2×2 grid, then the largest pane is split) inside its own tab via `hcmd pane spawn`; never creates new tabs.
   - **Pane Worker** (`panes[1..]`): executes assigned work; never creates tabs or splits panes.
+  - **Session cap**: at most **50 live AI agents** (any status, Space Leads included) across the whole Herdr session (`HCMD_MAX_SESSION_AGENTS`). `hcmd ensure`, `hcmd tab spawn`, and `hcmd pane spawn` refuse a new AI agent at the cap with `SESSION_AGENT_LIMIT_REACHED`; close finished agents before launching more.
 - **Automatic workspace pre-trust**: `hcmd ensure`, `hcmd tab spawn`, and `hcmd pane spawn` automatically pre-trust the target directory in Claude, Codex, and Antigravity (`agy`) local configs before launching an AI agent (`--no-trust` to opt out).
 - **Context-size management**: Keep this Commander session strictly on coordination — reconciling open work with live Spaces, checking status, ensuring workspaces, sending briefs, harvesting reports via `hcmd-check` / `hcmd digest`, and rotating cleanly via `hcmd rotate` before context bloats.
 
