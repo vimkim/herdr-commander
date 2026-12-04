@@ -108,9 +108,9 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 | 계층 | 범위 | CLI 하위 명령 | 기본 상한 및 환경 변수 |
 | --- | --- | --- | --- |
 | Commander | 전체 워크스페이스 비동기 조율 | `hcmd` | 자신의 `HERDR_WORKSPACE_ID` 제외 |
-| Space Lead | `tabs[0]`, `panes[0]` | `hcmd tab` | `HCMD_MAX_SUB_TABS=8`, `HCMD_MAX_SPACE_AGENTS=4`, `HCMD_MAX_SESSION_AGENTS=10` |
-| Tab Lead | `tabs[1..8]`, `panes[0]` | `hcmd pane` | `HCMD_MAX_WORKER_PANES=3` (새 탭 생성 금지) |
-| Pane Worker | `panes[1..3]` | | 할당된 작업만 수행 (탭·패널 분할 차단) |
+| Space Lead | `tabs[0]`, `panes[0]` | `hcmd tab` | `HCMD_MAX_SUB_TABS=16`, `HCMD_MAX_SPACE_AGENTS=8`, `HCMD_MAX_SESSION_AGENTS=20` |
+| Tab Lead | `tabs[1..16]`, `panes[0]` | `hcmd pane` | `HCMD_MAX_WORKER_PANES=6` (새 탭 생성 금지) |
+| Pane Worker | `panes[1..6]` | | 할당된 작업만 수행 (탭·패널 분할 차단) |
 
 `--launcher shell`로 띄운 서브 탭과 분할 패널은 탭·패널 슬롯 상한 안에서는 AI 에이전트 동시 실행 제한을 받지 않습니다.
 

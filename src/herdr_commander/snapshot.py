@@ -168,6 +168,7 @@ def _build_pane_info(
     index: int,
     self_pane_id: str | None,
     path_exists: Callable[[str], bool],
+    size: tuple[int, int] | None = None,
 ) -> PaneInfo:
     fields = _extract_pane_fields(pane, agent, path_exists=path_exists)
     return PaneInfo(
@@ -176,8 +177,29 @@ def _build_pane_info(
         index=index,
         is_primary=(index == 0),
         is_self=(self_pane_id is not None and fields["pane_id"] == self_pane_id),
+        width=size[0] if size else None,
+        height=size[1] if size else None,
         **fields,
     )
+
+
+def _layout_pane_sizes(raw: dict[str, Any]) -> dict[str, tuple[int, int]]:
+    """Map pane IDs to (width, height) cells from Herdr layout rects, when present."""
+    sizes: dict[str, tuple[int, int]] = {}
+    layouts = raw.get("layouts")
+    for layout in layouts if isinstance(layouts, list) else []:
+        entries = layout.get("panes") if isinstance(layout, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            pid = entry.get("pane_id")
+            rect = entry.get("rect")
+            if not isinstance(pid, str) or not isinstance(rect, dict):
+                continue
+            width, height = rect.get("width"), rect.get("height")
+            if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+                sizes[pid] = (width, height)
+    return sizes
 
 
 def _pane_effective_status(pane: dict[str, Any], agent: dict[str, Any] | None) -> str:
@@ -728,6 +750,7 @@ def parse_workspace_tabs(
 ) -> list[WorkspaceTabInfo]:
     """Parse ordered tabs and panes belonging to a single Herdr workspace."""
     panes_by_id, panes_by_tab, agents_by_pane, layout_pane_order = _index_snapshot_entities(raw)
+    pane_sizes = _layout_pane_sizes(raw)
     ws_tabs = [tab for tab in raw.get("tabs", []) if tab.get("workspace_id") == workspace_id]
 
     result: list[WorkspaceTabInfo] = []
@@ -744,6 +767,7 @@ def parse_workspace_tabs(
                 index=pane_idx,
                 self_pane_id=self_pane_id,
                 path_exists=path_exists,
+                size=pane_sizes.get(str(pane["pane_id"])),
             )
             for pane_idx, pane in enumerate(raw_panes)
         )

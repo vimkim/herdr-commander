@@ -108,9 +108,9 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 | Tier | Scope | CLI subcommand | Default cap and env var |
 | --- | --- | --- | --- |
 | Commander | Cross-workspace async dispatch | `hcmd` | Excludes own `HERDR_WORKSPACE_ID` |
-| Space Lead | `tabs[0]`, `panes[0]` | `hcmd tab` | `HCMD_MAX_SUB_TABS=8`, `HCMD_MAX_SPACE_AGENTS=4`, `HCMD_MAX_SESSION_AGENTS=10` |
-| Tab Lead | `tabs[1..8]`, `panes[0]` | `hcmd pane` | `HCMD_MAX_WORKER_PANES=3` (no new tabs) |
-| Pane Worker | `panes[1..3]` | | Task execution only (tab and pane creation blocked) |
+| Space Lead | `tabs[0]`, `panes[0]` | `hcmd tab` | `HCMD_MAX_SUB_TABS=16`, `HCMD_MAX_SPACE_AGENTS=8`, `HCMD_MAX_SESSION_AGENTS=20` |
+| Tab Lead | `tabs[1..16]`, `panes[0]` | `hcmd pane` | `HCMD_MAX_WORKER_PANES=6` (no new tabs) |
+| Pane Worker | `panes[1..6]` | | Task execution only (tab and pane creation blocked) |
 
 Sub-tabs and worker panes launched with `--launcher shell` bypass the AI agent count caps while remaining inside the tab and pane slot limits.
 

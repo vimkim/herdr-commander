@@ -790,7 +790,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tab_spawn = tab_sub.add_parser(
         "spawn",
         parents=[common, tab_common],
-        help="Create a worker sub-tab inside the target Space (up to 8 sub-tabs)",
+        help="Create a worker sub-tab inside the target Space (up to 16 sub-tabs)",
     )
     p_tab_spawn.add_argument(
         "--label",
@@ -956,13 +956,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pane_spawn = pane_sub.add_parser(
         "spawn",
         parents=[common],
-        help="Split a worker pane inside the caller's tab (up to 3 worker panes / 2x2)",
+        help="Split a worker pane inside the caller's tab (up to 6 worker panes)",
     )
     p_pane_spawn.add_argument(
         "--direction",
         default="auto",
         choices=VALID_SPLIT_DIRECTIONS,
-        help="Split direction (default: auto for 2x2 layout)",
+        help="Split direction (default: auto; 2x2 grid, then split the largest pane)",
     )
     p_pane_spawn.add_argument("--cwd", help="Working directory (defaults to caller pane cwd)")
     p_pane_spawn.add_argument(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -9,7 +10,13 @@ from unittest.mock import patch
 
 from herdr_commander.cli import _dispatch, _resolve_cap, build_parser
 from herdr_commander.formatters import OutputMode
-from herdr_commander.models import CliError
+from herdr_commander.models import (
+    DEFAULT_MAX_SESSION_AGENTS,
+    DEFAULT_MAX_SPACE_AGENTS,
+    DEFAULT_MAX_SUB_TABS,
+    DEFAULT_MAX_WORKER_PANES,
+    CliError,
+)
 from herdr_commander.orchestrate import (
     choose_split_target,
     execute_pane_close,
@@ -338,6 +345,81 @@ class HierarchyOrchestrateTests(unittest.TestCase):
                 cwd="/tmp",
                 launcher_name="shell",
                 max_worker_panes=1,
+                dir_exists=lambda _p: True,
+            )
+        self.assertEqual(ctx.exception.code, "PANE_LIMIT_REACHED")
+
+    def test_default_caps_are_doubled(self) -> None:
+        self.assertEqual(DEFAULT_MAX_SESSION_AGENTS, 20)
+        self.assertEqual(DEFAULT_MAX_SPACE_AGENTS, 8)
+        self.assertEqual(DEFAULT_MAX_SUB_TABS, 16)
+        self.assertEqual(DEFAULT_MAX_WORKER_PANES, 6)
+
+    def test_pane_auto_layout_splits_largest_pane_beyond_2x2(self) -> None:
+        raw = load_fixture()
+        tabs = parse_workspace_tabs(raw, "w2", self_tab_id="w2:t4", self_pane_id="w2:p4")
+        base = tabs[0].panes[0]
+
+        def pane(pid: str, width: int | None, height: int | None):
+            return dataclasses.replace(base, pane_id=pid, width=width, height=height)
+
+        # 2x2 grid on a 184x56 tab: every quadrant is 92x28 -> wide, split the first right.
+        grid = [pane(f"w2:q{i}", 92, 28) for i in range(4)]
+        self.assertEqual(choose_split_target(grid, "auto"), ("w2:q0", "right"))
+        # After that split, the largest remaining quadrant is chosen.
+        grid_5 = [pane("w2:q0", 46, 28), pane("w2:q4", 46, 28), *grid[1:]]
+        self.assertEqual(choose_split_target(grid_5, "auto"), ("w2:q1", "right"))
+        # A tall pane is split down.
+        tall = [pane("w2:a", 40, 56), pane("w2:b", 60, 50), *grid[2:]]
+        self.assertEqual(choose_split_target(tall, "auto"), ("w2:b", "down"))
+        # Without full geometry, fall back to splitting panes[0] down.
+        partial = [pane("w2:x", None, None), *grid[1:]]
+        self.assertEqual(choose_split_target(partial, "auto"), ("w2:x", "down"))
+
+    def test_layout_rect_parsed_into_pane_size(self) -> None:
+        raw = load_fixture()
+        raw["layouts"][0]["panes"] = [
+            {"pane_id": "w2:p4", "rect": {"x": 0, "y": 0, "width": 92, "height": 56}},
+            {"pane_id": "w2:p5", "rect": {"x": 92, "y": 0, "width": 92, "height": 56}},
+        ]
+        tabs = parse_workspace_tabs(raw, "w2", self_tab_id="w2:t4", self_pane_id="w2:p4")
+        self.assertEqual([(p.width, p.height) for p in tabs[0].panes], [(92, 56), (92, 56)])
+        # Legacy string layout entries leave sizes unset.
+        legacy = parse_workspace_tabs(load_fixture(), "w2", self_tab_id="w2:t4")
+        self.assertEqual([(p.width, p.height) for p in legacy[0].panes], [(None, None)] * 2)
+
+    def test_pane_spawn_default_cap_allows_six_workers(self) -> None:
+        raw = load_fixture()
+        tabs = parse_workspace_tabs(raw, "w2", self_tab_id="w2:t4", self_pane_id="w2:p4")
+        tab_lead = resolve_caller_context(
+            raw,
+            {
+                "HERDR_WORKSPACE_ID": "w2",
+                "HERDR_TAB_ID": "w2:t4",
+                "HERDR_PANE_ID": "w2:p4",
+                "HERDR_TAB_ROLE": "worker",
+            },
+        )
+        base = tabs[0].panes[0]
+
+        def with_workers(n: int):
+            panes = (base, *(dataclasses.replace(base, pane_id=f"w2:w{i}") for i in range(n)))
+            return [dataclasses.replace(tabs[0], panes=panes), *tabs[1:]]
+
+        plan = plan_pane_spawn(
+            caller=tab_lead,
+            tabs=with_workers(5),
+            cwd="/tmp",
+            launcher_name="shell",
+            dir_exists=lambda _p: True,
+        )
+        self.assertEqual(plan.max_worker_panes, 6)
+        with self.assertRaises(CliError) as ctx:
+            plan_pane_spawn(
+                caller=tab_lead,
+                tabs=with_workers(6),
+                cwd="/tmp",
+                launcher_name="shell",
                 dir_exists=lambda _p: True,
             )
         self.assertEqual(ctx.exception.code, "PANE_LIMIT_REACHED")

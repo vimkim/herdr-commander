@@ -1025,7 +1025,7 @@ def build_commander_kickoff_envelope(
             "summaries self-contained and decision-first for both the user and `hcmd digest`."
         ),
         (
-            "Delegation: Use `hcmd tab` (max 8 sub-tabs) for heavy/parallel work, keep "
+            "Delegation: Use `hcmd tab` (max 16 sub-tabs) for heavy/parallel work, keep "
             "same-worktree writes single-writer, close created sub-tabs when done, and never "
             "close `tabs[0]`."
         ),
@@ -2554,7 +2554,13 @@ def execute_tab_close(
 
 
 def choose_split_target(panes: Sequence[PaneInfo], direction: str) -> tuple[str, str]:
-    """Select (target_pane_id, direction) for up to a 2x2 worker pane layout."""
+    """Select (target_pane_id, direction) for the auto worker pane layout.
+
+    The first three splits build a 2x2 grid. Once the tab has four or more panes, split the
+    largest pane by Herdr layout geometry (right when it is visually wider than tall, since a
+    terminal cell is about twice as tall as wide), so extra workers spread evenly instead of
+    shrinking one column. Without geometry, fall back to splitting ``panes[0]`` down.
+    """
     if not panes:
         raise CliError(
             "NO_PRIMARY_PANE",
@@ -2567,6 +2573,13 @@ def choose_split_target(panes: Sequence[PaneInfo], direction: str) -> tuple[str,
         return panes[0].pane_id, "right"
     if len(panes) == 2:
         return panes[1].pane_id, "down"
+    if len(panes) >= 4:
+        sized = [p for p in panes if p.width and p.height]
+        if len(sized) == len(panes):
+            # max() keeps the first (layout-order) pane on ties.
+            target = max(sized, key=lambda p: (p.width or 0) * (p.height or 0))
+            wide = (target.width or 0) >= 2 * (target.height or 0)
+            return target.pane_id, "right" if wide else "down"
     return panes[0].pane_id, "down"
 
 

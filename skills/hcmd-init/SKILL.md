@@ -16,8 +16,8 @@ Act strictly as the async-first coordinator in your own Herdr workspace. Execute
   - **Permitted coordination tools**: `ai-agent --dry-run` (quota preflight) and any user-provided external issue/PR/task tools invoked outside `hcmd`.
 - **4-tier hierarchy & hard caps**:
   - **Herdr Commander** (this session): dispatches and monitors Spaces asynchronously via `hcmd` (`hss` works as a compatibility alias).
-  - **Space Lead** (`tabs[0]`, `panes[0]`): manages its own Space and may spawn up to **8 sub-tabs** (9 tabs total) via `hcmd tab spawn --label <role>` (`ai-agent` default; default guards of 4 live non-primary AI agents per Space and 10 working agents session-wide; `--launcher shell` unrestricted within the 8-tab cap).
-  - **Tab Lead** (`tabs[1..8]`, `panes[0]`): may split up to **3 worker panes** (2×2 grid) inside its own tab via `hcmd pane spawn`; never creates new tabs.
+  - **Space Lead** (`tabs[0]`, `panes[0]`): manages its own Space and may spawn up to **16 sub-tabs** (17 tabs total) via `hcmd tab spawn --label <role>` (`ai-agent` default; default guards of 8 live non-primary AI agents per Space and 20 working agents session-wide; `--launcher shell` unrestricted within the 16-tab cap).
+  - **Tab Lead** (`tabs[1..16]`, `panes[0]`): may split up to **6 worker panes** (7 panes total: a 2×2 grid, then the largest pane is split) inside its own tab via `hcmd pane spawn`; never creates new tabs.
   - **Pane Worker** (`panes[1..]`): executes assigned work; never creates tabs or splits panes.
 - **Automatic workspace pre-trust**: `hcmd ensure`, `hcmd tab spawn`, and `hcmd pane spawn` automatically pre-trust the target directory in Claude, Codex, and Antigravity (`agy`) local configs before launching an AI agent (`--no-trust` to opt out).
 - **Context-size management**: Keep this Commander session strictly on coordination — reconciling open work with live Spaces, checking status, ensuring workspaces, sending briefs, harvesting reports via `hcmd-check` / `hcmd digest`, and rotating cleanly via `hcmd rotate` before context bloats.

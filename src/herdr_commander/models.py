@@ -28,10 +28,10 @@ VALID_SORT_MODES = ("attention", "number")
 VALID_WAIT_STATES = frozenset(ATTENTION_ORDER.keys()) | {"busy_bg"}
 DEFAULT_WAIT_STATES = ("blocked", "done")
 
-DEFAULT_MAX_SUB_TABS = 8
-DEFAULT_MAX_WORKER_PANES = 3
-DEFAULT_MAX_SPACE_AGENTS = 4
-DEFAULT_MAX_SESSION_AGENTS = 10
+DEFAULT_MAX_SUB_TABS = 16
+DEFAULT_MAX_WORKER_PANES = 6
+DEFAULT_MAX_SPACE_AGENTS = 8
+DEFAULT_MAX_SESSION_AGENTS = 20
 
 DEFAULT_MAX_PEEK_CHARS = 1500
 DEFAULT_ROTATE_CTX = 20
@@ -721,6 +721,8 @@ class PaneInfo:
     interactive_ready: bool
     session_id: str | None
     revision: int
+    width: int | None = None
+    height: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
