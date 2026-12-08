@@ -97,7 +97,16 @@ def compute_space_binding_key(
 
 
 def binding_key_for_space(space: SpaceSnapshot) -> str:
-    """Compute natural binding key for a live parsed `SpaceSnapshot`."""
+    """Compute natural binding key for a live parsed `SpaceSnapshot`.
+
+    An implementation Space `<TICKET>-pr-<N>` and a fallback or legacy review
+    Space `<TICKET>-pr-<N>-review` both yield `pr:<N>`. Under the normal
+    `review-pr-<N>` sub-tab layout only one such Space exists. When both are
+    live, binding reconciliation gives the second Space `pr:<N>#ws:<id>`, and
+    rows owned by another live workspace are not reused, so state stays per
+    Space. `-review` Spaces keep the PR hint on purpose: the decider uses it
+    for PR status.
+    """
     cwd = space.primary_pane.cwd if space.primary_pane else None
     pr_num = extract_pr_hint(space.label, cwd)
     return compute_space_binding_key(

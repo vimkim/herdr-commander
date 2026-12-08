@@ -114,6 +114,28 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 
 The only default cap is `HCMD_MAX_SESSION_AGENTS=50`: at most 50 live AI agent panes (any status, Space Leads included) across the whole Herdr session. `hcmd ensure`, `hcmd tab spawn`, and `hcmd pane spawn` refuse to launch a new AI agent at the cap; reusing a running agent and `--launcher shell` are never refused. Sub-tab, per-Space agent, and worker pane caps are off by default and can be turned on with their `--max-*` flag or `HCMD_MAX_*` env var.
 
+### Sub-tab commands (`hcmd tab`)
+
+A Space Lead manages worker sub-tabs inside its own Space with `hcmd tab`:
+
+```bash
+hcmd tab list --verify-busy
+hcmd tab spawn --label test --launcher ai-agent --prompt "Run the unit tests."
+hcmd tab peek test --lines 60
+hcmd tab send test --prompt "Also run the lint check."
+hcmd tab wait --target test --timeout 600
+hcmd tab close test
+```
+
+Every subcommand (`list`, `spawn`, `peek`, `send`, `wait`, `close`) accepts `--workspace <ID|LABEL>` to act on another Space's tabs. A Space Lead, the Commander, or an external orchestrator running outside Herdr can pass it; a Tab Lead or worker gets `NOT_SPACE_LEAD`. External orchestrators such as `cubrid-pr-flow` use it to run a `review-pr-<N>` sub-tab inside an existing ticket Space.
+
+Two guards protect Tab 1, the Space Lead's primary tab:
+
+| Error code | When | Fix |
+| --- | --- | --- |
+| `CANNOT_TARGET_PRIMARY_TAB` | `hcmd tab send --workspace <ws>` resolves to Tab 1 | Target a non-primary sub-tab, or use `hcmd send <ws>` to reach the Space Lead |
+| `CANNOT_CLOSE_PRIMARY_TAB` | `hcmd tab close` resolves to Tab 1, with or without `--workspace` | Pass a worker sub-tab ID or label |
+
 ### Exit codes
 
 | Exit code | Meaning |

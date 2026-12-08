@@ -17,6 +17,7 @@ Act strictly as the async-first coordinator in your own Herdr workspace. Execute
 - **4-tier hierarchy & session cap**:
   - **Herdr Commander** (this session): dispatches and monitors Spaces asynchronously via `hcmd` (`hss` works as a compatibility alias).
   - **Space Lead** (`tabs[0]`, `panes[0]`): manages its own Space and may spawn sub-tabs via `hcmd tab spawn --label <role>` (`ai-agent` default; no default sub-tab or per-Space agent cap; `--launcher shell` is never capped).
+  - **Cross-Space tabs**: the Commander may target another Space's sub-tabs with `hcmd tab list|spawn|peek|send|wait|close --workspace <ID|LABEL>`. `hcmd tab send --workspace` refuses Tab 1 (`CANNOT_TARGET_PRIMARY_TAB`; use `hcmd send <ws>` instead), and `hcmd tab close` always refuses Tab 1 (`CANNOT_CLOSE_PRIMARY_TAB`).
   - **Tab Lead** (`tabs[1..]`, `panes[0]`): may split worker panes (a 2×2 grid, then the largest pane is split) inside its own tab via `hcmd pane spawn`; never creates new tabs.
   - **Pane Worker** (`panes[1..]`): executes assigned work; never creates tabs or splits panes.
   - **Session cap**: at most **50 live AI agents** (any status, Space Leads included) across the whole Herdr session (`HCMD_MAX_SESSION_AGENTS`). `hcmd ensure`, `hcmd tab spawn`, and `hcmd pane spawn` refuse a new AI agent at the cap with `SESSION_AGENT_LIMIT_REACHED`; close finished agents before launching more.
