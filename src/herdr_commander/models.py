@@ -66,6 +66,8 @@ VALID_DECISION_CATEGORIES = frozenset({"decision", "approval", "blocked", "escal
 VALID_SPLIT_DIRECTIONS = ("auto", "right", "down")
 VALID_ON_EXISTING_POLICIES = ("reuse", "fail", "new")
 VALID_EFFORT_LEVELS = ("low", "medium", "high")
+# Numbered Claude account-slot launchers (`ai0`..`ai9`), each pinned to one slot.
+AI_SLOT_LAUNCHERS: tuple[str, ...] = tuple(f"ai{n}" for n in range(10))
 VALID_WAKE_POLICIES = ("all", "urgent-only")
 VALID_HOOK_FORMATS = ("claude", "codex", "agy", "text")
 VALID_WHOAMI_ROLES = (

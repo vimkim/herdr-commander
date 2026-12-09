@@ -87,6 +87,18 @@ class ConfigAndLauncherTests(unittest.TestCase):
         self.assertIsNone(model_fb)
         self.assertEqual(src_fb, "auto")
 
+    def test_rotate_launcher_accepts_ai_slots(self) -> None:
+        for name in (f"ai{n}" for n in range(10)):
+            cfg = parse_commander_config_text(
+                f'[llm]\nrotate_launcher = "{name}"\n', config_path="/tmp/config.toml"
+            )
+            self.assertEqual(cfg.rotate_launcher, name)
+        with self.assertRaises(CliError) as ctx:
+            parse_commander_config_text(
+                '[llm]\nrotate_launcher = "ai10"\n', config_path="/tmp/config.toml"
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_CONFIG")
+
     def test_resolve_config_path_honors_hcmd_config_path(self) -> None:
         env = {"HCMD_CONFIG_PATH": "/tmp/custom-hcmd/my.toml", "XDG_CONFIG_HOME": "/tmp/ignored"}
         self.assertEqual(resolve_config_path(env), Path("/tmp/custom-hcmd/my.toml"))

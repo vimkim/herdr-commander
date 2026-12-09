@@ -1002,6 +1002,120 @@ class AiAgentClientTests(unittest.TestCase):
         self.assertEqual(data["agent_kind"], "claude")
 
 
+class AiSlotLauncherTests(unittest.TestCase):
+    SLOTS = tuple(f"ai{n}" for n in range(10))
+
+    def _space_lead(self) -> tuple:
+        raw = load_fixture()
+        caller = resolve_caller_context(
+            raw,
+            {"HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1"},
+        )
+        tabs = parse_workspace_tabs(raw, "w1", self_tab_id="w1:t1", self_pane_id="w1:p1")
+        return caller, tabs
+
+    def test_slot_specs_mirror_ai_best(self) -> None:
+        best = LAUNCHERS["ai-best"]
+        for name in self.SLOTS:
+            spec = LAUNCHERS[name]
+            self.assertEqual(spec.name, name)
+            self.assertEqual(spec.command, name)
+            self.assertEqual(spec.mode, best.mode)
+            self.assertEqual(spec.expected_agents, ("claude",))
+            self.assertTrue(spec.forward_claude_env)
+            self.assertEqual(spec.forward_env, ())
+            self.assertFalse(spec.selects_backend)
+        self.assertNotIn("ai10", LAUNCHERS)
+
+    def test_build_pane_run_command_for_ai3(self) -> None:
+        self.assertEqual(build_pane_run_command(LAUNCHERS["ai3"], {}), "ai3")
+        cmd = build_pane_run_command(
+            LAUNCHERS["ai3"],
+            {"CLAUDE_CONFIG_DIR": "/tmp/claude cfg", "AI_AGENT_BACKEND": "ay"},
+            model="opus",
+            effort="high",
+        )
+        self.assertIn("CLAUDE_CONFIG_DIR='/tmp/claude cfg'", cmd)
+        self.assertNotIn("AI_AGENT_BACKEND", cmd)
+        self.assertTrue(cmd.startswith("CLAUDE_CONFIG_DIR="))
+        self.assertIn(" ai3 ", cmd)
+        self.assertIn("opus", cmd)
+        self.assertIn("high", cmd)
+
+    def test_plan_ensure_launches_every_slot(self) -> None:
+        spaces = parse_snapshot(load_fixture(), self_workspace_id="w4", path_exists=lambda _p: True)
+        for name in self.SLOTS:
+            plan = plan_ensure(spaces, label="new-feature", cwd=None, launcher_name=name)
+            self.assertEqual(plan.launcher, name)
+            self.assertEqual(plan.workspace_action, "create_cwd")
+            self.assertEqual(plan.agent_action, "launch")
+        # A slot launcher reuses a running Claude pane and refuses an agy-occupied one.
+        reuse = plan_ensure(spaces, label="worker-docs", cwd=None, launcher_name="ai3")
+        self.assertEqual(reuse.agent_action, "reuse")
+        with self.assertRaises(CliError) as ctx:
+            plan_ensure(spaces, label="api-server", cwd=None, launcher_name="ai3")
+        self.assertEqual(ctx.exception.code, "OCCUPIED_BY_OTHER_AGENT")
+
+    def test_plan_tab_pane_and_rotate_accept_ai3(self) -> None:
+        caller, tabs = self._space_lead()
+        tab_plan = plan_tab_spawn(
+            caller=caller,
+            tabs=tabs,
+            label="slot-worker",
+            cwd="/tmp/repo",
+            launcher_name="ai3",
+            dir_exists=lambda _p: True,
+        )
+        self.assertEqual(tab_plan.launcher, "ai3")
+        pane_plan = plan_pane_spawn(
+            caller=caller,
+            tabs=tabs,
+            cwd="/tmp/repo",
+            launcher_name="ai3",
+            dir_exists=lambda _p: True,
+        )
+        self.assertEqual(pane_plan.launcher, "ai3")
+        rot_plan = plan_rotate(caller=caller, tabs=tabs, launcher_name="ai3")
+        self.assertEqual(rot_plan.launcher, "ai3")
+        inherited = plan_rotate(caller=caller, tabs=tabs, prev_handoff={"launcher": "ai7"})
+        self.assertEqual(inherited.launcher, "ai7")
+
+    def test_cli_parses_ai_slot_launchers(self) -> None:
+        parser = build_parser()
+        for name in self.SLOTS:
+            argvs = (
+                ["ensure", "--label", "slot-task", "--launcher", name],
+                ["tab", "spawn", "--label", "slot-task", "--launcher", name],
+                ["pane", "spawn", "--launcher", name],
+                ["rotate", "--launcher", name],
+            )
+            for argv in argvs:
+                self.assertEqual(parser.parse_args(argv).launcher, name, argv)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            parser.parse_args(["ensure", "--label", "slot-task", "--launcher", "ai10"])
+
+    def test_cli_ensure_ai3_dry_run_json(self) -> None:
+        ns = build_parser().parse_args(
+            [
+                "ensure",
+                "--label",
+                "ai3-dryrun",
+                "--launcher",
+                "ai3",
+                "--on-existing",
+                "new",
+                "--dry-run",
+                "--json",
+            ]
+        )
+        mode = OutputMode(fmt="json", color=False, is_tty_stdout=False, is_tty_stderr=False)
+        raw_out = _dispatch(ns, FakeClient([load_fixture()]), {}, "w4", mode)
+        payload = json.loads(raw_out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["data"]["launcher"], "ai3")
+        self.assertEqual(payload["data"]["agent_action"], "launch")
+
+
 class DigestAndTrustOrchestrateTests(unittest.TestCase):
     def test_execute_digest_filters_attention_and_peeks_blocked_subtabs(self) -> None:
         raw = load_fixture()

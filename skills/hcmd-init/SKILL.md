@@ -76,7 +76,7 @@ PR review Space labels:
 Launcher meanings:
 
 - `ai-agent` is the `ensure` default. It picks `ay` (Herdr agent `agy`) or `ai-round` (Herdr agent `claude`) by remaining quota at launch time. It never selects Codex. `ensure` runs `ai-agent --dry-run --json` first, so `--dry-run` reports the predicted agent kind and an exhausted quota fails before any workspace is created.
-- `ay` forces Antigravity CLI. `ai-round` forces Claude round-robin across numbered slots. `ai-best` forces the strongest Claude setup.
+- `ay` forces Antigravity CLI. `ai-round` forces Claude round-robin across numbered slots. `ai-best` forces the strongest Claude setup. `ai0`..`ai9` pin Claude to one numbered account slot (e.g. `--launcher ai3`).
 - Pass `--model <slug>` and/or `--effort <low|medium|high>` on `ensure`, `tab spawn`, or `pane spawn` to tier routine workers (e.g. repro/test/sync) onto lighter models, and use `--launcher shell` for pure build/test/log-tail sub-tabs without spawning an AI agent.
 
 Do not choose `codex` or `claude` unless the user asks for it.

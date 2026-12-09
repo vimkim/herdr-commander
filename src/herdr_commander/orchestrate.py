@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .models import (
+    AI_SLOT_LAUNCHERS,
     AUTO_DISPATCH_ACTIONS,
     AUTO_MAX_FIELD_CHARS,
     DEFAULT_AUTO_MAX_CONSECUTIVE,
@@ -288,6 +289,16 @@ LAUNCHERS: dict[str, LauncherSpec] = {
         command="ai-best",
         forward_claude_env=True,
     ),
+    **{
+        name: LauncherSpec(
+            name=name,
+            expected_agents=("claude",),
+            mode="pane_run",
+            command=name,
+            forward_claude_env=True,
+        )
+        for name in AI_SLOT_LAUNCHERS
+    },
     "ai-agent": LauncherSpec(
         name="ai-agent",
         expected_agents=("agy", "claude"),

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import (
+    AI_SLOT_LAUNCHERS,
     EXIT_CONFIG,
     EXIT_USAGE,
     LEGACY_AY_DEFAULT_MODEL,
@@ -22,7 +23,16 @@ DEFAULT_ROTATE_LAUNCHER = "claude"
 DEFAULT_DECIDER_TIMEOUT_SECONDS = 120
 AUTO_DECIDER_CANDIDATES: tuple[str, ...] = ("claude", "codex", "agy", "ay")
 VALID_LLM_PROTOCOLS = ("claude_print", "codex_exec", "ay_print", "argv_json")
-VALID_ROTATE_LAUNCHERS = ("claude", "codex", "agy", "ai-agent", "ai-round", "ai-best", "ay")
+VALID_ROTATE_LAUNCHERS = (
+    "claude",
+    "codex",
+    "agy",
+    "ai-agent",
+    "ai-round",
+    "ai-best",
+    *AI_SLOT_LAUNCHERS,
+    "ay",
+)
 
 
 @dataclass(frozen=True)
