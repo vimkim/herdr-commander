@@ -12,6 +12,7 @@ EXPECTED_SKILLS = (
     "herdr-commander",
     "hcmd-init",
     "hcmd-check",
+    "hcmd-role",
     "hcmd-auto-on",
     "hcmd-auto-off",
     "hcmd-auto-status",
@@ -48,6 +49,7 @@ class SkillPackagingTests(unittest.TestCase):
         for skill_name in (
             "hcmd-init",
             "hcmd-check",
+            "hcmd-role",
             "hcmd-auto-on",
             "hcmd-auto-off",
             "hcmd-auto-status",
@@ -185,6 +187,29 @@ class SkillPackagingTests(unittest.TestCase):
         self.assertIn("HCMD_DECIDER_POLICY_FILE", auto_on_text)
         self.assertIn("decider-policy.md", auto_on_text)
         self.assertIn("--policy-file", auto_on_text)
+
+    def test_hcmd_role_is_user_only_and_covers_all_roles(self) -> None:
+        role_text = (SKILL_ROOT / "hcmd-role" / "SKILL.md").read_text(encoding="utf-8")
+        meta, body = _split_frontmatter(role_text)
+        self.assertEqual(meta.get("disable-model-invocation"), "true")
+
+        openai_yaml = SKILL_ROOT / "hcmd-role" / "agents" / "openai.yaml"
+        self.assertTrue(openai_yaml.is_file())
+        self.assertIn("allow_implicit_invocation: false", openai_yaml.read_text(encoding="utf-8"))
+
+        for marker in (
+            "hcmd whoami --json",
+            "commander",
+            "commander_tab",
+            "space_lead",
+            "tab_lead",
+            "pane_worker",
+            "hcmd tab spawn",
+            "hcmd pane spawn",
+            "NO_ELIGIBLE_BACKEND",
+            "Status / Summary / Evidence / Decision / Next",
+        ):
+            self.assertIn(marker, body)
 
 
 if __name__ == "__main__":

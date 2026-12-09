@@ -11,7 +11,7 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 - `src/herdr_commander/orchestrate.py`: Pure planning and execution for `ensure`, `send`, `wait`, `tab`, `pane`, and `rotate`.
 - `src/herdr_commander/formatters.py`: Output mode detection and `human`, `plain`, and `json` renderers.
 - `src/herdr_commander/cli.py`: CLI entry point; only module permitted to write to stdout/stderr or exit.
-- `skills/`: Commander skills (`hcmd-init`, `hcmd-check`, `hcmd-auto-on`, `hcmd-auto-off`, `hcmd-auto-status`, `hcmd-auto-serve`, and user-only guide skill `herdr-commander`) installed by `just install-skills`.
+- `skills/`: Commander skills (`hcmd-init`, `hcmd-check`, `hcmd-role`, `hcmd-auto-on`, `hcmd-auto-off`, `hcmd-auto-status`, `hcmd-auto-serve`, and user-only guide skill `herdr-commander`) installed by `just install-skills`.
 
 ## Rules
 

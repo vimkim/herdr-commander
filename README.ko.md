@@ -144,6 +144,7 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Commander 스킬 안내 전용 가이드 |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | 비동기 워크스페이스 초기화, 중복 검사, `--handoff` 인계 스킬 |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | 변경분만 수거해 한국어 브리핑을 만드는 수동 점검 스킬 |
+| [`skills/hcmd-role/SKILL.md`](./skills/hcmd-role/SKILL.md) | `hcmd whoami`로 현재 Herdr 역할을 검증하고 `hcmd tab`/`hcmd pane` 플레이북을 재강조하는 수동 스킬 |
 | [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 켜기 스킬 |
 | [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 끄기 (`hcmd auto down` / `off`, `--watch-only` 선택 가능) 스킬 |
 | [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | `hcmd-auto` 데몬 상태, 설정된 런처, 최근 실행 시각, 미해결 결정을 읽는 전용 스킬 |

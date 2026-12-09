@@ -1,6 +1,6 @@
 ---
 name: herdr-commander
-description: Quick reference for Herdr Commander skills (hcmd-init, hcmd-check, hcmd-auto-on, hcmd-auto-off, hcmd-auto-status, hcmd-auto-serve). Type /herdr-commander to see when to use each skill.
+description: Quick reference for Herdr Commander skills (hcmd-init, hcmd-check, hcmd-role, hcmd-auto-on, hcmd-auto-off, hcmd-auto-status, hcmd-auto-serve). Type /herdr-commander to see when to use each skill.
 disable-model-invocation: true
 ---
 
@@ -15,6 +15,7 @@ When invoked, explain which skill to use and let the user invoke it directly. Re
 | --- | --- | --- |
 | `/hcmd-init` | Starting a Commander session, dispatching new tasks to Herdr Spaces, or resuming after `hcmd rotate` (`--handoff`) | Reconciles live Spaces, checks for duplicate Spaces (`hcmd find` / `--on-existing fail`), launches & briefs Tab 1 (`hcmd ensure` + `hcmd send --kickoff`), and returns control immediately without waiting. |
 | `/hcmd-check` | On-demand progress check-in or harvesting finished/blocked work | Pulls only changes since the last cursor (`hcmd digest --since-last --compact`), drill-downs with `hcmd peek`, and outputs a short decision-first Korean brief. |
+| `/hcmd-role` | Reinforcing live Herdr role boundaries (`space_lead`, `tab_lead`, `commander_tab`, `pane_worker`) in manually opened Spaces/Tabs or mid-session | Verifies live topology with `hcmd whoami --json`, warns if an expected role conflicts, and loads the role's `hcmd tab`/`hcmd pane` playbook and reporting rules. |
 | `/hcmd-auto-on` | Turning ON persistent autonomous monitoring ("자동 모드 켜줘", "지켜봐줘") | Enables `auto_decide_enabled=1` and starts `herdr-commander-auto.service` via `hcmd auto on --json` using registered script-mode launchers in `~/.config/herdr-commander/config.toml`, returning control immediately (0 ongoing Commander tokens). Stays ON across sessions until `hcmd auto down` (`/hcmd-auto-off`). |
 | `/hcmd-auto-off` | Turning OFF persistent autonomous monitoring ("자동 모드 꺼줘") | Disables auto-decide and stops `herdr-commander-auto.service` via `hcmd auto down --json` (alias `off`, or `--watch-only` to keep 0-token reporting), preserving open sticky decisions. |
 | `/hcmd-auto-status` | Checking live `hcmd-auto` state ("자동 모드 상태 알려줘") | Read-only inspection via `hcmd auto status --tail 5 --json` showing Auto-decide ON/OFF, active `decider_launcher`, daemon running/PID, last tick times, paused/tripped Spaces, and open sticky decisions. |

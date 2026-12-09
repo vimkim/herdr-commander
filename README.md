@@ -166,6 +166,7 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, and `formatters.py
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Explanation-only guide for Commander skills |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | Async workspace bootstrap, pre-launch dedup, and `--handoff` resume skill |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | On-demand delta harvest and Korean brief skill |
+| [`skills/hcmd-role/SKILL.md`](./skills/hcmd-role/SKILL.md) | User-only Herdr role verification (`hcmd whoami`) and `hcmd tab`/`hcmd pane` playbook skill |
 | [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | Turn ON persistent `hcmd-auto` background daemon |
 | [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | Turn OFF persistent `hcmd-auto` daemon (`hcmd auto down` / `off`, `--watch-only` optional) |
 | [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | Read-only status brief for `hcmd-auto` daemon, configured launcher, ticks, and open decisions |
