@@ -15,6 +15,7 @@ from .models import (
     EXIT_USAGE,
     CallerContext,
     CliError,
+    CommanderRecord,
     FindQuery,
     FindResult,
     PaneInfo,
@@ -22,6 +23,7 @@ from .models import (
     SpaceSnapshot,
     SubTabRollup,
     TabSummary,
+    WhoamiResult,
     WorkspaceMatch,
     WorkspaceTabInfo,
 )
@@ -911,6 +913,181 @@ def resolve_tab_workspace_context(
         ),
         True,
     )
+
+
+def is_commander_record_live(
+    raw: dict[str, Any] | None,
+    record: CommanderRecord | None,
+    *,
+    socket_path: str | None = None,
+) -> bool:
+    """Return True when `record` refers to a live workspace and pane on the active socket."""
+    if raw is None or record is None:
+        return False
+    if not record.workspace_id or not record.pane_id:
+        return False
+    if socket_path and record.socket_path and socket_path != record.socket_path:
+        return False
+    workspaces = raw.get("workspaces")
+    panes = raw.get("panes")
+    if not isinstance(workspaces, list) or not isinstance(panes, list):
+        return False
+    ws_live = any(
+        isinstance(ws, Mapping) and str(ws.get("workspace_id") or "") == record.workspace_id
+        for ws in workspaces
+    )
+    if not ws_live:
+        return False
+    return any(
+        isinstance(p, Mapping)
+        and str(p.get("pane_id") or "") == record.pane_id
+        and str(p.get("workspace_id") or "") == record.workspace_id
+        for p in panes
+    )
+
+
+def whoami_rules_summary(role: str) -> str:
+    """Return concise single-line behavioral rules for a resolved Herdr identity role."""
+    rules = {
+        "commander": (
+            "Act strictly as the async orchestrator. Never read/edit repo files or run non-hcmd "
+            "investigation commands yourself. Route ongoing/repo work to a Herdr Space "
+            "(hcmd ensure) and one-off Q&A/lookups to a sub-tab in this Space (hcmd tab spawn). "
+            "Only handle hcmd coordination commands and pure in-context meta discussion directly."
+        ),
+        "commander_tab": (
+            "You are a delegated execution/Q&A tab inside the Commander Space, NOT the Commander. "
+            "Execute or answer directly, never spawn Spaces or new tabs, persist decisive evidence "
+            "to files, and end your final/blocked response with "
+            "Status / Summary / Evidence / Decision / Next."
+        ),
+        "space_lead": (
+            "You are the Space Lead (tabs[0], panes[0]) for this Space. You may spawn and manage "
+            "sub-tabs inside this Space via hcmd tab (single writer per worktree; close finished "
+            "sub-tabs; never close tabs[0]). Persist decisive evidence to files and report "
+            "concisely in Tab 1."
+        ),
+        "tab_lead": (
+            "You are a Tab Lead (tabs[1..], panes[0]) in this Space. You may split worker panes "
+            "inside this tab via hcmd pane, but never create new Spaces or tabs. Persist decisive "
+            "evidence to files and report back clearly."
+        ),
+        "pane_worker": (
+            "You are a Pane Worker (panes[1..]). Execute your assigned task only; never create "
+            "Spaces, tabs, or split panes. Persist decisive evidence to files."
+        ),
+        "outside_herdr": "",
+    }
+    return rules.get(role, "")
+
+
+def resolve_whoami(
+    raw: dict[str, Any] | None,
+    env: Mapping[str, str],
+    *,
+    commander_record: CommanderRecord | None = None,
+    socket_path: str | None = None,
+    path_exists: Callable[[str], bool] = os.path.exists,
+) -> WhoamiResult:
+    """Resolve full live Herdr identity and role for `hcmd whoami` and `SessionStart` hooks."""
+    live = is_commander_record_live(raw, commander_record, socket_path=socket_path)
+    active_cmd = commander_record if live else None
+
+    ws_id = env.get("HERDR_WORKSPACE_ID", "").strip()
+    tab_id = env.get("HERDR_TAB_ID", "").strip()
+    pane_id = env.get("HERDR_PANE_ID", "").strip()
+    if env.get("HERDR_ENV") != "1" or raw is None or not (ws_id and tab_id and pane_id):
+        return WhoamiResult(
+            in_herdr=False,
+            role="outside_herdr",
+            active_commander=active_cmd,
+            commander_live=live,
+        )
+
+    caller = resolve_caller_context(raw, env, path_exists=path_exists)
+    tabs = parse_workspace_tabs(
+        raw,
+        caller.workspace_id,
+        self_tab_id=caller.tab_id,
+        self_pane_id=caller.pane_id,
+        path_exists=path_exists,
+    )
+    tab = next((t for t in tabs if t.tab_id == caller.tab_id), None)
+    pane = next((p for p in tab.panes if p.pane_id == caller.pane_id), None) if tab else None
+
+    ws_label: str | None = None
+    for ws in raw.get("workspaces") or ():
+        if isinstance(ws, Mapping) and str(ws.get("workspace_id") or "") == caller.workspace_id:
+            ws_label = str(ws.get("label") or "").strip() or None
+            break
+
+    tab_label = (tab.base_label or tab.label).strip() or None if tab else None
+    is_cmd_pane = bool(live and active_cmd and caller.pane_id == active_cmd.pane_id)
+    is_cmd_ws = bool(live and active_cmd and caller.workspace_id == active_cmd.workspace_id)
+
+    if is_cmd_pane:
+        role = "commander"
+    elif is_cmd_ws and caller.role == "tab_lead":
+        role = "commander_tab"
+    else:
+        role = caller.role
+
+    return WhoamiResult(
+        in_herdr=True,
+        role=role,
+        workspace_id=caller.workspace_id,
+        workspace_label=ws_label,
+        tab_id=caller.tab_id,
+        tab_label=tab_label,
+        tab_index=caller.tab_index,
+        pane_id=caller.pane_id,
+        pane_index=caller.pane_index,
+        cwd=pane.cwd if pane and pane.cwd else None,
+        agent_kind=pane.agent_kind if pane else None,
+        agent_name=pane.agent_name if pane else None,
+        active_commander=active_cmd,
+        commander_live=live,
+        is_commander_workspace=is_cmd_ws,
+        is_commander_pane=is_cmd_pane,
+        rules_summary=whoami_rules_summary(role),
+    )
+
+
+def require_space_lead_or_external(
+    raw: dict[str, Any],
+    env: Mapping[str, str],
+    *,
+    command_name: str,
+    path_exists: Callable[[str], bool] = os.path.exists,
+) -> None:
+    """Reject `tab_lead`, `commander_tab`, and `pane_worker` from Space-level dispatch."""
+    tab_role_env = env.get("HERDR_TAB_ROLE", "").strip().lower()
+    pane_role_env = env.get("HERDR_PANE_ROLE", "").strip().lower()
+    if tab_role_env == "worker" or pane_role_env == "worker":
+        raise CliError(
+            "NOT_SPACE_LEAD",
+            (
+                f"Only a Herdr Commander, Space Lead, or external orchestrator may run "
+                f"`hcmd {command_name}`."
+            ),
+            "Run `hcmd pane spawn` inside a Tab Lead, or report back to Tab 1.",
+        )
+
+    ws_id = env.get("HERDR_WORKSPACE_ID", "").strip()
+    tab_id = env.get("HERDR_TAB_ID", "").strip()
+    pane_id = env.get("HERDR_PANE_ID", "").strip()
+    if ws_id and tab_id and pane_id:
+        caller = resolve_caller_context(raw, env, path_exists=path_exists)
+        if caller.role != "space_lead":
+            raise CliError(
+                "NOT_SPACE_LEAD",
+                (
+                    f"Only a Herdr Commander, Space Lead, or external orchestrator may run "
+                    f"`hcmd {command_name}`; caller is {caller.role}."
+                ),
+                "Run `hcmd pane spawn` inside a Tab Lead, or report back to Tab 1.",
+                details=caller.to_dict(),
+            )
 
 
 def count_workspace_non_primary_agents(tabs: Sequence[WorkspaceTabInfo]) -> int:

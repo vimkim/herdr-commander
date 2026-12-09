@@ -67,6 +67,15 @@ VALID_SPLIT_DIRECTIONS = ("auto", "right", "down")
 VALID_ON_EXISTING_POLICIES = ("reuse", "fail", "new")
 VALID_EFFORT_LEVELS = ("low", "medium", "high")
 VALID_WAKE_POLICIES = ("all", "urgent-only")
+VALID_HOOK_FORMATS = ("claude", "codex", "agy", "text")
+VALID_WHOAMI_ROLES = (
+    "commander",
+    "commander_tab",
+    "space_lead",
+    "tab_lead",
+    "pane_worker",
+    "outside_herdr",
+)
 
 
 class CliError(Exception):
@@ -701,6 +710,114 @@ class CallerContext:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class CommanderRecord:
+    """Persisted identity of the active Herdr Commander pane (`commander.json`)."""
+
+    schema_version: int = SCHEMA_VERSION
+    workspace_id: str = ""
+    tab_id: str = ""
+    pane_id: str = ""
+    label: str = ""
+    cwd: str = ""
+    socket_path: str = ""
+    claimed_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CommanderRecord | None:
+        workspace_id = str(data.get("workspace_id") or "").strip()
+        pane_id = str(data.get("pane_id") or "").strip()
+        if not workspace_id or not pane_id:
+            return None
+        try:
+            schema_version = int(data.get("schema_version") or SCHEMA_VERSION)
+        except (TypeError, ValueError):
+            schema_version = SCHEMA_VERSION
+        try:
+            claimed_at = float(data.get("claimed_at") or 0.0)
+        except (TypeError, ValueError):
+            claimed_at = 0.0
+        return cls(
+            schema_version=schema_version,
+            workspace_id=workspace_id,
+            tab_id=str(data.get("tab_id") or "").strip(),
+            pane_id=pane_id,
+            label=str(data.get("label") or "").strip(),
+            cwd=str(data.get("cwd") or "").strip(),
+            socket_path=str(data.get("socket_path") or "").strip(),
+            claimed_at=claimed_at,
+        )
+
+
+@dataclass(frozen=True)
+class WhoamiResult:
+    """Resolved live Herdr identity and role for `hcmd whoami` / `SessionStart` hooks."""
+
+    in_herdr: bool
+    role: str
+    workspace_id: str | None = None
+    workspace_label: str | None = None
+    tab_id: str | None = None
+    tab_label: str | None = None
+    tab_index: int | None = None
+    pane_id: str | None = None
+    pane_index: int | None = None
+    cwd: str | None = None
+    agent_kind: str | None = None
+    agent_name: str | None = None
+    active_commander: CommanderRecord | None = None
+    commander_live: bool = False
+    is_commander_workspace: bool = False
+    is_commander_pane: bool = False
+    rules_summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "in_herdr": self.in_herdr,
+            "role": self.role,
+            "workspace_id": self.workspace_id,
+            "workspace_label": self.workspace_label,
+            "tab_id": self.tab_id,
+            "tab_label": self.tab_label,
+            "tab_index": self.tab_index,
+            "pane_id": self.pane_id,
+            "pane_index": self.pane_index,
+            "cwd": self.cwd,
+            "agent_kind": self.agent_kind,
+            "agent_name": self.agent_name,
+            "active_commander": self.active_commander.to_dict() if self.active_commander else None,
+            "commander_live": self.commander_live,
+            "is_commander_workspace": self.is_commander_workspace,
+            "is_commander_pane": self.is_commander_pane,
+            "rules_summary": self.rules_summary,
+        }
+
+
+@dataclass(frozen=True)
+class CommanderActionResult:
+    """Structured result for `hcmd commander claim|status|release`."""
+
+    action: str  # "claim" | "status" | "release"
+    active: bool
+    live: bool
+    commander: CommanderRecord | None = None
+    previous: CommanderRecord | None = None
+    state_path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "active": self.active,
+            "live": self.live,
+            "commander": self.commander.to_dict() if self.commander else None,
+            "previous": self.previous.to_dict() if self.previous else None,
+            "state_path": self.state_path,
+        }
 
 
 @dataclass(frozen=True)

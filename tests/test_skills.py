@@ -133,6 +133,9 @@ class SkillPackagingTests(unittest.TestCase):
         self.assertIn("/hcmd-auto-serve", init_text)
         self.assertIn("hcmd auto serve", init_text)
         self.assertIn("--rotate-tokens", init_text)
+        self.assertIn("hcmd commander claim", init_text)
+        self.assertIn("hcmd tab spawn", init_text)
+        self.assertIn("qa-", init_text)
 
     def test_hcmd_auto_off_and_status_skills_document_cli_contracts(self) -> None:
         off_text = (SKILL_ROOT / "hcmd-auto-off" / "SKILL.md").read_text(encoding="utf-8")

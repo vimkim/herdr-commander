@@ -27,4 +27,4 @@ When invoked, explain which skill to use and let the user invoke it directly. Re
 3. **Persistent auto mode (default)**: Run `/hcmd-auto-on` to enable background monitoring across sessions, `/hcmd-auto-status` to inspect live state, and `/hcmd-auto-off` (`hcmd auto down`) to stop it.
 4. **Auto-monitoring companion**: Run `/hcmd-auto-serve` after `/hcmd-init` when you also want a live Commander session printing ~10-minute briefings while the daemon keeps running and rotating via `hcmd rotate` at 20% context.
 
-> Note: For low-level pane and tab primitives (rather than cross-Space Commander orchestration), use the sibling `herdr` skill.
+> Note: Run `hcmd whoami` (or `hcmd commander status`) to inspect your live Herdr location and role (`commander`, `commander_tab`, `space_lead`, `tab_lead`, `pane_worker`). For low-level pane and tab primitives (rather than cross-Space Commander orchestration), use the sibling `herdr` skill.

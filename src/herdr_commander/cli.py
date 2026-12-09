@@ -50,6 +50,7 @@ from .formatters import (
     format_auto_serve,
     format_auto_status,
     format_auto_toggle,
+    format_commander_action,
     format_digest,
     format_digest_commit,
     format_ensure,
@@ -63,6 +64,7 @@ from .formatters import (
     format_rotate,
     format_self_context,
     format_send,
+    format_session_start_hook,
     format_space_pause,
     format_status,
     format_tab_close,
@@ -70,6 +72,7 @@ from .formatters import (
     format_tab_spawn,
     format_tab_wait,
     format_wait,
+    format_whoami,
     parse_fields,
     resolve_output_mode,
 )
@@ -81,9 +84,11 @@ from .herdr_client import (
     ai_agent_select_backend,
     commit_pending_cursor,
     create_workspace_cwd,
+    delete_commander_record,
     delete_digest_cursor,
     ensure_trusted_workspace,
     has_pending_cursor,
+    load_commander_record,
     load_digest_cursor,
     load_handoff_state,
     pane_close,
@@ -92,6 +97,7 @@ from .herdr_client import (
     record_self_context_parse_result,
     resolve_auto_audit_path,
     resolve_auto_state_path,
+    resolve_commander_path,
     resolve_cursor_path,
     resolve_cursor_scope,
     resolve_executable,
@@ -100,6 +106,7 @@ from .herdr_client import (
     resolve_self_context_health_path,
     resolve_socket_path,
     resolve_state_dir,
+    save_commander_record,
     save_digest_cursor,
     save_handoff_state,
     save_pending_cursor,
@@ -128,6 +135,7 @@ from .models import (
     VALID_DECISION_CATEGORIES,
     VALID_DECISION_STATUSES,
     VALID_EFFORT_LEVELS,
+    VALID_HOOK_FORMATS,
     VALID_ON_EXISTING_POLICIES,
     VALID_SORT_MODES,
     VALID_SPLIT_DIRECTIONS,
@@ -137,10 +145,13 @@ from .models import (
     AutoStatusResult,
     AutoToggleResult,
     CliError,
+    CommanderActionResult,
+    CommanderRecord,
     DigestCommitResult,
     PaneInfo,
     PeekResult,
     SelfContextResult,
+    WhoamiResult,
 )
 from .orchestrate import (
     LAUNCHERS,
@@ -177,16 +188,19 @@ from .snapshot import (
     evaluate_should_rotate,
     filter_spaces,
     find_matching_spaces,
+    is_commander_record_live,
     parse_self_context_statusline,
     parse_snapshot,
     parse_token_threshold,
     parse_workspace_tabs,
+    require_space_lead_or_external,
     resolve_caller_context,
     resolve_pane_target,
     resolve_peek_target,
     resolve_tab_target,
     resolve_tab_workspace_context,
     resolve_target,
+    resolve_whoami,
     verify_agent_busy,
     verify_panes_agent_busy,
 )
@@ -1860,12 +1874,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail required checks if Herdr socket is not currently reachable",
     )
 
+    subparsers.add_parser(
+        "whoami",
+        parents=[common],
+        help="Show live Herdr workspace/tab/pane location and hierarchy role",
+    )
+
+    p_commander = subparsers.add_parser(
+        "commander",
+        parents=[common],
+        help="Claim, inspect, or release the active Herdr Commander registration",
+    )
+    commander_sub = p_commander.add_subparsers(dest="commander_command", metavar="SUBCOMMAND")
+    commander_sub.add_parser(
+        "claim",
+        parents=[common],
+        help="Register the calling primary pane (tabs[0], panes[0]) as the active Herdr Commander",
+    )
+    commander_sub.add_parser(
+        "status",
+        parents=[common],
+        help="Show the registered Herdr Commander and whether it is live in the snapshot",
+    )
+    p_commander_release = commander_sub.add_parser(
+        "release",
+        parents=[common],
+        help="Clear the active Herdr Commander registration",
+    )
+    p_commander_release.add_argument(
+        "--force",
+        action="store_true",
+        help="Release even when another live pane currently owns the Commander registration",
+    )
+
+    p_hook = subparsers.add_parser(
+        "hook",
+        parents=[common],
+        help="Fast fail-open agent lifecycle hook helpers",
+    )
+    hook_sub = p_hook.add_subparsers(dest="hook_command", metavar="SUBCOMMAND")
+    p_hook_start = hook_sub.add_parser(
+        "session-start",
+        parents=[common],
+        help="Emit SessionStart identity/role injection payload for Claude, Codex, or Antigravity",
+    )
+    p_hook_start.add_argument(
+        "--format",
+        choices=VALID_HOOK_FORMATS,
+        default="claude",
+        help="Hook payload format (claude, codex, agy, text; default: claude)",
+    )
+    p_hook_start.add_argument(
+        "--timeout",
+        type=float,
+        default=2.0,
+        help="Herdr socket snapshot timeout in seconds (default: 2.0)",
+    )
+
     parser._subcommand_help_map = {  # type: ignore[attr-defined]
         "tab": p_tab,
         "pane": p_pane,
         "auto": p_auto,
         "decision": p_auto_decision,
         "config": p_auto_config,
+        "commander": p_commander,
+        "hook": p_hook,
     }
     return parser
 
@@ -1935,7 +2008,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help(sys.stdout)
         return EXIT_OK
 
-    if ns.command in {"tab", "pane", "auto"}:
+    if ns.command in {"tab", "pane", "auto", "commander", "hook"}:
         sub_attr = f"{ns.command}_command"
         if not getattr(ns, sub_attr, None):
             help_map = getattr(parser, "_subcommand_help_map", {})
@@ -1960,6 +2033,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if ns.command == "auto":
             output, exit_code = _dispatch_auto(ns, env, mode)
+        elif ns.command == "hook":
+            output, exit_code = _dispatch_hook(ns, env)
+        elif ns.command == "whoami":
+            output, exit_code = _dispatch_whoami(ns, env, mode)
+        elif ns.command == "commander":
+            output, exit_code = _dispatch_commander(ns, env, mode)
         else:
             socket_path = resolve_socket_path(getattr(ns, "socket", None), env)
             client = HerdrSocketClient(socket_path)
@@ -2249,6 +2328,7 @@ def _dispatch(
                 exit_code=EXIT_USAGE,
             )
         raw_snap = client.snapshot()
+        require_space_lead_or_external(raw_snap, env, command_name="ensure")
         spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
         panes_by_workspace = collect_workspace_panes(raw_snap)
         plan = plan_ensure(
@@ -2334,7 +2414,9 @@ def _dispatch(
                 exit_code=EXIT_USAGE,
             )
         raw_prompt = _read_prompt_arg(ns.prompt, sys.stdin.isatty())
-        spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
+        raw_snap = client.snapshot()
+        require_space_lead_or_external(raw_snap, env, command_name="send")
+        spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
         _record_commander_identity(env, spaces=spaces)
         space = resolve_target(spaces, ns.target)
         if space.primary_pane and space.primary_pane.agent_kind in {"claude", "agy"}:
@@ -2576,6 +2658,16 @@ def _dispatch(
                 force=bool(ns.force),
                 dry_run=bool(ns.dry_run),
             )
+            if not ns.dry_run:
+                _transfer_commander_on_rotate_ack(
+                    raw_snap=raw_snap,
+                    caller=caller,
+                    tabs=tabs,
+                    ack_pane_id=ns.ack.strip(),
+                    socket_path=client.socket_path,
+                    state_dir=state_dir,
+                    env=env,
+                )
             return format_rotate(result, mode)
 
         cmd_cfg = load_commander_config(env)
@@ -3455,6 +3547,262 @@ def _open_auto_store(env: Mapping[str, str]):
     return store, state_path, audit_path, db_path
 
 
+def _extract_workspace_label_and_cwd(
+    raw_snap: Mapping[str, object],
+    workspace_id: str,
+    tab_id: str,
+    pane_id: str,
+    *,
+    tabs: Sequence[object] | None = None,
+) -> tuple[str, str]:
+    ws_label = ""
+    raw_workspaces = raw_snap.get("workspaces")
+    if isinstance(raw_workspaces, Sequence):
+        for ws in raw_workspaces:
+            if isinstance(ws, Mapping) and str(ws.get("workspace_id") or "") == workspace_id:
+                ws_label = str(ws.get("label") or "").strip()
+                break
+    parsed_tabs = (
+        tabs
+        if tabs is not None
+        else parse_workspace_tabs(
+            dict(raw_snap),
+            workspace_id,
+            self_tab_id=tab_id,
+            self_pane_id=pane_id,
+        )
+    )
+    pane_cwd = ""
+    for tab in parsed_tabs:
+        if getattr(tab, "tab_id", None) == tab_id:
+            for pane in getattr(tab, "panes", ()):
+                if getattr(pane, "pane_id", None) == pane_id:
+                    pane_cwd = str(getattr(pane, "cwd", "") or "").strip()
+                    break
+            break
+    return ws_label, pane_cwd
+
+
+def _transfer_commander_on_rotate_ack(
+    *,
+    raw_snap: Mapping[str, object],
+    caller: object,
+    tabs: Sequence[object],
+    ack_pane_id: str,
+    socket_path: str,
+    state_dir: Path,
+    env: Mapping[str, str],
+) -> None:
+    commander_path = resolve_commander_path(state_dir)
+    prev_cmd = load_commander_record(commander_path)
+    ws_id = str(getattr(caller, "workspace_id", ""))
+    if prev_cmd is None or (prev_cmd.pane_id != ack_pane_id and prev_cmd.workspace_id != ws_id):
+        return
+    tab_id = str(getattr(caller, "tab_id", ""))
+    pane_id = str(getattr(caller, "pane_id", ""))
+    ws_label, pane_cwd = _extract_workspace_label_and_cwd(
+        raw_snap, ws_id, tab_id, pane_id, tabs=tabs
+    )
+    updated = CommanderRecord(
+        workspace_id=ws_id,
+        tab_id=tab_id,
+        pane_id=pane_id,
+        label=ws_label or prev_cmd.label,
+        cwd=pane_cwd or prev_cmd.cwd,
+        socket_path=socket_path,
+        claimed_at=round(time.time(), 3),
+    )
+    save_commander_record(commander_path, updated)
+    try:
+        store, _, _, _ = _open_auto_store(env)
+        store.set_commander_identity(updated.workspace_id, updated.cwd or None)
+    except (CliError, OSError, sqlite3.Error):
+        pass
+
+
+def _try_fetch_snapshot(
+    explicit_socket: str | None,
+    env: Mapping[str, str],
+    *,
+    timeout: float = 2.0,
+) -> tuple[str | None, dict[str, object] | None]:
+    if not explicit_socket and env.get("HERDR_ENV") != "1":
+        return None, None
+    try:
+        socket_path = resolve_socket_path(explicit_socket, env)
+        raw_snap = HerdrSocketClient(socket_path).snapshot(timeout=timeout)
+        return socket_path, raw_snap
+    except CliError:
+        return None, None
+
+
+def _dispatch_hook(ns: argparse.Namespace, env: Mapping[str, str]) -> tuple[str, int]:
+    fmt = str(getattr(ns, "format", "claude") or "claude")
+    ws_id = env.get("HERDR_WORKSPACE_ID", "").strip()
+    tab_id = env.get("HERDR_TAB_ID", "").strip()
+    pane_id = env.get("HERDR_PANE_ID", "").strip()
+    if env.get("HERDR_ENV") != "1" or not (ws_id and tab_id and pane_id):
+        return (
+            format_session_start_hook(WhoamiResult(in_herdr=False, role="outside_herdr"), fmt),
+            EXIT_OK,
+        )
+    try:
+        timeout = max(0.2, float(getattr(ns, "timeout", 2.0) or 2.0))
+        socket_path = resolve_socket_path(getattr(ns, "socket", None), env)
+        raw_snap = HerdrSocketClient(socket_path).snapshot(timeout=timeout)
+        commander_record = load_commander_record(resolve_commander_path(resolve_state_dir(env)))
+        result = resolve_whoami(
+            raw_snap,
+            env,
+            commander_record=commander_record,
+            socket_path=socket_path,
+        )
+    except Exception:
+        result = WhoamiResult(in_herdr=False, role="outside_herdr")
+    return format_session_start_hook(result, fmt), EXIT_OK
+
+
+def _dispatch_whoami(
+    ns: argparse.Namespace,
+    env: Mapping[str, str],
+    mode: OutputMode,
+) -> tuple[str, int]:
+    commander_record = load_commander_record(resolve_commander_path(resolve_state_dir(env)))
+    socket_path, raw_snap = _try_fetch_snapshot(getattr(ns, "socket", None), env, timeout=2.0)
+    result = resolve_whoami(
+        raw_snap,
+        env,
+        commander_record=commander_record,
+        socket_path=socket_path,
+    )
+    return format_whoami(result, mode), EXIT_OK
+
+
+def _dispatch_commander(
+    ns: argparse.Namespace,
+    env: Mapping[str, str],
+    mode: OutputMode,
+) -> tuple[str, int]:
+    sub = ns.commander_command
+    state_dir = resolve_state_dir(env)
+    commander_path = resolve_commander_path(state_dir)
+
+    if sub == "claim":
+        if env.get("HERDR_ENV") != "1":
+            raise CliError(
+                "NOT_IN_HERDR",
+                "HERDR_ENV is not 1; cannot claim the Herdr Commander role outside Herdr.",
+                "Run `hcmd commander claim` inside a Herdr Space's Tab 1, Pane 1.",
+                exit_code=EXIT_CONFIG,
+            )
+        socket_path = resolve_socket_path(getattr(ns, "socket", None), env)
+        raw_snap = HerdrSocketClient(socket_path).snapshot()
+        caller = resolve_caller_context(raw_snap, env)
+        if caller.role != "space_lead":
+            raise CliError(
+                "NOT_SPACE_LEAD",
+                "Only a primary tab pane (tabs[0], panes[0]) may claim the Herdr Commander role.",
+                "Run `hcmd commander claim` from Tab 1, Pane 1.",
+                details=caller.to_dict(),
+            )
+        ws_label, pane_cwd = _extract_workspace_label_and_cwd(
+            raw_snap,
+            caller.workspace_id,
+            caller.tab_id,
+            caller.pane_id,
+        )
+        previous = load_commander_record(commander_path)
+        record = CommanderRecord(
+            workspace_id=caller.workspace_id,
+            tab_id=caller.tab_id,
+            pane_id=caller.pane_id,
+            label=ws_label,
+            cwd=pane_cwd,
+            socket_path=socket_path,
+            claimed_at=round(time.time(), 3),
+        )
+        save_commander_record(commander_path, record)
+        try:
+            store, _, _, _ = _open_auto_store(env)
+            store.set_commander_identity(record.workspace_id, record.cwd or None)
+        except (CliError, OSError, sqlite3.Error):
+            pass
+        return (
+            format_commander_action(
+                CommanderActionResult(
+                    action="claim",
+                    active=True,
+                    live=True,
+                    commander=record,
+                    previous=previous,
+                    state_path=str(commander_path),
+                ),
+                mode,
+            ),
+            EXIT_OK,
+        )
+
+    if sub == "status":
+        record = load_commander_record(commander_path)
+        socket_path, raw_snap = _try_fetch_snapshot(getattr(ns, "socket", None), env, timeout=2.0)
+        live = is_commander_record_live(raw_snap, record, socket_path=socket_path)
+        return (
+            format_commander_action(
+                CommanderActionResult(
+                    action="status",
+                    active=record is not None,
+                    live=live,
+                    commander=record,
+                    state_path=str(commander_path),
+                ),
+                mode,
+            ),
+            EXIT_OK,
+        )
+
+    if sub == "release":
+        record = load_commander_record(commander_path)
+        socket_path, raw_snap = (
+            _try_fetch_snapshot(getattr(ns, "socket", None), env, timeout=2.0)
+            if record is not None
+            else (None, None)
+        )
+        live = is_commander_record_live(raw_snap, record, socket_path=socket_path)
+        self_pane_id = env.get("HERDR_PANE_ID", "").strip()
+        if record is not None and live and self_pane_id != record.pane_id and not ns.force:
+            raise CliError(
+                "COMMANDER_OWNED_BY_OTHER",
+                (
+                    f"Active Commander is owned by {record.label or record.workspace_id} "
+                    f"({record.workspace_id}, pane {record.pane_id})."
+                ),
+                "Run `hcmd commander release` from that Commander pane, or pass `--force`.",
+                details=record.to_dict(),
+            )
+        delete_commander_record(commander_path)
+        return (
+            format_commander_action(
+                CommanderActionResult(
+                    action="release",
+                    active=False,
+                    live=False,
+                    commander=None,
+                    previous=record,
+                    state_path=str(commander_path),
+                ),
+                mode,
+            ),
+            EXIT_OK,
+        )
+
+    raise CliError(
+        "UNKNOWN_COMMAND",
+        f"Unsupported commander subcommand {sub!r}.",
+        "Use `hcmd commander claim|status|release`.",
+        exit_code=EXIT_USAGE,
+    )
+
+
 def _record_commander_identity(
     env: Mapping[str, str],
     *,
@@ -3463,9 +3811,21 @@ def _record_commander_identity(
 ) -> None:
     if env.get("HERDR_ENV") != "1":
         return
+    if (
+        env.get("HERDR_TAB_ROLE", "").strip().lower() == "worker"
+        or env.get("HERDR_PANE_ROLE", "").strip().lower() == "worker"
+    ):
+        return
     self_ws = env.get("HERDR_WORKSPACE_ID") or None
     if not self_ws:
         return
+    try:
+        cmd_rec = load_commander_record(resolve_commander_path(resolve_state_dir(env)))
+    except OSError:
+        cmd_rec = None
+    if cmd_rec is not None and cmd_rec.workspace_id != self_ws and spaces is not None:
+        if any(getattr(sp, "workspace_id", None) == cmd_rec.workspace_id for sp in spaces):
+            return
     caller_cwd: str | None = None
     if spaces is not None:
         for space in spaces:

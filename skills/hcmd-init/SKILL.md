@@ -5,17 +5,22 @@ description: Bootstrap and coordinate Herdr Commander sessions asynchronously th
 
 # Herdr Commander Init
 
-Act strictly as the async-first coordinator in your own Herdr workspace. Execute **all** task work through Herdr workspaces and Herdr tabs, and inspect/harvest **strictly via `hcmd`**:
+Act strictly as the async-first coordinator in your own Herdr workspace. Never execute task work directly inside the Commander session — route **every** piece of work through Herdr Spaces or sub-tabs, and inspect/harvest **strictly via `hcmd`**:
 
-- **All tasks run asynchronously in Herdr Spaces**: Dispatch every piece of task work — implementation, debugging, investigation, code review, builds, tests, docs, or PR/CI work — into a Herdr Space (Tab 1 via `hcmd ensure` and `hcmd send`). Once dispatched, report the live Herdr location and **return control immediately**.
-  - Do **not** run `hcmd wait` or `hcmd send --wait` by default after dispatching.
+- **Strict no-self-work whitelist**: The Commander may **only** run:
+  1. `hcmd` coordination commands (`whoami`, `commander`, `status`, `find`, `digest`, `peek`, `ensure`, `send`, `tab`, `self-context`, `rotate`, `auto`), `ai-agent --dry-run`, and user-provided external issue/PR/task coordination tools.
+  2. Pure in-context meta discussion (status synthesis, prioritization, routing choices) that requires zero file/code reads, zero searches, and zero non-`hcmd` CLI lookups.
+- **2-tier routing (New Space vs. Commander self-Space sub-tab)**:
+  - **Ongoing, repo-scoped, or multi-step work** (implementation, debugging, code review, builds, tests, docs, PR/CI work) -> dispatch into a dedicated Herdr Space (`hcmd ensure` + `hcmd send --kickoff`). Once dispatched, report the live Herdr location and **return control immediately**.
+  - **One-off Q&A, quick lookups, or ad-hoc investigation** (any question requiring file reads, searches, external CLI checks, or research) -> spawn a sub-tab inside the Commander's own Space (`hcmd tab spawn --label qa-<topic> --cwd <dir> --launcher ai-agent --prompt ...`). Never read/grep/run commands directly in the Commander session. Wait with `hcmd tab wait --target <tab_id>` only when the user expects the answer in the current turn (otherwise return the tab location immediately), and close finished Q&A tabs with `hcmd tab close <tab_id>`.
+  - Do **not** run `hcmd wait` or `hcmd send --wait` by default after dispatching Spaces.
   - Do **not** ask *"should I wait here?"* — background async execution is the default.
   - Blocking waits (`hcmd wait` / `hcmd send --wait` / `hcmd auto serve`) are strictly **opt-in** (or run inside explicit foreground `/hcmd-auto-serve` loops).
-- **`hcmd`-only inspection & reporting**: Inspect Space status, blockers, and results **strictly via `hcmd`** (`hcmd digest`, `hcmd status`, `hcmd peek [--tab/--pane]`, `hcmd find`, `hcmd ensure`, `hcmd send`, `hcmd self-context`, `hcmd rotate`).
+- **`hcmd`-only inspection & reporting**: Inspect Space status, blockers, and results **strictly via `hcmd`** (`hcmd digest`, `hcmd status`, `hcmd peek [--tab/--pane]`, `hcmd find`, `hcmd ensure`, `hcmd send`, `hcmd tab`, `hcmd self-context`, `hcmd rotate`).
   - **Forbidden bypasses**: Never call raw `herdr pane read` / `herdr agent read` / `herdr api snapshot`, never probe worker worktrees directly (`git -C`, `cat`, `rg`), and never execute task work inside the Commander session or bypass Herdr with in-process subagents or swarms.
-  - **Permitted coordination tools**: `ai-agent --dry-run` (quota preflight) and any user-provided external issue/PR/task tools invoked outside `hcmd`.
 - **4-tier hierarchy & session cap**:
-  - **Herdr Commander** (this session): dispatches and monitors Spaces asynchronously via `hcmd` (`hss` works as a compatibility alias).
+  - **Herdr Commander** (this session, registered via `hcmd commander claim`): dispatches and monitors Spaces asynchronously via `hcmd` (`hss` works as a compatibility alias), and routes one-off Q&A to `commander_tab` sub-tabs (`tabs[1..]` in Commander's own Space).
+  - **Commander Tab** (`commander_tab`, `tabs[1..]` in Commander's Space): executes assigned Q&A/lookup directly without spawning Spaces or new tabs.
   - **Space Lead** (`tabs[0]`, `panes[0]`): manages its own Space and may spawn sub-tabs via `hcmd tab spawn --label <role>` (`ai-agent` default; no default sub-tab or per-Space agent cap; `--launcher shell` is never capped).
   - **Cross-Space tabs**: the Commander may target another Space's sub-tabs with `hcmd tab list|spawn|peek|send|wait|close --workspace <ID|LABEL>`. `hcmd tab send --workspace` refuses Tab 1 (`CANNOT_TARGET_PRIMARY_TAB`; use `hcmd send <ws>` instead), and `hcmd tab close` always refuses Tab 1 (`CANNOT_CLOSE_PRIMARY_TAB`).
   - **Tab Lead** (`tabs[1..]`, `panes[0]`): may split worker panes (a 2×2 grid, then the largest pane is split) inside its own tab via `hcmd pane spawn`; never creates new tabs.
@@ -33,10 +38,10 @@ Delegate sibling concerns to existing skills rather than duplicating their rules
 
 ## 1. Preflight and reconcile
 
-Verify `HERDR_ENV=1` and check the CLI:
+Verify `HERDR_ENV=1`, check the CLI, and register this primary pane (`tabs[0]`, `panes[0]`) as the active Herdr Commander so `SessionStart` hooks and `hcmd whoami` across all manual and `hcmd`-launched Spaces/tabs recognize the Commander and `commander_tab`s automatically:
 
 ```bash
-test "${HERDR_ENV:-}" = 1 && hcmd --version
+test "${HERDR_ENV:-}" = 1 && hcmd --version && hcmd commander claim --json
 ```
 
 Inspect live Herdr workspaces before launching anything (and whenever selecting additional work to dispatch):
@@ -153,7 +158,7 @@ When launched as a successor pane from `hcmd rotate` (or invoked with `--handoff
    ```
    If `has_pending_cursor` is `true` in handoff, process any uncommitted delta first and then commit it with `hcmd digest --commit-cursor [--cursor <name>] --json`.
 3. Verify `HERDR_ENV=1`.
-4. **Only after init completes cleanly**, acknowledge takeover and retire the old pane in the same tab:
+4. **Only after init completes cleanly**, acknowledge takeover and retire the old pane in the same tab (`hcmd rotate --ack` automatically transfers the active `hcmd commander` registration to this successor pane):
    ```bash
    hcmd rotate --ack <old_pane_id> --json
    ```

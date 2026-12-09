@@ -163,8 +163,14 @@ def run_cli(
     stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     merged_env = dict(os.environ)
-    merged_env.pop("HERDR_TAB_ROLE", None)
-    merged_env.pop("HERDR_PANE_ROLE", None)
+    for var in (
+        "HERDR_WORKSPACE_ID",
+        "HERDR_TAB_ID",
+        "HERDR_PANE_ID",
+        "HERDR_TAB_ROLE",
+        "HERDR_PANE_ROLE",
+    ):
+        merged_env.pop(var, None)
     merged_env["PYTHONPATH"] = str(REPO_ROOT / "src")
     if env:
         merged_env.update(env)

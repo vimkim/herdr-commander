@@ -25,6 +25,7 @@ from .models import (
     AutoToggleResult,
     CallerContext,
     CliError,
+    CommanderActionResult,
     DecisionRecord,
     DigestCommitResult,
     DigestResult,
@@ -44,6 +45,7 @@ from .models import (
     TabSpawnResult,
     TabWaitResult,
     WaitResult,
+    WhoamiResult,
     WorkspaceTabInfo,
 )
 
@@ -1688,3 +1690,146 @@ def format_auto_serve(result: AutoServeResult, mode: OutputMode) -> str:
     elif isinstance(ctx, Mapping) and ctx.get("warning"):
         lines.append(f"Warning: {ctx['warning']}")
     return "\n".join(lines)
+
+
+def render_session_start_context(result: WhoamiResult) -> str:
+    """Render concise 4-line Herdr identity & role block for SessionStart injection."""
+    if not result.in_herdr:
+        return ""
+    ws_label = result.workspace_label or result.workspace_id or "-"
+    ws_id = result.workspace_id or "-"
+    tab_idx = "?" if result.tab_index is None else str(result.tab_index)
+    tab_label = result.tab_label or result.tab_id or "-"
+    tab_id = result.tab_id or "-"
+    pane_idx = "?" if result.pane_index is None else str(result.pane_index)
+    pane_id = result.pane_id or "-"
+
+    if result.role == "commander":
+        role_suffix = " (registered Herdr Commander)"
+    elif result.role == "commander_tab":
+        role_suffix = f" (sub-tab inside Commander Space {ws_label} ({ws_id}))"
+    elif result.commander_live and result.active_commander is not None:
+        cmd = result.active_commander
+        cmd_label = cmd.label or cmd.workspace_id
+        role_suffix = f" | Active Commander: {cmd_label} ({cmd.workspace_id})"
+    else:
+        role_suffix = " | Standalone (no active Commander registered)"
+
+    lines = [
+        "[Herdr Identity]",
+        (
+            f"Location: {ws_label} ({ws_id}), "
+            f"tab[{tab_idx}] {tab_label} ({tab_id}), "
+            f"pane[{pane_idx}] ({pane_id})"
+        ),
+        f"Role: {result.role}{role_suffix}",
+        f"Rules: {result.rules_summary}",
+    ]
+    return "\n".join(lines)
+
+
+def format_session_start_hook(result: WhoamiResult, fmt: str) -> str:
+    """Render `hcmd hook session-start` payload for `claude`, `codex`, `agy`, or `text`."""
+    text = render_session_start_context(result)
+    if fmt in {"claude", "codex"}:
+        return json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": text,
+                }
+            },
+            ensure_ascii=False,
+        )
+    if fmt == "agy":
+        if not text:
+            return "{}"
+        return json.dumps(
+            {"injectSteps": [{"systemMessage": {"systemMessage": text}}]},
+            ensure_ascii=False,
+        )
+    if fmt == "text":
+        return text
+    raise CliError(
+        "INVALID_FORMAT",
+        f"Unsupported hook format {fmt!r}.",
+        "Choose one of: claude, codex, agy, text.",
+        exit_code=EXIT_USAGE,
+    )
+
+
+def format_whoami(result: WhoamiResult, mode: OutputMode) -> str:
+    """Render `hcmd whoami` output in json, plain, or human format."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    cmd_ws = (
+        result.active_commander.workspace_id
+        if result.commander_live and result.active_commander is not None
+        else "-"
+    )
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                result.role,
+                result.workspace_id or "-",
+                result.workspace_label or "-",
+                result.tab_id or "-",
+                result.tab_label or "-",
+                result.pane_id or "-",
+                cmd_ws,
+            )
+        )
+    if not result.in_herdr:
+        if result.commander_live and result.active_commander is not None:
+            cmd = result.active_commander
+            return (
+                f"Role: outside_herdr | Active Commander: {cmd.label or cmd.workspace_id} "
+                f"({cmd.workspace_id}, pane {cmd.pane_id})"
+            )
+        return "Role: outside_herdr"
+
+    lines = [
+        render_session_start_context(result),
+    ]
+    if result.cwd:
+        lines.append(f"Cwd: {result.cwd}")
+    if result.agent_kind:
+        agent_part = (
+            f"{result.agent_kind} ({result.agent_name})" if result.agent_name else result.agent_kind
+        )
+        lines.append(f"Agent: {agent_part}")
+    return "\n".join(lines)
+
+
+def format_commander_action(result: CommanderActionResult, mode: OutputMode) -> str:
+    """Render `hcmd commander claim|status|release` output in json, plain, or human format."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    cmd = result.commander
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                result.action,
+                "active" if result.active else "none",
+                "live" if result.live else "dead",
+                cmd.workspace_id if cmd else "-",
+                cmd.pane_id if cmd else "-",
+                cmd.label if cmd and cmd.label else "-",
+            )
+        )
+    if cmd is None:
+        if result.action == "release":
+            if result.previous is not None:
+                prev_label = result.previous.label or result.previous.workspace_id
+                return (
+                    f"Commander released (was {prev_label} "
+                    f"[{result.previous.workspace_id}, pane {result.previous.pane_id}])."
+                )
+            return "No active Commander registered."
+        return f"Commander: none registered ({result.state_path})"
+    status_label = "live" if result.live else "stale/not-in-snapshot"
+    label = cmd.label or cmd.workspace_id
+    return (
+        f"Commander ({result.action}, {status_label}): {label} "
+        f"({cmd.workspace_id}, tab {cmd.tab_id or '-'}, pane {cmd.pane_id})"
+    )

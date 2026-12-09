@@ -1,0 +1,675 @@
+from __future__ import annotations
+
+import copy
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from herdr_commander.auto_store import AutoStore, resolve_auto_db_path
+from herdr_commander.cli import _dispatch, _record_commander_identity, build_parser
+from herdr_commander.formatters import (
+    OutputMode,
+    format_session_start_hook,
+    render_session_start_context,
+)
+from herdr_commander.herdr_client import (
+    load_commander_record,
+    resolve_commander_path,
+    resolve_handoff_paths,
+    save_commander_record,
+    save_handoff_state,
+)
+from herdr_commander.models import CommanderRecord, WhoamiResult
+from herdr_commander.snapshot import parse_snapshot, resolve_whoami
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXTURE_PATH = Path(__file__).parent / "fixtures" / "snapshot_sample.json"
+
+
+def load_fixture() -> dict:
+    return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+
+
+class _IdentityMockServer:
+    """Minimal AF_UNIX Herdr mock server supporting snapshot and pane.close."""
+
+    def __init__(self, socket_path: Path, snapshot: dict) -> None:
+        self.socket_path = socket_path
+        self.snapshot = snapshot
+        self.closed_panes: list[str] = []
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(socket_path))
+        self._sock.listen(8)
+        self._sock.settimeout(0.2)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> _IdentityMockServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self._sock.close()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        with conn:
+            data = conn.recv(65536)
+            if not data:
+                return
+            req = json.loads(data.decode().splitlines()[0])
+            req_id = req["id"]
+            method = req["method"]
+            if method == "session.snapshot":
+                resp = {"id": req_id, "result": {"snapshot": self.snapshot, "type": "snapshot"}}
+                conn.sendall((json.dumps(resp) + "\n").encode())
+                return
+            if method == "pane.close":
+                pid = str(req["params"]["pane_id"])
+                self.closed_panes.append(pid)
+                self.snapshot["panes"] = [
+                    p for p in self.snapshot["panes"] if p.get("pane_id") != pid
+                ]
+                self.snapshot["agents"] = [
+                    a for a in self.snapshot["agents"] if a.get("pane_id") != pid
+                ]
+                resp = {"id": req_id, "result": {"closed": pid}}
+                conn.sendall((json.dumps(resp) + "\n").encode())
+                return
+            resp = {"id": req_id, "error": {"code": "unsupported", "message": method}}
+            conn.sendall((json.dumps(resp) + "\n").encode())
+
+
+def _run_hcmd(
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = dict(os.environ)
+    for var in (
+        "HERDR_ENV",
+        "HERDR_SOCKET_PATH",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_TAB_ID",
+        "HERDR_PANE_ID",
+        "HERDR_TAB_ROLE",
+        "HERDR_PANE_ROLE",
+        "XDG_STATE_HOME",
+    ):
+        merged_env.pop(var, None)
+    merged_env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        [sys.executable, "-m", "herdr_commander", *args],
+        cwd=str(REPO_ROOT),
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+
+class WhoamiResolutionTests(unittest.TestCase):
+    def test_resolve_whoami_all_six_roles_including_manual_tabs(self) -> None:
+        raw = load_fixture()
+        sock = "/tmp/herdr-test.sock"
+        cmd_rec = CommanderRecord(
+            workspace_id="w1",
+            tab_id="w1:t1",
+            pane_id="w1:p1",
+            label="api-server",
+            cwd="/home/user/gh/api-server",
+            socket_path=sock,
+            claimed_at=100.0,
+        )
+
+        # 1. commander
+        res_cmd = resolve_whoami(
+            raw,
+            {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t1",
+                "HERDR_PANE_ID": "w1:p1",
+            },
+            commander_record=cmd_rec,
+            socket_path=sock,
+        )
+        self.assertTrue(res_cmd.in_herdr)
+        self.assertEqual(res_cmd.role, "commander")
+        self.assertTrue(res_cmd.commander_live)
+        self.assertTrue(res_cmd.is_commander_pane)
+        self.assertTrue(res_cmd.is_commander_workspace)
+        self.assertEqual(res_cmd.workspace_label, "api-server")
+        self.assertEqual(res_cmd.agent_name, "demo-lead")
+
+        # 2. commander_tab (manually opened sub-tab in Commander's Space, NO HERDR_TAB_ROLE env)
+        res_cmd_tab = resolve_whoami(
+            raw,
+            {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t2",
+                "HERDR_PANE_ID": "w1:p2",
+            },
+            commander_record=cmd_rec,
+            socket_path=sock,
+        )
+        self.assertEqual(res_cmd_tab.role, "commander_tab")
+        self.assertFalse(res_cmd_tab.is_commander_pane)
+        self.assertTrue(res_cmd_tab.is_commander_workspace)
+        self.assertIn("NOT the Commander", res_cmd_tab.rules_summary)
+
+        # 3. space_lead (manually opened Space, non-t1 primary tab)
+        res_space = resolve_whoami(
+            raw,
+            {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w2",
+                "HERDR_TAB_ID": "w2:t4",
+                "HERDR_PANE_ID": "w2:p4",
+            },
+            commander_record=cmd_rec,
+            socket_path=sock,
+        )
+        self.assertEqual(res_space.role, "space_lead")
+        self.assertFalse(res_space.is_commander_workspace)
+        self.assertTrue(res_space.commander_live)
+
+        # 4. tab_lead (non-commander Space sub-tab, add w2:t5/w2:p9)
+        raw_with_sub = copy.deepcopy(raw)
+        raw_with_sub["tabs"].append(
+            {
+                "agent_status": "idle",
+                "focused": False,
+                "label": "manual-sub",
+                "number": 5,
+                "pane_count": 1,
+                "tab_id": "w2:t5",
+                "workspace_id": "w2",
+            }
+        )
+        raw_with_sub["panes"].append(
+            {
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": "/home/user/gh/demo-skills",
+                "foreground_cwd": "/home/user/gh/demo-skills",
+                "focused": False,
+                "pane_id": "w2:p9",
+                "revision": 205,
+                "tab_id": "w2:t5",
+                "workspace_id": "w2",
+            }
+        )
+        res_tab_lead = resolve_whoami(
+            raw_with_sub,
+            {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w2",
+                "HERDR_TAB_ID": "w2:t5",
+                "HERDR_PANE_ID": "w2:p9",
+            },
+            commander_record=cmd_rec,
+            socket_path=sock,
+        )
+        self.assertEqual(res_tab_lead.role, "tab_lead")
+
+        # 5. pane_worker (second pane in w2:t4, or HERDR_PANE_ROLE=worker)
+        res_worker = resolve_whoami(
+            raw,
+            {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w2",
+                "HERDR_TAB_ID": "w2:t4",
+                "HERDR_PANE_ID": "w2:p5",
+            },
+            commander_record=cmd_rec,
+            socket_path=sock,
+        )
+        self.assertEqual(res_worker.role, "pane_worker")
+
+        # 6. outside_herdr
+        res_out = resolve_whoami(
+            raw, {"HERDR_ENV": "0"}, commander_record=cmd_rec, socket_path=sock
+        )
+        self.assertFalse(res_out.in_herdr)
+        self.assertEqual(res_out.role, "outside_herdr")
+        self.assertTrue(res_out.commander_live)
+
+    def test_stale_commander_and_socket_mismatch_expire_cleanly(self) -> None:
+        raw = load_fixture()
+        dead_cmd = CommanderRecord(
+            workspace_id="w99",
+            tab_id="w99:t1",
+            pane_id="w99:p1",
+            label="old-cmd",
+            socket_path="/tmp/herdr-test.sock",
+        )
+        res_dead = resolve_whoami(
+            raw,
+            {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t2",
+                "HERDR_PANE_ID": "w1:p2",
+            },
+            commander_record=dead_cmd,
+            socket_path="/tmp/herdr-test.sock",
+        )
+        self.assertFalse(res_dead.commander_live)
+        self.assertIsNone(res_dead.active_commander)
+        self.assertEqual(res_dead.role, "tab_lead")
+
+        other_sock_cmd = CommanderRecord(
+            workspace_id="w1",
+            tab_id="w1:t1",
+            pane_id="w1:p1",
+            label="api-server",
+            socket_path="/tmp/other.sock",
+        )
+        res_mismatch = resolve_whoami(
+            raw,
+            {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t1",
+                "HERDR_PANE_ID": "w1:p1",
+            },
+            commander_record=other_sock_cmd,
+            socket_path="/tmp/herdr-test.sock",
+        )
+        self.assertFalse(res_mismatch.commander_live)
+        self.assertEqual(res_mismatch.role, "space_lead")
+        rendered = render_session_start_context(res_mismatch)
+        self.assertIn("Standalone (no active Commander registered)", rendered)
+
+
+class IdentityCliAndHookTests(unittest.TestCase):
+    def test_commander_claim_status_release_and_permissions(self) -> None:
+        snap = load_fixture()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = Path(tmpdir) / "herdr.sock"
+            state_home = Path(tmpdir) / "state"
+            with _IdentityMockServer(sock_path, snap):
+                # Sub-tab cannot claim Commander.
+                bad_claim = _run_hcmd(
+                    ["commander", "claim", "--json"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "HERDR_WORKSPACE_ID": "w1",
+                        "HERDR_TAB_ID": "w1:t2",
+                        "HERDR_PANE_ID": "w1:p2",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(bad_claim.returncode, 1)
+                self.assertEqual(
+                    json.loads(bad_claim.stderr)["error"]["code"],
+                    "NOT_SPACE_LEAD",
+                )
+
+                # Primary pane claims Commander and syncs AutoStore.
+                claim = _run_hcmd(
+                    ["commander", "claim", "--json"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "HERDR_WORKSPACE_ID": "w1",
+                        "HERDR_TAB_ID": "w1:t1",
+                        "HERDR_PANE_ID": "w1:p1",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(claim.returncode, 0, claim.stderr)
+                claim_data = json.loads(claim.stdout)["data"]
+                self.assertTrue(claim_data["active"])
+                self.assertTrue(claim_data["live"])
+                self.assertEqual(claim_data["commander"]["workspace_id"], "w1")
+                self.assertEqual(claim_data["commander"]["pane_id"], "w1:p1")
+
+                store = AutoStore(resolve_auto_db_path(state_home / "herdr-commander"))
+                self.assertEqual(store.get_commander_identity()[0], "w1")
+
+                # Another pane cannot release live Commander without --force.
+                bad_rel = _run_hcmd(
+                    ["commander", "release", "--json"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "HERDR_WORKSPACE_ID": "w2",
+                        "HERDR_TAB_ID": "w2:t4",
+                        "HERDR_PANE_ID": "w2:p4",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(bad_rel.returncode, 1)
+                self.assertEqual(
+                    json.loads(bad_rel.stderr)["error"]["code"],
+                    "COMMANDER_OWNED_BY_OTHER",
+                )
+
+                # Status confirms active+live, and owner release removes commander.json.
+                status_proc = _run_hcmd(
+                    ["commander", "status", "--json"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(status_proc.returncode, 0, status_proc.stderr)
+                self.assertTrue(json.loads(status_proc.stdout)["data"]["live"])
+
+                rel = _run_hcmd(
+                    ["commander", "release", "--json"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "HERDR_WORKSPACE_ID": "w1",
+                        "HERDR_TAB_ID": "w1:t1",
+                        "HERDR_PANE_ID": "w1:p1",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(rel.returncode, 0, rel.stderr)
+                rel_data = json.loads(rel.stdout)["data"]
+                self.assertFalse(rel_data["active"])
+                self.assertEqual(rel_data["previous"]["pane_id"], "w1:p1")
+                self.assertIsNone(
+                    load_commander_record(resolve_commander_path(state_home / "herdr-commander"))
+                )
+
+    def test_rotate_ack_transfers_commander_record(self) -> None:
+        snap = load_fixture()
+        snap["panes"].append(
+            {
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": "/home/user/gh/api-server",
+                "foreground_cwd": "/home/user/gh/api-server",
+                "focused": False,
+                "pane_id": "w1:p9",
+                "revision": 150,
+                "tab_id": "w1:t1",
+                "workspace_id": "w1",
+            }
+        )
+        snap["agents"].append(
+            {
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": "/home/user/gh/api-server",
+                "interactive_ready": True,
+                "name": "demo-lead-2",
+                "pane_id": "w1:p9",
+                "revision": 150,
+                "tab_id": "w1:t1",
+                "workspace_id": "w1",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = Path(tmpdir) / "herdr.sock"
+            state_home = Path(tmpdir) / "state"
+            state_dir = state_home / "herdr-commander"
+            h_json, h_md = resolve_handoff_paths(state_dir, "w1")
+            save_handoff_state(
+                h_json,
+                h_md,
+                {
+                    "schema_version": 1,
+                    "status": "pending_ack",
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t1",
+                    "old_pane_id": "w1:p1",
+                    "new_pane_id": "w1:p9",
+                    "generation": 2,
+                    "launcher": "ai-agent",
+                },
+                "# handoff\n",
+            )
+            save_commander_record(
+                resolve_commander_path(state_dir),
+                CommanderRecord(
+                    workspace_id="w1",
+                    tab_id="w1:t1",
+                    pane_id="w1:p1",
+                    label="api-server",
+                    cwd="/home/user/gh/api-server",
+                    socket_path=str(sock_path),
+                    claimed_at=100.0,
+                ),
+            )
+            closed: list[str] = []
+
+            class _FakeRotateClient:
+                socket_path = str(sock_path)
+
+                def snapshot(self) -> dict:
+                    return snap
+
+            ns = build_parser().parse_args(["rotate", "--ack", "w1:p1", "--json"])
+            mode = OutputMode("json", False, False, False)
+            env = {
+                "HERDR_ENV": "1",
+                "HERDR_SOCKET_PATH": str(sock_path),
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t1",
+                "HERDR_PANE_ID": "w1:p9",
+                "XDG_STATE_HOME": str(state_home),
+            }
+            with patch("herdr_commander.cli.pane_close", side_effect=closed.append):
+                out = _dispatch(ns, _FakeRotateClient(), env, "w1", mode)  # type: ignore[arg-type]
+            self.assertTrue(json.loads(out)["data"]["old_pane_closed"])
+            self.assertEqual(closed, ["w1:p1"])
+            transferred = load_commander_record(resolve_commander_path(state_dir))
+            self.assertIsNotNone(transferred)
+            assert transferred is not None
+            self.assertEqual(transferred.pane_id, "w1:p9")
+            self.assertEqual(transferred.workspace_id, "w1")
+
+            # When no Commander was registered, rotate --ack leaves commander.json absent.
+            resolve_commander_path(state_dir).unlink(missing_ok=True)
+            with patch("herdr_commander.cli.pane_close", side_effect=closed.append):
+                _dispatch(ns, _FakeRotateClient(), env, "w1", mode)  # type: ignore[arg-type]
+            self.assertIsNone(load_commander_record(resolve_commander_path(state_dir)))
+
+    def test_hook_session_start_formats_and_fail_open(self) -> None:
+        # Format unit checks (strict agy protojson vs claude/codex).
+        empty_res = WhoamiResult(in_herdr=False, role="outside_herdr")
+        self.assertEqual(format_session_start_hook(empty_res, "agy"), "{}")
+        claude_empty = json.loads(format_session_start_hook(empty_res, "claude"))
+        self.assertEqual(claude_empty["hookSpecificOutput"]["additionalContext"], "")
+
+        snap = load_fixture()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = Path(tmpdir) / "herdr.sock"
+            state_home = Path(tmpdir) / "state"
+            save_commander_record(
+                resolve_commander_path(state_home / "herdr-commander"),
+                CommanderRecord(
+                    workspace_id="w1",
+                    tab_id="w1:t1",
+                    pane_id="w1:p1",
+                    label="api-server",
+                    socket_path=str(sock_path),
+                ),
+            )
+            with _IdentityMockServer(sock_path, snap):
+                # Claude hook on commander_tab
+                c_proc = _run_hcmd(
+                    ["hook", "session-start", "--format", "claude"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "HERDR_WORKSPACE_ID": "w1",
+                        "HERDR_TAB_ID": "w1:t2",
+                        "HERDR_PANE_ID": "w1:p2",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+                self.assertEqual(c_proc.stderr, "")
+                c_payload = json.loads(c_proc.stdout)
+                ctx = c_payload["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("Role: commander_tab", ctx)
+                self.assertIn("w1:t2", ctx)
+
+                # Agy hook uses strict injectSteps without additionalContext
+                a_proc = _run_hcmd(
+                    ["hook", "session-start", "--format", "agy"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "HERDR_WORKSPACE_ID": "w1",
+                        "HERDR_TAB_ID": "w1:t1",
+                        "HERDR_PANE_ID": "w1:p1",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(a_proc.returncode, 0, a_proc.stderr)
+                a_payload = json.loads(a_proc.stdout)
+                self.assertNotIn("additionalContext", a_payload)
+                self.assertIn(
+                    "Role: commander (registered Herdr Commander)",
+                    a_payload["injectSteps"][0]["systemMessage"]["systemMessage"],
+                )
+
+            # Fail-open when outside Herdr
+            out_proc = _run_hcmd(["hook", "session-start", "--format", "codex"], env={})
+            self.assertEqual(out_proc.returncode, 0)
+            self.assertEqual(out_proc.stderr, "")
+            self.assertEqual(
+                json.loads(out_proc.stdout)["hookSpecificOutput"]["additionalContext"], ""
+            )
+
+            # Fail-open when socket is missing/broken
+            broken_proc = _run_hcmd(
+                ["hook", "session-start", "--format", "agy", "--timeout", "0.2"],
+                env={
+                    "HERDR_ENV": "1",
+                    "HERDR_SOCKET_PATH": str(Path(tmpdir) / "missing.sock"),
+                    "HERDR_WORKSPACE_ID": "w1",
+                    "HERDR_TAB_ID": "w1:t1",
+                    "HERDR_PANE_ID": "w1:p1",
+                },
+            )
+            self.assertEqual(broken_proc.returncode, 0)
+            self.assertEqual(broken_proc.stderr, "")
+            self.assertEqual(json.loads(broken_proc.stdout), {})
+
+    def test_ensure_and_send_block_non_space_leads_and_status_preserves_commander(self) -> None:
+        snap = load_fixture()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = Path(tmpdir) / "herdr.sock"
+            state_home = Path(tmpdir) / "state"
+            state_dir = state_home / "herdr-commander"
+            save_commander_record(
+                resolve_commander_path(state_dir),
+                CommanderRecord(
+                    workspace_id="w1",
+                    tab_id="w1:t1",
+                    pane_id="w1:p1",
+                    label="api-server",
+                    socket_path=str(sock_path),
+                ),
+            )
+            store = AutoStore(resolve_auto_db_path(state_dir))
+            store.set_commander_identity("w1", "/home/user/gh/api-server")
+
+            with _IdentityMockServer(sock_path, snap):
+                # commander_tab / tab_lead cannot run ensure or send
+                for cmd_args in (
+                    ["ensure", "--label", "new-ws", "--dry-run", "--json"],
+                    ["send", "w2", "--prompt", "hi", "--dry-run", "--json"],
+                ):
+                    proc = _run_hcmd(
+                        cmd_args,
+                        env={
+                            "HERDR_ENV": "1",
+                            "HERDR_SOCKET_PATH": str(sock_path),
+                            "HERDR_WORKSPACE_ID": "w1",
+                            "HERDR_TAB_ID": "w1:t2",
+                            "HERDR_PANE_ID": "w1:p2",
+                            "XDG_STATE_HOME": str(state_home),
+                        },
+                    )
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(json.loads(proc.stderr)["error"]["code"], "NOT_SPACE_LEAD")
+
+                # pane_worker cannot run ensure or send
+                worker_send = _run_hcmd(
+                    ["send", "w1", "--prompt", "hi", "--dry-run", "--json"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "HERDR_WORKSPACE_ID": "w2",
+                        "HERDR_TAB_ID": "w2:t4",
+                        "HERDR_PANE_ID": "w2:p5",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(worker_send.returncode, 1)
+                self.assertEqual(json.loads(worker_send.stderr)["error"]["code"], "NOT_SPACE_LEAD")
+
+                # External orchestrator (no pane IDs) and Space Lead succeed
+                ext_send = _run_hcmd(
+                    ["send", "w2", "--prompt", "hi", "--dry-run", "--json"],
+                    env={
+                        "HERDR_ENV": "1",
+                        "HERDR_SOCKET_PATH": str(sock_path),
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                )
+                self.assertEqual(ext_send.returncode, 0, ext_send.stderr)
+
+                # Non-Commander Space running status does NOT clobber registered Commander w1.
+                spaces = parse_snapshot(snap, self_workspace_id="w2")
+                _record_commander_identity(
+                    {
+                        "HERDR_ENV": "1",
+                        "HERDR_WORKSPACE_ID": "w2",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                    spaces=spaces,
+                    store=store,
+                )
+                self.assertEqual(store.get_commander_identity()[0], "w1")
+
+                # Worker tab running _record_commander_identity also does not clobber.
+                _record_commander_identity(
+                    {
+                        "HERDR_ENV": "1",
+                        "HERDR_WORKSPACE_ID": "w2",
+                        "HERDR_TAB_ROLE": "worker",
+                        "XDG_STATE_HOME": str(state_home),
+                    },
+                    spaces=spaces,
+                    store=store,
+                )
+                self.assertEqual(store.get_commander_identity()[0], "w1")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,7 +21,15 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .config import BUILTIN_DECIDER_LAUNCHERS, LlmLauncherSpec, build_decider_argv
-from .models import EXIT_CONFIG, EXIT_DOMAIN, EXIT_TEMP, AutoState, CliError, DigestCursor
+from .models import (
+    EXIT_CONFIG,
+    EXIT_DOMAIN,
+    EXIT_TEMP,
+    AutoState,
+    CliError,
+    CommanderRecord,
+    DigestCursor,
+)
 
 _T = TypeVar("_T")
 
@@ -1393,6 +1401,43 @@ def resolve_state_dir(
     raw_state = env.get("XDG_STATE_HOME", "").strip()
     base = Path(raw_state).expanduser() if raw_state else (home / ".local" / "state")
     return base / "herdr-commander"
+
+
+def resolve_commander_path(state_dir: Path) -> Path:
+    """Return path to the persisted active Herdr Commander record (`commander.json`)."""
+    return state_dir / "commander.json"
+
+
+def load_commander_record(path: Path) -> CommanderRecord | None:
+    """Load persisted `commander.json` under an advisory lock, failing safely on errors."""
+    if not path.exists():
+        return None
+    try:
+        with _config_file_lock(path):
+            raw = path.read_text(encoding="utf-8")
+            if not raw.strip():
+                return None
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return None
+            return CommanderRecord.from_dict(parsed)
+    except (OSError, ValueError):
+        return None
+
+
+def save_commander_record(path: Path, record: CommanderRecord) -> None:
+    """Persist `commander.json` atomically under an advisory lock."""
+    serialized = json.dumps(record.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    with _config_file_lock(path):
+        _write_text_atomic(path, serialized, default_mode=0o600)
+
+
+def delete_commander_record(path: Path) -> bool:
+    """Remove `commander.json` under lock, returning True when a file existed."""
+    with _config_file_lock(path):
+        existed = path.exists()
+        path.unlink(missing_ok=True)
+        return existed
 
 
 def resolve_cursor_scope(
