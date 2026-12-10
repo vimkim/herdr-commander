@@ -6,10 +6,7 @@ default:
 # Install herdr-commander, hcmd, hcmd-auto, and legacy hss CLI tools.
 install:
     uv tool install --reinstall .
-    herdr-commander --help >/dev/null
-    hcmd --help >/dev/null
-    hcmd-auto --help >/dev/null
-    hss --help >/dev/null
+    scripts/check-installed-tools.sh
 
 # Uninstall herdr-commander, hcmd, and hss CLI tools.
 uninstall:
@@ -17,13 +14,7 @@ uninstall:
 
 # Show local and installed hcmd versions and path.
 version:
-    @printf 'local:     '
-    @uv run hcmd --version
-    @if command -v hcmd >/dev/null 2>&1; then \
-        printf 'installed: %s (%s)\n' "$(hcmd --version)" "$(command -v hcmd)"; \
-    else \
-        echo 'installed: not found on PATH'; \
-    fi
+    @scripts/show-version.sh
 
 # Show hcmd CLI help from the local checkout.
 help:

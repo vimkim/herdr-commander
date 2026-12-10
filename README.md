@@ -24,18 +24,15 @@
 
 ## Quickstart
 
-Install the CLIs (`herdr-commander`, `hcmd`, `hcmd-auto`, `hss`) and skills from a clean `main` checkout:
+Install the CLIs (`herdr-commander`, `hcmd`, `hcmd-auto`, `hss`) and skills from a clean `main` checkout, then print the first-tab status of every Space:
 
 ```bash
 just sync
 hcmd status
-hcmd-auto config init
-hcmd-auto on
-hcmd-auto status
-hcmd-auto down   # alias: hcmd-auto off
+just --choose
 ```
 
-Run `just --choose` to browse interactive recipes across [`justfile`](./justfile), [`hcmd.just`](./hcmd.just), and [`daemon.just`](./daemon.just).
+`just --choose` lists the zero-argument recipes from [`justfile`](./justfile), [`hcmd.just`](./hcmd.just), and [`daemon.just`](./daemon.just) and runs the one you pick.
 
 ## Auto mode architecture
 
@@ -77,13 +74,16 @@ By default `decider_launcher = "auto"` auto-detects the first installed CLI in o
 
 Before invoking the configured script-mode LLM decider (`claude -p`, `codex exec`, `agy --print`, `ay --print`, or custom `argv_json`) on any 10-minute tick, `auto_decider.py` runs 0-token pre-filters: `verify_agent_busy` for Claude and Antigravity (`busy_bg`), a 300-second user activity cooldown, non-empty prompt-buffer detection, paused/excluded/circuit-breaker checks, and a normalized 40-line SHA-256 content-hash check. When zero candidates qualify, the daemon skips the LLM call completely. After the LLM returns JSON, Python hard stops deterministically convert any PR merge instruction into `escalate_merge`, block workspace closure unless `/close-gate` passed with zero `HOLD` items, pause the Space, record a sticky decision in `auto.db`, and enqueue a `hermes-notify` alert. You can append project- or host-specific standing guidance without modifying the repo by placing Markdown in `~/.config/herdr-commander/decider-policy.md` (or setting `HCMD_DECIDER_POLICY_FILE`, or passing `--policy-file` to `hcmd-auto decide`); custom rules can never override the PR merge or `/close-gate` hard stops.
 
-First-time host setup for the `systemd --user` service unit:
+Set up the `systemd --user` unit once per host, then turn auto mode on, check it, and turn it off (`hcmd-auto off` is an alias for `down`):
 
 ```bash
 just daemon::setup
 just daemon::doctor
 just daemon::enable
+hcmd-auto config init
 hcmd-auto on
+hcmd-auto status
+hcmd-auto down
 ```
 
 ## Commands and guardrails

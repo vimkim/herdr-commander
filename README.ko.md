@@ -24,18 +24,15 @@
 
 ## 빠른 시작
 
-깨끗한 `main` 체크아웃에서 CLI(`herdr-commander`, `hcmd`, `hcmd-auto`, `hss`)와 스킬을 설치하고 기본 흐름을 실행합니다.
+깨끗한 `main` 체크아웃에서 CLI(`herdr-commander`, `hcmd`, `hcmd-auto`, `hss`)와 스킬을 설치하고, 모든 Space의 첫 번째 탭 상태를 출력합니다.
 
 ```bash
 just sync
 hcmd status
-hcmd-auto config init
-hcmd-auto on
-hcmd-auto status
-hcmd-auto down   # 별칭: hcmd-auto off
+just --choose
 ```
 
-`just --choose`를 실행하면 [`justfile`](./justfile), [`hcmd.just`](./hcmd.just), [`daemon.just`](./daemon.just)에 정의된 레시피를 골라 실행할 수 있습니다.
+`just --choose`는 [`justfile`](./justfile), [`hcmd.just`](./hcmd.just), [`daemon.just`](./daemon.just)에서 인자 없이 돌릴 수 있는 레시피를 보여 주고, 고른 레시피를 바로 실행합니다.
 
 ## Auto 모드 아키텍처
 
@@ -75,15 +72,18 @@ hcmd-auto down   # 별칭: hcmd-auto off
 | `hcmd auto pause <ws>` / `resume <ws>` | | 특정 Space만 일시정지하거나 재개하면서 circuit-breaker 카운터 초기화 |
 | `hcmd auto decision list` / `resolve <id>` | | WAL SQLite에 남아 있는 사람 확인 대기 항목 조회 및 해결 처리 |
 
-10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`claude -p`, `codex exec`, `agy --print`, `ay --print`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다. 저장소 코드를 수정하지 않고 개인·프로젝트별 추가 판단 기준을 넣으려면 `~/.config/herdr-commander/decider-policy.md` 파일을 두거나(`HCMD_DECIDER_POLICY_FILE` 환경 변수 또는 `hcmd-auto decide --policy-file` 지원), 다만 추가 정책으로도 PR 머지·`/close-gate` 하드 스톱은 우회할 수 없습니다.
+10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`claude -p`, `codex exec`, `agy --print`, `ay --print`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다. 저장소 코드를 고치지 않고 개인·프로젝트별 판단 기준을 더하려면 `~/.config/herdr-commander/decider-policy.md`에 Markdown을 두면 됩니다. 경로는 `HCMD_DECIDER_POLICY_FILE` 환경 변수나 `hcmd-auto decide --policy-file`로 바꿀 수 있습니다. 추가 정책으로도 PR 머지와 `/close-gate` 하드 스톱은 우회할 수 없습니다.
 
-새 호스트에서 `systemd --user` 서비스 유닛을 처음 등록할 때는 아래 순서를 한 번 실행합니다.
+호스트마다 `systemd --user` 유닛을 한 번 등록한 뒤 자동 모드를 켜고, 상태를 보고, 끕니다. `hcmd-auto off`는 `down`의 별칭입니다.
 
 ```bash
 just daemon::setup
 just daemon::doctor
 just daemon::enable
+hcmd-auto config init
 hcmd-auto on
+hcmd-auto status
+hcmd-auto down
 ```
 
 ## 명령어 및 가드레일
@@ -113,6 +113,28 @@ hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 | Pane Worker | `panes[1..]` | | 할당된 작업만 수행 (탭·패널 분할 차단) |
 
 기본 상한은 `HCMD_MAX_SESSION_AGENTS=50` 하나뿐입니다. Herdr 세션 전체에서 살아 있는 AI 에이전트 패널(상태 무관, Space Lead 포함)은 최대 50개입니다. 상한에 도달하면 `hcmd ensure`, `hcmd tab spawn`, `hcmd pane spawn`은 새 AI 에이전트를 띄우지 않습니다. 실행 중인 에이전트 재사용과 `--launcher shell`은 막지 않습니다. 서브 탭, Space별 에이전트, 워커 패널 상한은 기본적으로 꺼져 있으며 각 `--max-*` 플래그나 `HCMD_MAX_*` 환경 변수로 켤 수 있습니다.
+
+### 서브 탭 명령 (`hcmd tab`)
+
+Space Lead는 `hcmd tab`으로 자기 Space 안의 워커 서브 탭을 관리합니다.
+
+```bash
+hcmd tab list --verify-busy
+hcmd tab spawn --label test --launcher ai-agent --prompt "Run the unit tests."
+hcmd tab peek test --lines 60
+hcmd tab send test --prompt "Also run the lint check."
+hcmd tab wait --target test --timeout 600
+hcmd tab close test
+```
+
+모든 하위 명령(`list`, `spawn`, `peek`, `send`, `wait`, `close`)은 `--workspace <ID|LABEL>`을 받아 다른 Space의 탭을 다룰 수 있습니다. Space Lead, Commander, Herdr 밖에서 도는 외부 오케스트레이터가 이 옵션을 쓸 수 있고, Tab Lead나 워커가 쓰면 `NOT_SPACE_LEAD` 오류가 납니다. `cubrid-pr-flow` 같은 외부 오케스트레이터는 이 옵션으로 기존 티켓 Space 안에 `review-pr-<N>` 서브 탭을 띄웁니다.
+
+Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
+
+| 오류 코드 | 발생 조건 | 해결 방법 |
+| --- | --- | --- |
+| `CANNOT_TARGET_PRIMARY_TAB` | `hcmd tab send --workspace <ws>`가 Tab 1을 가리킬 때 | Tab 1이 아닌 서브 탭을 지정하거나, Space Lead에게는 `hcmd send <ws>`로 보냅니다 |
+| `CANNOT_CLOSE_PRIMARY_TAB` | `hcmd tab close`가 `--workspace` 유무와 상관없이 Tab 1을 가리킬 때 | 워커 서브 탭의 ID나 라벨을 넘깁니다 |
 
 ### 종료 코드
 
@@ -158,4 +180,4 @@ just sync
 just readme-diagrams
 ```
 
-`just check`는 `ruff check .`, `ruff format --check .`, `unittest discover -s tests -v`, `uv build`를 순서대로 검증합니다. `just sync`는 `uv tool install --reinstall .`로 CLI를 재설치하고 `skills/*` 하위 스킬을 `~/.agents/skills`, Claude, Codex, Antigravity 경로에 연결합니다. `just readme-diagrams`는 [`scripts/render-readme-diagrams.sh`](./scripts/render-readme-diagrams.sh)를 통해 라이트·다크 Archify SVG를 다시 생성합니다.
+`just check`는 `ruff check .`, `ruff format --check .`, `unittest discover -s tests -v`, `uv build`를 순서대로 검증합니다. `just sync`는 `uv tool install --reinstall .`로 CLI를 재설치하고 `skills/*` 하위 스킬을 `~/.agents/skills`, Claude, Codex, Antigravity 경로에 연결합니다. `just readme-diagrams`는 [`scripts/render-readme-diagrams.sh`](./scripts/render-readme-diagrams.sh)로 라이트·다크 Archify SVG를 다시 생성합니다.

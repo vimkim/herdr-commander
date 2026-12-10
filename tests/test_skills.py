@@ -7,6 +7,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_ROOT = REPO_ROOT / "skills"
 JUSTFILE_PATH = REPO_ROOT / "justfile"
+INSTALL_SKILLS_SCRIPT_PATH = REPO_ROOT / "scripts" / "install-skills.sh"
 
 EXPECTED_SKILLS = (
     "herdr-commander",
@@ -70,9 +71,11 @@ class SkillPackagingTests(unittest.TestCase):
 
     def test_justfile_install_skill_iterates_over_skill_glob(self) -> None:
         just_text = JUSTFILE_PATH.read_text(encoding="utf-8")
-        self.assertIn('for src in "$skill_root"/*', just_text)
-        self.assertIn('[ -d "$src" ] && [ -f "$src/SKILL.md" ]', just_text)
-        self.assertIn("retired_skills=(herdr-commander-init hcmd-auto)", just_text)
+        self.assertIn("install-skills:\n    scripts/install-skills.sh\n", just_text)
+        script_text = INSTALL_SKILLS_SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertIn('for src in "$skill_root"/*', script_text)
+        self.assertIn('[ -d "$src" ] && [ -f "$src/SKILL.md" ]', script_text)
+        self.assertIn("retired_skills=(herdr-commander-init hcmd-auto)", script_text)
 
     def test_hcmd_auto_on_documents_persistent_daemon_policy_and_config_launchers(self) -> None:
         text = (SKILL_ROOT / "hcmd-auto-on" / "SKILL.md").read_text(encoding="utf-8")
