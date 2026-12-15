@@ -203,6 +203,7 @@ from .orchestrate import (
     read_pane_with_fallback,
     resolve_back_target,
     resolve_focus_target,
+    scroll_pane_to_bottom,
     verify_tabs_claude_busy,
 )
 from .snapshot import (
@@ -484,6 +485,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
+    )
+    p_peek.add_argument(
+        "--scroll-bottom",
+        action="store_true",
+        help=(
+            "Scroll a scrolled-up pane back to the bottom "
+            "(host scrollback + ctrl+end/pagedown for agy/claude) before reading"
+        ),
     )
     p_peek.add_argument(
         "--verify-busy",
@@ -921,6 +930,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
     )
+    p_tab_peek.add_argument(
+        "--scroll-bottom",
+        action="store_true",
+        help=(
+            "Scroll a scrolled-up pane back to the bottom "
+            "(host scrollback + ctrl+end/pagedown for agy/claude) before reading"
+        ),
+    )
 
     p_tab_send = tab_sub.add_parser(
         "send",
@@ -1093,6 +1110,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
+    )
+    p_pane_peek.add_argument(
+        "--scroll-bottom",
+        action="store_true",
+        help=(
+            "Scroll a scrolled-up pane back to the bottom "
+            "(host scrollback + ctrl+end/pagedown for agy/claude) before reading"
+        ),
     )
 
     p_pane_send = pane_sub.add_parser(
@@ -2420,6 +2445,18 @@ def _dispatch(
             and pane.raw_status in {"idle", "done"}
         ):
             pane = verify_panes_agent_busy([pane], client.read_detection)[0]
+        if ns.scroll_bottom and ns.source != "transcript":
+            _scrolled, _method, scroll_warn = scroll_pane_to_bottom(
+                pane.pane_id,
+                read_pane=client.read_pane,
+                has_agent=pane.agent_kind is not None,
+                agent_kind=pane.agent_kind,
+                agent_status=pane.effective_status,
+                send_keys=agent_send_keys,
+                scroll_host_bottom=getattr(client, "scroll_pane_bottom", None),
+            )
+            if scroll_warn and mode.fmt != "json":
+                sys.stderr.write(f"Warning: {scroll_warn}\n")
         text, eff_src, scr_hint, warn_msg = read_pane_with_fallback(
             pane.pane_id,
             read_pane=client.read_pane,
@@ -3914,6 +3951,18 @@ def _dispatch_tab(
                 "Inspect the tab in Herdr.",
             )
         pane = tab.primary_pane
+        if ns.scroll_bottom and ns.source != "transcript":
+            _scrolled, _method, scroll_warn = scroll_pane_to_bottom(
+                pane.pane_id,
+                read_pane=client.read_pane,
+                has_agent=pane.agent_kind is not None,
+                agent_kind=pane.agent_kind,
+                agent_status=pane.effective_status,
+                send_keys=agent_send_keys,
+                scroll_host_bottom=getattr(client, "scroll_pane_bottom", None),
+            )
+            if scroll_warn and mode.fmt != "json":
+                sys.stderr.write(f"Warning: {scroll_warn}\n")
         text, eff_src, scr_hint, warn_msg = read_pane_with_fallback(
             pane.pane_id,
             read_pane=client.read_pane,
@@ -4103,6 +4152,18 @@ def _dispatch_pane(
                 exit_code=EXIT_USAGE,
             )
         pane = resolve_pane_target(tab.panes, ns.target)
+        if ns.scroll_bottom and ns.source != "transcript":
+            _scrolled, _method, scroll_warn = scroll_pane_to_bottom(
+                pane.pane_id,
+                read_pane=client.read_pane,
+                has_agent=pane.agent_kind is not None,
+                agent_kind=pane.agent_kind,
+                agent_status=pane.effective_status,
+                send_keys=agent_send_keys,
+                scroll_host_bottom=getattr(client, "scroll_pane_bottom", None),
+            )
+            if scroll_warn and mode.fmt != "json":
+                sys.stderr.write(f"Warning: {scroll_warn}\n")
         text, eff_src, scr_hint, warn_msg = read_pane_with_fallback(
             pane.pane_id,
             read_pane=client.read_pane,

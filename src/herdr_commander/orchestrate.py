@@ -3166,6 +3166,71 @@ def read_pane_with_fallback(
     return viewport_text, source, scrolled_hint, None
 
 
+def scroll_pane_to_bottom(
+    pane_id: str,
+    *,
+    read_pane: ReadPaneFn,
+    has_agent: bool,
+    agent_kind: str | None = None,
+    agent_status: str = "unknown",
+    send_keys: SendKeysFn | None = None,
+    scroll_host_bottom: Callable[[str], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    settle_seconds: float = 0.15,
+    max_pagedown_bursts: int = 4,
+) -> tuple[bool, str | None, str | None]:
+    """Reset host scrollback and/or send bottom-scroll keys to clear scrolled TUI viewports."""
+    if scroll_host_bottom is not None:
+        try:
+            scroll_host_bottom(pane_id)
+        except CliError:
+            pass
+
+    if agent_kind not in {"agy", "claude"} or send_keys is None:
+        return (False, "host-scroll" if scroll_host_bottom is not None else None, None)
+
+    if agent_status == "blocked":
+        return (
+            False,
+            None,
+            f"Skipped --scroll-bottom key injection for blocked pane {pane_id}",
+        )
+
+    read = read_pane(pane_id, has_agent=has_agent, source="visible", lines=40)
+    if detect_agent_scroll_indicator(agent_kind, str(read["text"])) is None:
+        return False, None, None
+
+    try:
+        send_keys(pane_id, ["ctrl+end"])
+    except CliError:
+        pass
+    else:
+        sleep_fn(settle_seconds)
+        after = read_pane(pane_id, has_agent=has_agent, source="visible", lines=40)
+        if detect_agent_scroll_indicator(agent_kind, str(after["text"])) is None:
+            return True, "ctrl+end", None
+
+    for _ in range(max_pagedown_bursts):
+        try:
+            send_keys(pane_id, ["pagedown", "pagedown", "pagedown"])
+        except CliError as exc:
+            return (
+                False,
+                None,
+                f"Failed to scroll pane {pane_id} via send-keys: {exc.message}",
+            )
+        sleep_fn(settle_seconds)
+        after = read_pane(pane_id, has_agent=has_agent, source="visible", lines=40)
+        if detect_agent_scroll_indicator(agent_kind, str(after["text"])) is None:
+            return True, "pagedown", None
+
+    return (
+        True,
+        "pagedown-partial",
+        f"Pane {pane_id} still scrolled after {max_pagedown_bursts} pagedown bursts",
+    )
+
+
 def _make_digest_peek(
     *,
     tab_id: str,

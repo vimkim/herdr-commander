@@ -16,7 +16,7 @@ Act strictly as the async-first coordinator in your own Herdr workspace. Never e
   - Do **not** run `hcmd wait` or `hcmd send --wait` by default after dispatching Spaces.
   - Do **not** ask *"should I wait here?"* — background async execution is the default.
   - Blocking waits (`hcmd wait` / `hcmd send --wait` / `hcmd auto serve`) are strictly **opt-in** (or run inside explicit foreground `/hcmd-auto-serve` loops).
-- **`hcmd`-only inspection & reporting**: Inspect Space status, blockers, and results **strictly via `hcmd`** (`hcmd digest`, `hcmd status`, `hcmd peek [--tab/--pane]`, `hcmd find`, `hcmd ensure`, `hcmd send`, `hcmd tab`, `hcmd self-context`, `hcmd rotate`).
+- **`hcmd`-only inspection & reporting**: Inspect Space status, blockers, and results **strictly via `hcmd`** (`hcmd digest`, `hcmd status`, `hcmd peek [--tab/--pane]`, `hcmd find`, `hcmd ensure`, `hcmd send`, `hcmd tab`, `hcmd self-context`, `hcmd rotate`). Use `hcmd peek ... --scroll-bottom` to actively scroll a scrolled-up pane back to the bottom, or `--source transcript` for direct transcript tail output.
   - **Forbidden bypasses**: Never call raw `herdr pane read` / `herdr agent read` / `herdr api snapshot`, never probe worker worktrees directly (`git -C`, `cat`, `rg`), and never execute task work inside the Commander session or bypass Herdr with in-process subagents or swarms.
 - **4-tier hierarchy & session cap**:
   - **Herdr Commander** (this session, registered via `hcmd commander claim`): dispatches and monitors Spaces asynchronously via `hcmd` (`hss` works as a compatibility alias), and routes one-off Q&A to `commander_tab` sub-tabs (`tabs[1..]` in Commander's own Space).

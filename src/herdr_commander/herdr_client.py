@@ -163,6 +163,14 @@ class HerdrSocketClient:
         """Focus a pane (and its enclosing tab and workspace) via Herdr socket RPC."""
         return self.request("pane.focus", {"pane_id": pane_id}, timeout=timeout)
 
+    def scroll_pane_bottom(self, pane_id: str, *, timeout: float = 3.0) -> dict[str, Any]:
+        """Reset Herdr host scrollback offset to the bottom for a pane."""
+        return self.request(
+            "pane.scroll",
+            {"pane_id": pane_id, "offset_from_bottom": 0},
+            timeout=timeout,
+        )
+
     def read_detection(self, pane_id: str, *, lines: int = 60, timeout: float = 3.0) -> str:
         """Read the detection bottom-buffer text for an agent pane."""
         read = self.read_pane(

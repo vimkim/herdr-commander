@@ -1997,6 +1997,18 @@ class CliContractTests(unittest.TestCase):
                 self.assertEqual(tr_data["source"], "transcript")
                 self.assertEqual(tr_data["effective_source"], "agy-transcript")
 
+    def test_scroll_bottom_flag_accepted_on_peek_tab_peek_and_pane_peek(self) -> None:
+        from herdr_commander.cli import build_parser
+
+        parser = build_parser()
+        for argv in (
+            ["peek", "w1", "--scroll-bottom"],
+            ["tab", "peek", "t1", "--scroll-bottom"],
+            ["pane", "peek", "p1", "--scroll-bottom"],
+        ):
+            ns = parser.parse_args(argv)
+            self.assertTrue(ns.scroll_bottom)
+
 
 if __name__ == "__main__":
     unittest.main()

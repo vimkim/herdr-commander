@@ -37,6 +37,7 @@ Handle entries returned by `hcmd digest` strictly in this order:
    - Note that Claude Code sessions routinely settle directly to `idle`; `--since-last` catches `working`/`busy_bg` -> `idle` transitions automatically as `settled_idle`.
    - Check `workspace.sub_tabs.any_working` before declaring a Space completely finished; if sub-tabs are still running while Tab 1 settled, report that sub-tabs remain active (or ask Tab 1 to confirm).
    - If `truncated: true` and evidence (commit/PR/test count) is cut off, run a targeted `hcmd peek <ws> --lines 60`.
+   - Scrolled alt-screen panes (`agy`/`claude`) automatically fall back to local transcripts (`effective_source: *-transcript-fallback`); when you actively want to reset a scrolled pane's live TUI viewport to the bottom (or when a transcript is unavailable), use `hcmd peek <ws> [--tab ...] [--pane ...] --scroll-bottom` (or `--source transcript` to read the latest turn directly).
 3. **`closed_workspaces`**:
    - Report closed workspaces so external task notes or cleanups can be reconciled.
 

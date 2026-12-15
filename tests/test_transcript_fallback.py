@@ -12,7 +12,11 @@ from herdr_commander.herdr_client import (
     resolve_claude_transcript_path,
 )
 from herdr_commander.models import CliError, PrimaryPane, SpaceSnapshot, SubTabRollup
-from herdr_commander.orchestrate import execute_digest_with_cursor, read_pane_with_fallback
+from herdr_commander.orchestrate import (
+    execute_digest_with_cursor,
+    read_pane_with_fallback,
+    scroll_pane_to_bottom,
+)
 from herdr_commander.snapshot import (
     detect_agy_scroll_indicator,
     detect_claude_scroll_indicator,
@@ -430,6 +434,108 @@ class FallbackOrchestrationTests(unittest.TestCase):
         self.assertTrue(res2.changed)
         self.assertEqual(res2.entries[0].change_reason, "output_updated")
         self.assertEqual(res2.entries[0].peeks[0].text, "Turn 2 complete")
+
+
+class ScrollPaneToBottomTests(unittest.TestCase):
+    def test_scroll_bottom_uses_ctrl_end_and_pagedown_fallback_and_guards_blocked(self) -> None:
+        scrolled_view = (
+            "Old output\n"
+            "↓ 25 lines · 1 turn\n"
+            "────────────────────────────────────────\n"
+            "> \n"
+            "────────────────────────────────────────\n"
+        )
+        bottom_view = (
+            "Latest output\n"
+            "────────────────────────────────────────\n"
+            "> \n"
+            "────────────────────────────────────────\n"
+        )
+
+        # 1. ctrl+end clears scroll indicator on first try.
+        sent_keys: list[tuple[str, list[str]]] = []
+        host_scrolled: list[str] = []
+        reads = [scrolled_view, bottom_view]
+
+        def fake_read_1(
+            pane_id: str, *, has_agent: bool, source: str = "recent-unwrapped", lines: int = 40
+        ) -> dict[str, str]:
+            return {"pane_id": pane_id, "text": reads.pop(0)}
+
+        did, method, warn = scroll_pane_to_bottom(
+            "w1:p1",
+            read_pane=fake_read_1,
+            has_agent=True,
+            agent_kind="agy",
+            agent_status="done",
+            send_keys=lambda pid, keys: sent_keys.append((pid, list(keys))) or {},
+            scroll_host_bottom=lambda pid: host_scrolled.append(pid) or {},
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(did)
+        self.assertEqual(method, "ctrl+end")
+        self.assertIsNone(warn)
+        self.assertEqual(host_scrolled, ["w1:p1"])
+        self.assertEqual(sent_keys, [("w1:p1", ["ctrl+end"])])
+
+        # 2. If ctrl+end raises CliError, falls back to pagedown bursts until bottom reached.
+        sent_keys_2: list[list[str]] = []
+        reads_2 = [scrolled_view, scrolled_view, bottom_view]
+
+        def fake_send_2(pane_id: str, keys: list[str]) -> dict[str, str]:
+            sent_keys_2.append(list(keys))
+            if keys == ["ctrl+end"]:
+                raise CliError("AGENT_SEND_KEYS_FAILED", "unsupported ctrl+end", "Use pagedown")
+            return {}
+
+        did2, method2, warn2 = scroll_pane_to_bottom(
+            "w1:p1",
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": reads_2.pop(0)},
+            has_agent=True,
+            agent_kind="agy",
+            agent_status="idle",
+            send_keys=fake_send_2,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(did2)
+        self.assertEqual(method2, "pagedown")
+        self.assertIsNone(warn2)
+        self.assertEqual(
+            sent_keys_2,
+            [
+                ["ctrl+end"],
+                ["pagedown", "pagedown", "pagedown"],
+                ["pagedown", "pagedown", "pagedown"],
+            ],
+        )
+
+        # 3. Blocked panes skip key injection, and un-scrolled panes send zero keys.
+        sent_keys_3: list[list[str]] = []
+        did3, method3, warn3 = scroll_pane_to_bottom(
+            "w1:p1",
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": scrolled_view},
+            has_agent=True,
+            agent_kind="agy",
+            agent_status="blocked",
+            send_keys=lambda _pid, keys: sent_keys_3.append(list(keys)) or {},
+        )
+        self.assertFalse(did3)
+        self.assertIsNone(method3)
+        assert warn3 is not None
+        self.assertEqual(sent_keys_3, [])
+
+        did4, method4, warn4 = scroll_pane_to_bottom(
+            "w1:p1",
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": bottom_view},
+            has_agent=True,
+            agent_kind="claude",
+            agent_status="done",
+            send_keys=lambda _pid, keys: sent_keys_3.append(list(keys)) or {},
+        )
+        self.assertFalse(did4)
+        self.assertIsNone(method4)
+        self.assertIsNone(warn4)
+        self.assertEqual(sent_keys_3, [])
 
 
 if __name__ == "__main__":
