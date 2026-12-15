@@ -215,9 +215,26 @@ class PeekResult:
     source: str
     lines: int
     text: str
+    effective_source: str | None = None
+    scrolled_hint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data: dict[str, Any] = {
+            "workspace_id": self.workspace_id,
+            "label": self.label,
+            "tab_id": self.tab_id,
+            "pane_id": self.pane_id,
+            "agent_kind": self.agent_kind,
+            "agent_status": self.agent_status,
+            "source": self.source,
+            "lines": self.lines,
+            "text": self.text,
+        }
+        if self.effective_source is not None and self.effective_source != self.source:
+            data["effective_source"] = self.effective_source
+        if self.scrolled_hint is not None:
+            data["scrolled_hint"] = self.scrolled_hint
+        return data
 
 
 @dataclass(frozen=True)
@@ -234,6 +251,8 @@ class DigestPeek:
     text: str
     truncated: bool = False
     web_url: str | None = None
+    effective_source: str | None = None
+    scrolled_hint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -250,6 +269,10 @@ class DigestPeek:
             data["truncated"] = True
         if self.web_url is not None:
             data["web_url"] = self.web_url
+        if self.effective_source is not None:
+            data["effective_source"] = self.effective_source
+        if self.scrolled_hint is not None:
+            data["scrolled_hint"] = self.scrolled_hint
         return data
 
     def to_compact_dict(self) -> dict[str, Any]:
@@ -268,6 +291,10 @@ class DigestPeek:
             data["truncated"] = True
         if self.web_url is not None:
             data["web_url"] = self.web_url
+        if self.effective_source is not None:
+            data["effective_source"] = self.effective_source
+        if self.scrolled_hint is not None:
+            data["scrolled_hint"] = self.scrolled_hint
         return data
 
 

@@ -71,6 +71,8 @@ class SnapshotTests(unittest.TestCase):
                     "tab_label": "3 review-pr-1234",
                     "pane_id": "w1:p4",
                     "revision": 102,
+                    "agent_kind": "codex",
+                    "cwd": "/home/user/gh/api-server",
                 },
             ),
         )

@@ -105,6 +105,7 @@ from .herdr_client import (
     pane_close,
     pane_run,
     pane_split,
+    read_agent_transcript_lines,
     record_self_context_parse_result,
     resolve_auto_audit_path,
     resolve_auto_state_path,
@@ -199,6 +200,7 @@ from .orchestrate import (
     plan_pane_spawn,
     plan_rotate,
     plan_tab_spawn,
+    read_pane_with_fallback,
     resolve_back_target,
     resolve_focus_target,
     verify_tabs_claude_busy,
@@ -455,7 +457,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_digest.add_argument(
         "--source",
-        choices=("visible", "recent", "recent-unwrapped", "detection"),
+        choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
     )
@@ -479,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_peek.add_argument("--lines", type=int, default=40, help="Lines to read (default: 40)")
     p_peek.add_argument(
         "--source",
-        choices=("visible", "recent", "recent-unwrapped", "detection"),
+        choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
     )
@@ -638,7 +640,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wait.add_argument(
         "--source",
-        choices=("visible", "recent", "recent-unwrapped", "detection"),
+        choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source for embedded digest (default: recent-unwrapped)",
     )
@@ -915,7 +917,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tab_peek.add_argument("--lines", type=int, default=40, help="Lines to read (default: 40)")
     p_tab_peek.add_argument(
         "--source",
-        choices=("visible", "recent", "recent-unwrapped", "detection"),
+        choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
     )
@@ -1088,7 +1090,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pane_peek.add_argument("--lines", type=int, default=40, help="Lines to read (default: 40)")
     p_pane_peek.add_argument(
         "--source",
-        choices=("visible", "recent", "recent-unwrapped", "detection"),
+        choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
     )
@@ -2361,6 +2363,9 @@ def _dispatch(
             web_ui_base_url=web_base,
             web_ui_view=web_view,
             web_ui_machine=web_machine,
+            read_transcript_lines=lambda kind, sid, *, cwd=None: read_agent_transcript_lines(
+                kind, sid, cwd=cwd, env=env
+            ),
         )
         if ns.since_last and not ns.no_advance:
             if ns.stage_cursor:
@@ -2415,12 +2420,23 @@ def _dispatch(
             and pane.raw_status in {"idle", "done"}
         ):
             pane = verify_panes_agent_busy([pane], client.read_detection)[0]
-        read = client.read_pane(
+        text, eff_src, scr_hint, warn_msg = read_pane_with_fallback(
             pane.pane_id,
+            read_pane=client.read_pane,
             has_agent=pane.agent_kind is not None,
             source=ns.source,
             lines=ns.lines,
+            agent_kind=pane.agent_kind,
+            agent_status=pane.effective_status,
+            session_id=pane.session_id,
+            cwd=pane.cwd,
+            read_transcript_lines=lambda kind, sid, *, cwd=None: read_agent_transcript_lines(
+                kind, sid, cwd=cwd, env=env
+            ),
+            strict_transcript=True,
         )
+        if warn_msg and mode.fmt != "json":
+            sys.stderr.write(f"Warning: {warn_msg}\n")
         return format_peek(
             PeekResult(
                 workspace_id=space.workspace_id,
@@ -2431,7 +2447,9 @@ def _dispatch(
                 agent_status=pane.effective_status,
                 source=ns.source,
                 lines=ns.lines,
-                text=str(read["text"]),
+                text=text,
+                effective_source=eff_src if eff_src != ns.source else None,
+                scrolled_hint=scr_hint,
             ),
             mode,
         )
@@ -3608,6 +3626,9 @@ def _execute_wait_command(
         settle_window=float(ns.settle_window),
         wait_subtabs_done=bool(ns.wait_subtabs_done),
         wake_policy=ns.wake_policy,
+        read_transcript_lines=lambda kind, sid, *, cwd=None: read_agent_transcript_lines(
+            kind, sid, cwd=cwd, env=env
+        ),
     )
     if ns.since_last and not ns.no_advance and next_cursor is not None:
         if ns.stage_cursor:
@@ -3893,12 +3914,23 @@ def _dispatch_tab(
                 "Inspect the tab in Herdr.",
             )
         pane = tab.primary_pane
-        read = client.read_pane(
+        text, eff_src, scr_hint, warn_msg = read_pane_with_fallback(
             pane.pane_id,
+            read_pane=client.read_pane,
             has_agent=pane.agent_kind is not None,
             source=ns.source,
             lines=ns.lines,
+            agent_kind=pane.agent_kind,
+            agent_status=pane.effective_status,
+            session_id=pane.session_id,
+            cwd=pane.cwd,
+            read_transcript_lines=lambda kind, sid, *, cwd=None: read_agent_transcript_lines(
+                kind, sid, cwd=cwd, env=env
+            ),
+            strict_transcript=True,
         )
+        if warn_msg and mode.fmt != "json":
+            sys.stderr.write(f"Warning: {warn_msg}\n")
         return format_peek(
             PeekResult(
                 workspace_id=caller.workspace_id,
@@ -3909,7 +3941,9 @@ def _dispatch_tab(
                 agent_status=pane.effective_status,
                 source=ns.source,
                 lines=ns.lines,
-                text=str(read["text"]),
+                text=text,
+                effective_source=eff_src if eff_src != ns.source else None,
+                scrolled_hint=scr_hint,
             ),
             mode,
         )
@@ -4069,12 +4103,23 @@ def _dispatch_pane(
                 exit_code=EXIT_USAGE,
             )
         pane = resolve_pane_target(tab.panes, ns.target)
-        read = client.read_pane(
+        text, eff_src, scr_hint, warn_msg = read_pane_with_fallback(
             pane.pane_id,
+            read_pane=client.read_pane,
             has_agent=pane.agent_kind is not None,
             source=ns.source,
             lines=ns.lines,
+            agent_kind=pane.agent_kind,
+            agent_status=pane.effective_status,
+            session_id=pane.session_id,
+            cwd=pane.cwd,
+            read_transcript_lines=lambda kind, sid, *, cwd=None: read_agent_transcript_lines(
+                kind, sid, cwd=cwd, env=env
+            ),
+            strict_transcript=True,
         )
+        if warn_msg and mode.fmt != "json":
+            sys.stderr.write(f"Warning: {warn_msg}\n")
         return format_peek(
             PeekResult(
                 workspace_id=caller.workspace_id,
@@ -4085,7 +4130,9 @@ def _dispatch_pane(
                 agent_status=pane.effective_status,
                 source=ns.source,
                 lines=ns.lines,
-                text=str(read["text"]),
+                text=text,
+                effective_source=eff_src if eff_src != ns.source else None,
+                scrolled_hint=scr_hint,
             ),
             mode,
         )

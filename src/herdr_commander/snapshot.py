@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -301,7 +302,7 @@ def parse_snapshot(
         primary_pane_id = primary_pane.pane_id if primary_pane else None
         status_counts: dict[str, int] = {}
         extra_pane_count = 0
-        blocked_panes: list[dict[str, str]] = []
+        blocked_panes: list[dict[str, Any]] = []
         for tab in ws_tabs:
             tid = str(tab["tab_id"])
             tab_label_clean = strip_tab_decorations(str(tab.get("label") or ""))
@@ -310,23 +311,43 @@ def parse_snapshot(
                 if pid == primary_pane_id:
                     continue
                 extra_pane_count += 1
-                st = _pane_effective_status(pane, agents_by_pane.get(pid))
+                agent = agents_by_pane.get(pid)
+                st = _pane_effective_status(pane, agent)
                 status_counts[st] = status_counts.get(st, 0) + 1
                 if st == "blocked":
-                    agent = agents_by_pane.get(pid)
                     rev_raw = (
                         agent.get("revision")
                         if agent is not None and agent.get("revision") is not None
                         else pane.get("revision")
                     )
-                    blocked_panes.append(
-                        {
-                            "tab_id": tid,
-                            "tab_label": tab_label_clean,
-                            "pane_id": pid,
-                            "revision": int(rev_raw or 0),
-                        }
+                    merged_sub = {**pane, **(agent or {})}
+                    sub_kind_raw = merged_sub.get("agent")
+                    sub_kind = (
+                        str(sub_kind_raw)
+                        if isinstance(sub_kind_raw, str) and sub_kind_raw
+                        else None
                     )
+                    sub_sess_obj = merged_sub.get("agent_session")
+                    sub_session_id = (
+                        str(sub_sess_obj.get("value"))
+                        if isinstance(sub_sess_obj, dict)
+                        and isinstance(sub_sess_obj.get("value"), str)
+                        and sub_sess_obj.get("value")
+                        else None
+                    )
+                    bp_entry: dict[str, Any] = {
+                        "tab_id": tid,
+                        "tab_label": tab_label_clean,
+                        "pane_id": pid,
+                        "revision": int(rev_raw or 0),
+                    }
+                    if sub_kind is not None:
+                        bp_entry["agent_kind"] = sub_kind
+                    if sub_session_id is not None:
+                        bp_entry["session_id"] = sub_session_id
+                    if isinstance(merged_sub.get("cwd"), str) and merged_sub.get("cwd"):
+                        bp_entry["cwd"] = str(merged_sub["cwd"])
+                    blocked_panes.append(bp_entry)
 
         sub_tabs = SubTabRollup(
             extra_tab_count=max(0, len(ws_tabs) - 1),
@@ -1899,3 +1920,337 @@ def parse_self_context_statusline(text: str) -> dict[str, Any]:
         "rate_limits": extracted["rate_limits"],
         "statusline": extracted["matched_line"],
     }
+
+
+_AGY_SCROLL_INDICATOR_RE = re.compile(
+    r"^\s*(↓\s+\d+\s+lines?(?:\s*[·•]\s*\d+\s+turns?)?)\s*$",
+    re.IGNORECASE,
+)
+_CLAUDE_SCROLL_INDICATOR_RE = re.compile(
+    r"(↓\s+\d+\s+(?:lines?|new\s+messages?)|\bscroll(?:ed)?\s+up\b|↓\s+to\s+(?:bottom|latest))",
+    re.IGNORECASE,
+)
+
+
+def _find_bottom_prompt_box(
+    lines: Sequence[str], prompt_re: re.Pattern[str]
+) -> tuple[int, int] | None:
+    """Locate the bottom-most `───` rule box containing `prompt_re`."""
+    for end in range(len(lines) - 1, -1, -1):
+        if _RULE.match(lines[end]):
+            for start in range(end - 1, -1, -1):
+                if _RULE.match(lines[start]):
+                    if any(prompt_re.match(line) for line in lines[start + 1 : end]):
+                        return (start, end)
+                    break
+            break
+    return None
+
+
+def detect_agy_scroll_indicator(text: str) -> str | None:
+    """Detect `agy` TUI scrolled-up viewport indicator immediately above the prompt box."""
+    lines = strip_ansi(text).splitlines()
+    box = _find_bottom_prompt_box(lines, _AGY_PROMPT)
+    if box is not None:
+        window = [line for line in lines[: box[0]] if line.strip()][-3:]
+    else:
+        window = [line for line in lines if line.strip()][-6:]
+    for line in reversed(window):
+        match = _AGY_SCROLL_INDICATOR_RE.match(line)
+        if match is not None:
+            return " ".join(match.group(1).split())
+    return None
+
+
+def detect_claude_scroll_indicator(text: str) -> str | None:
+    """Detect Claude scrolled-up indicator above the `❯` box, ignoring normal footer hints."""
+    lines = strip_ansi(text).splitlines()
+    box = _find_bottom_prompt_box(lines, _PROMPT)
+    if box is None:
+        return None
+    window = [line for line in lines[: box[0]] if line.strip()][-3:]
+    for line in reversed(window):
+        match = _CLAUDE_SCROLL_INDICATOR_RE.search(line)
+        if match is not None:
+            return " ".join(match.group(1).split())
+    return None
+
+
+def detect_agent_scroll_indicator(agent_kind: str | None, text: str) -> str | None:
+    """Detect an alternate-screen scrolled-up indicator for supported agents."""
+    if agent_kind == "agy":
+        return detect_agy_scroll_indicator(text)
+    if agent_kind == "claude":
+        return detect_claude_scroll_indicator(text)
+    return None
+
+
+def _parse_jsonl_records(raw_lines: Sequence[str]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    return records
+
+
+def _clip_tail_lines(text: str, max_lines: int) -> str:
+    stripped = text.strip("\n")
+    if not stripped or max_lines <= 0:
+        return stripped
+    lines = stripped.splitlines()
+    if len(lines) <= max_lines:
+        return stripped
+    return "\n".join(lines[-max_lines:])
+
+
+def _format_questions_summary(raw_questions: Any) -> str:
+    questions = raw_questions
+    if isinstance(raw_questions, str):
+        try:
+            questions = json.loads(raw_questions)
+        except ValueError:
+            return raw_questions.strip()
+    if not isinstance(questions, list):
+        return ""
+    out: list[str] = []
+    for item in questions:
+        if not isinstance(item, dict):
+            continue
+        q_text = str(item.get("question") or "").strip()
+        if q_text:
+            out.append(f"[question] {q_text}")
+        opts = item.get("options")
+        if isinstance(opts, list):
+            for idx, opt in enumerate(opts, start=1):
+                if isinstance(opt, dict):
+                    label = str(opt.get("label") or opt.get("text") or opt).strip()
+                else:
+                    label = str(opt).strip()
+                if label:
+                    out.append(f"  {idx}. {label}")
+    return "\n".join(out)
+
+
+def _format_agy_ask_question(tool_calls: Any) -> str:
+    if not isinstance(tool_calls, list):
+        return ""
+    blocks: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict) or tc.get("name") != "ask_question":
+            continue
+        args = tc.get("args")
+        if isinstance(args, dict):
+            summary = _format_questions_summary(args.get("questions"))
+            if summary:
+                blocks.append(summary)
+    return "\n".join(blocks)
+
+
+def agy_transcript_tail_is_truncated(raw_lines: Sequence[str]) -> bool:
+    """Return True when the latest non-empty `PLANNER_RESPONSE` content was truncated."""
+    records = _parse_jsonl_records(raw_lines)
+    for rec in reversed(records):
+        if rec.get("type") != "PLANNER_RESPONSE":
+            continue
+        content = rec.get("content")
+        if isinstance(content, str) and content.strip():
+            tf = rec.get("truncated_fields")
+            return isinstance(tf, list) and "content" in tf
+    return False
+
+
+def extract_agy_transcript_tail(
+    raw_lines: Sequence[str],
+    *,
+    max_lines: int = 40,
+) -> str | None:
+    """Extract the latest turn response from `agy` JSONL transcript lines."""
+    records = _parse_jsonl_records(raw_lines)
+    if not records:
+        return None
+
+    last_user_idx = -1
+    for idx, rec in enumerate(records):
+        if rec.get("type") == "USER_INPUT":
+            last_user_idx = idx
+    turn_slice = records[last_user_idx + 1 :] if last_user_idx >= 0 else records
+
+    def _extract_from_slice(entries: Sequence[dict[str, Any]]) -> str | None:
+        planners = [r for r in entries if r.get("type") == "PLANNER_RESPONSE"]
+        if not planners:
+            return None
+
+        parts: list[str] = []
+        last_non_empty_content: str | None = None
+        for rec in reversed(planners):
+            content = rec.get("content")
+            if isinstance(content, str) and content.strip():
+                last_non_empty_content = content.strip()
+                break
+        if last_non_empty_content:
+            parts.append(last_non_empty_content)
+
+        tail = planners[-1]
+        ask_summary = _format_agy_ask_question(tail.get("tool_calls"))
+        if not ask_summary:
+            for rec in reversed(planners):
+                ask_summary = _format_agy_ask_question(rec.get("tool_calls"))
+                if ask_summary:
+                    break
+        if ask_summary:
+            parts.append(ask_summary)
+
+        if tail.get("status") == "ERROR":
+            err_msg = str(tail.get("error") or "").strip()
+            tail_content = tail.get("content")
+            if err_msg and not (isinstance(tail_content, str) and tail_content.strip()):
+                parts.append(f"[error] {err_msg}")
+
+        joined = "\n\n".join(p for p in parts if p).strip()
+        return joined or None
+
+    extracted = _extract_from_slice(turn_slice)
+    if extracted is None and last_user_idx >= 0:
+        extracted = _extract_from_slice(records)
+    if not extracted:
+        return None
+    return _clip_tail_lines(extracted, max_lines)
+
+
+def _is_claude_user_turn(rec: Mapping[str, Any]) -> bool:
+    if rec.get("type") != "user":
+        return False
+    msg = rec.get("message")
+    if not isinstance(msg, Mapping):
+        return False
+    content = msg.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        return any(
+            isinstance(block, Mapping)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and bool(block["text"].strip())
+            for block in content
+        )
+    return False
+
+
+def _format_claude_ask_question(block: Mapping[str, Any]) -> str:
+    inp = block.get("input")
+    if not isinstance(inp, Mapping):
+        return ""
+    return _format_questions_summary(inp.get("questions"))
+
+
+def extract_claude_transcript_tail(
+    raw_lines: Sequence[str],
+    *,
+    max_lines: int = 40,
+) -> str | None:
+    """Extract the latest turn assistant text from Claude Code JSONL transcript lines."""
+    records = _parse_jsonl_records(raw_lines)
+    if not records:
+        return None
+
+    last_user_idx = -1
+    for idx, rec in enumerate(records):
+        if _is_claude_user_turn(rec):
+            last_user_idx = idx
+    turn_slice = records[last_user_idx + 1 :] if last_user_idx >= 0 else records
+
+    def _extract_from_slice(entries: Sequence[dict[str, Any]]) -> str | None:
+        latest_text: str | None = None
+        ask_summary: str = ""
+        for rec in reversed(entries):
+            if rec.get("type") != "assistant":
+                continue
+            msg = rec.get("message")
+            if not isinstance(msg, Mapping):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                if latest_text is None:
+                    latest_text = content.strip()
+                break
+            if not isinstance(content, list):
+                continue
+            if not ask_summary:
+                for block in content:
+                    if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                        if block.get("name") == "AskUserQuestion":
+                            ask_summary = _format_claude_ask_question(block)
+                            if ask_summary:
+                                break
+            if latest_text is None:
+                texts = [
+                    block["text"].strip()
+                    for block in content
+                    if isinstance(block, Mapping)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                    and block["text"].strip()
+                ]
+                if texts:
+                    latest_text = "\n".join(texts)
+            if latest_text is not None and ask_summary:
+                break
+
+        parts = [p for p in (latest_text, ask_summary) if p]
+        joined = "\n\n".join(parts).strip()
+        return joined or None
+
+    extracted = _extract_from_slice(turn_slice)
+    if extracted is None and last_user_idx >= 0:
+        extracted = _extract_from_slice(records)
+    if not extracted:
+        return None
+    return _clip_tail_lines(extracted, max_lines)
+
+
+def extract_agent_transcript_tail(
+    agent_kind: str | None,
+    raw_lines: Sequence[str],
+    *,
+    max_lines: int = 40,
+) -> str | None:
+    """Extract the latest turn text from an agent's JSONL transcript lines."""
+    if agent_kind == "agy":
+        return extract_agy_transcript_tail(raw_lines, max_lines=max_lines)
+    if agent_kind == "claude":
+        return extract_claude_transcript_tail(raw_lines, max_lines=max_lines)
+    return None
+
+
+def compose_transcript_fallback_text(
+    transcript_text: str,
+    viewport_text: str | None,
+    *,
+    agent_status: str,
+    max_lines: int,
+) -> str:
+    """Combine transcript tail with bottom viewport dialog lines when blocked."""
+    if agent_status == "blocked" and viewport_text:
+        dialog_lines = [
+            line.rstrip() for line in strip_ansi(viewport_text).splitlines() if line.strip()
+        ][-12:]
+        if dialog_lines:
+            dialog_block = "--- [viewport dialog] ---\n" + "\n".join(dialog_lines)
+            budget = max(max_lines, 20) if max_lines > 0 else 0
+            if budget > 0:
+                transcript_budget = max(1, budget - len(dialog_lines) - 1)
+                clipped_transcript = _clip_tail_lines(transcript_text, transcript_budget)
+            else:
+                clipped_transcript = transcript_text.strip("\n")
+            if clipped_transcript:
+                return f"{clipped_transcript}\n{dialog_block}"
+            return dialog_block
+    return _clip_tail_lines(transcript_text, max_lines)

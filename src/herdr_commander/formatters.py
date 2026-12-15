@@ -438,9 +438,16 @@ def format_peek(result: PeekResult, mode: OutputMode) -> str:
         return format_json_success(result.to_dict())
     if mode.fmt == "plain":
         return result.text.rstrip("\n")
+    source_label = (
+        result.effective_source
+        if result.effective_source and result.effective_source != result.source
+        else result.source
+    )
+    if result.scrolled_hint:
+        source_label = f"{source_label} ({result.scrolled_hint})"
     header = (
         f"[{result.workspace_id} {result.label} | {result.pane_id} "
-        f"| {result.agent_kind or 'shell'}:{result.agent_status} | {result.source}]"
+        f"| {result.agent_kind or 'shell'}:{result.agent_status} | {source_label}]"
     )
     body = result.text.rstrip("\n")
     return f"{header}\n{body}" if body else f"{header}\n(empty)"
@@ -529,11 +536,18 @@ def format_digest(
             f"{reason_suffix}"
         )
         for peek in entry.peeks:
+            source_suffix = ""
+            if peek.effective_source:
+                hint = f" ({peek.scrolled_hint})" if peek.scrolled_hint else ""
+                source_suffix = f" | {peek.effective_source}{hint}"
             if peek.is_primary:
                 kind = peek.agent_kind or "shell"
-                peek_label = f"[primary {peek.pane_id} | {kind}:{peek.agent_status}]"
+                peek_label = f"[primary {peek.pane_id} | {kind}:{peek.agent_status}{source_suffix}]"
             else:
-                peek_label = f"[blocked sub-tab {peek.tab_label} ({peek.tab_id}/{peek.pane_id})]"
+                peek_label = (
+                    f"[blocked sub-tab {peek.tab_label} ({peek.tab_id}/{peek.pane_id})"
+                    f"{source_suffix}]"
+                )
             lines.append(f"  {peek_label}")
             body = peek.text.rstrip("\n")
             if body:

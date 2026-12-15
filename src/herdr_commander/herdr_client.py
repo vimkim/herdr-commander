@@ -31,6 +31,7 @@ from .models import (
     DigestCursor,
     JumpState,
 )
+from .snapshot import agy_transcript_tail_is_truncated, extract_claude_transcript_tail
 
 _T = TypeVar("_T")
 
@@ -1754,3 +1755,140 @@ def save_jump_state(path: Path, state: JumpState) -> None:
     serialized = json.dumps(state.to_dict(), indent=2, ensure_ascii=False) + "\n"
     with _config_file_lock(path):
         _write_text_atomic(path, serialized, default_mode=0o600)
+
+
+def _is_safe_session_id(session_id: str) -> bool:
+    return (
+        bool(session_id)
+        and "\x00" not in session_id
+        and "/" not in session_id
+        and "\\" not in session_id
+        and ".." not in session_id
+    )
+
+
+def _resolve_home_dir(env: Mapping[str, str] | None) -> Path:
+    if env is not None:
+        raw_home = env.get("HOME", "").strip()
+        if raw_home:
+            return Path(raw_home).expanduser()
+    return Path.home()
+
+
+def resolve_agy_transcript_paths(
+    session_id: str,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, Path] | None:
+    """Return `(transcript.jsonl, transcript_full.jsonl)` paths for an `agy` session."""
+    if not _is_safe_session_id(session_id):
+        return None
+    logs_dir = (
+        _resolve_home_dir(env)
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / session_id
+        / ".system_generated"
+        / "logs"
+    )
+    return logs_dir / "transcript.jsonl", logs_dir / "transcript_full.jsonl"
+
+
+def resolve_claude_transcript_path(
+    session_id: str,
+    *,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Return the Claude Code session JSONL path, preferring exact encoded-cwd lookup."""
+    if not _is_safe_session_id(session_id):
+        return None
+    raw_cfg = (env or {}).get("CLAUDE_CONFIG_DIR", "").strip()
+    config_dir = Path(raw_cfg).expanduser() if raw_cfg else (_resolve_home_dir(env) / ".claude")
+    projects_dir = config_dir / "projects"
+    if not projects_dir.is_dir():
+        return None
+    if cwd:
+        encoded = re.sub(r"[^A-Za-z0-9-]", "-", cwd)
+        direct = projects_dir / encoded / f"{session_id}.jsonl"
+        if direct.is_file():
+            return direct
+    for candidate in sorted(projects_dir.glob(f"*/{session_id}.jsonl")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def read_jsonl_tail_lines(
+    path: Path,
+    *,
+    max_bytes: int = 512 * 1024,
+) -> list[str] | None:
+    """Read tail lines of a JSONL file using reverse seek without loading the whole file."""
+    if max_bytes <= 0:
+        return None
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(0, size - max_bytes)
+            handle.seek(start, os.SEEK_SET)
+            raw = handle.read()
+    except OSError:
+        return None
+    if start > 0:
+        nl_idx = raw.find(b"\n")
+        raw = raw[nl_idx + 1 :] if nl_idx != -1 else b""
+    if not raw:
+        return []
+    return raw.decode("utf-8", errors="replace").splitlines()
+
+
+def read_agent_transcript_lines(
+    agent_kind: str | None,
+    session_id: str | None,
+    *,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    max_bytes: int = 512 * 1024,
+) -> list[str] | None:
+    """Read recent transcript JSONL lines for `agy` or `claude` sessions, returning None on miss."""
+    if not isinstance(session_id, str) or not _is_safe_session_id(session_id):
+        return None
+    if agent_kind == "agy":
+        paths = resolve_agy_transcript_paths(session_id, env)
+        if paths is None:
+            return None
+        compact_path, full_path = paths
+        lines = (
+            read_jsonl_tail_lines(compact_path, max_bytes=max_bytes)
+            if compact_path.is_file()
+            else None
+        )
+        if lines is None or agy_transcript_tail_is_truncated(lines):
+            if full_path.is_file():
+                full_lines = read_jsonl_tail_lines(full_path, max_bytes=max(max_bytes, 1024 * 1024))
+                if full_lines is not None:
+                    return full_lines
+        return lines
+
+    if agent_kind == "claude":
+        path = resolve_claude_transcript_path(session_id, cwd=cwd, env=env)
+        if path is None:
+            return None
+        lines = read_jsonl_tail_lines(path, max_bytes=max_bytes)
+        if lines is None:
+            return None
+        if extract_claude_transcript_tail(lines, max_lines=1) is None:
+            try:
+                file_size = path.stat().st_size
+            except OSError:
+                file_size = 0
+            larger_budget = 2 * 1024 * 1024
+            if file_size > max_bytes and max_bytes < larger_budget:
+                retry_lines = read_jsonl_tail_lines(path, max_bytes=larger_budget)
+                if retry_lines is not None:
+                    return retry_lines
+        return lines
+
+    return None

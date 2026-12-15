@@ -68,9 +68,12 @@ from .models import (
 )
 from .snapshot import (
     collect_live_agent_names,
+    compose_transcript_fallback_text,
     compute_find_recommendation,
     count_session_agents,
     count_workspace_non_primary_agents,
+    detect_agent_scroll_indicator,
+    extract_agent_transcript_tail,
     find_matching_spaces,
     has_active_work,
     is_commander_record_live,
@@ -226,6 +229,18 @@ class ReadPaneFn(Protocol):
         source: str = "recent-unwrapped",
         lines: int = 40,
     ) -> dict[str, Any]: ...
+
+
+class ReadTranscriptLinesFn(Protocol):
+    """Callback matching `herdr_client.read_agent_transcript_lines`."""
+
+    def __call__(
+        self,
+        agent_kind: str | None,
+        session_id: str | None,
+        *,
+        cwd: str | None = None,
+    ) -> list[str] | None: ...
 
 
 class SendKeysFn(Protocol):
@@ -1359,6 +1374,7 @@ def execute_wait_with_cursor(
     settle_window: float = 0.0,
     wait_subtabs_done: bool = False,
     wake_policy: str = "all",
+    read_transcript_lines: ReadTranscriptLinesFn | None = None,
 ) -> tuple[WaitResult, DigestCursor | None, list[str]]:
     """Wait via Herdr socket events with optional delta cursor, sub-tab watch, and digest."""
     if wake_policy not in VALID_WAKE_POLICIES:
@@ -1427,6 +1443,7 @@ def execute_wait_with_cursor(
             cursor_scope=cursor_scope,
             ignore_output_updates=transitions_only,
             wait_subtabs_done=wait_subtabs_done,
+            read_transcript_lines=read_transcript_lines,
         )
         warnings.extend(warn_list)
         return res, next_cur
@@ -3069,6 +3086,86 @@ def compact_peek_text(text: str, *, max_chars: int | None) -> tuple[str, bool]:
     return normalized, False
 
 
+def read_pane_with_fallback(
+    pane_id: str,
+    *,
+    read_pane: ReadPaneFn,
+    has_agent: bool,
+    source: str = "recent-unwrapped",
+    lines: int = 40,
+    agent_kind: str | None = None,
+    agent_status: str = "unknown",
+    session_id: str | None = None,
+    cwd: str | None = None,
+    read_transcript_lines: ReadTranscriptLinesFn | None = None,
+    strict_transcript: bool = False,
+) -> tuple[str, str, str | None, str | None]:
+    """Read pane text with local transcript support for scrolled/timed-out `agy` & `claude`."""
+
+    def _try_transcript() -> str | None:
+        if read_transcript_lines is None or agent_kind not in {"agy", "claude"} or not session_id:
+            return None
+        raw_lines = read_transcript_lines(agent_kind, session_id, cwd=cwd)
+        if not raw_lines:
+            return None
+        return extract_agent_transcript_tail(agent_kind, raw_lines, max_lines=lines)
+
+    if source == "transcript":
+        extracted = _try_transcript()
+        if extracted:
+            return extracted, f"{agent_kind}-transcript", None, None
+        if strict_transcript:
+            raise CliError(
+                "TRANSCRIPT_UNAVAILABLE",
+                f"Local transcript is unavailable for pane {pane_id}.",
+                (
+                    "Verify `agent_kind` (`agy`/`claude`) and `session_id` via `hcmd status`, "
+                    "or use `--source recent-unwrapped`."
+                ),
+                exit_code=EXIT_DOMAIN,
+            )
+        read = read_pane(pane_id, has_agent=has_agent, source="recent-unwrapped", lines=lines)
+        return (
+            str(read["text"]),
+            "recent-unwrapped",
+            None,
+            f"{pane_id}: local transcript unavailable; fell back to recent-unwrapped",
+        )
+
+    if source in {"visible", "detection"}:
+        read = read_pane(pane_id, has_agent=has_agent, source=source, lines=lines)
+        return str(read["text"]), source, None, None
+
+    try:
+        read = read_pane(pane_id, has_agent=has_agent, source=source, lines=lines)
+    except CliError as exc:
+        if exc.code == "HERDR_SOCKET_TIMEOUT":
+            extracted = _try_transcript()
+            if extracted:
+                return extracted, f"{agent_kind}-transcript-timeout-fallback", None, None
+        raise
+
+    viewport_text = str(read["text"])
+    scrolled_hint = detect_agent_scroll_indicator(agent_kind, viewport_text)
+    if scrolled_hint is not None and read_transcript_lines is not None and session_id:
+        extracted = _try_transcript()
+        if extracted:
+            composed = compose_transcript_fallback_text(
+                extracted,
+                viewport_text,
+                agent_status=agent_status,
+                max_lines=lines,
+            )
+            return composed, f"{agent_kind}-transcript-fallback", scrolled_hint, None
+        return (
+            viewport_text,
+            source,
+            scrolled_hint,
+            f"Pane {pane_id} is scrolled ({scrolled_hint}); local transcript unavailable",
+        )
+    return viewport_text, source, scrolled_hint, None
+
+
 def _make_digest_peek(
     *,
     tab_id: str,
@@ -3082,6 +3179,8 @@ def _make_digest_peek(
     compact: bool,
     max_chars: int | None,
     web_url: str | None = None,
+    effective_source: str | None = None,
+    scrolled_hint: str | None = None,
 ) -> DigestPeek:
     if compact or max_chars is not None:
         text, truncated = compact_peek_text(raw_text, max_chars=max_chars)
@@ -3098,6 +3197,8 @@ def _make_digest_peek(
         text=text,
         truncated=truncated,
         web_url=web_url,
+        effective_source=effective_source,
+        scrolled_hint=scrolled_hint,
     )
 
 
@@ -3109,6 +3210,7 @@ def execute_digest(
     workspace: str | None = None,
     peek_lines: int = 40,
     peek_source: str = "recent-unwrapped",
+    read_transcript_lines: ReadTranscriptLinesFn | None = None,
 ) -> tuple[DigestResult, list[str]]:
     """Build a non-blocking status digest and harvest attention/target pane snippets."""
     result, _cursor, warnings = execute_digest_with_cursor(
@@ -3119,6 +3221,7 @@ def execute_digest(
         peek_lines=peek_lines,
         peek_source=peek_source,
         since_last=False,
+        read_transcript_lines=read_transcript_lines,
     )
     return result, warnings
 
@@ -3143,6 +3246,7 @@ def execute_digest_with_cursor(
     web_ui_base_url: str | None = None,
     web_ui_view: str = DEFAULT_WEB_UI_VIEW,
     web_ui_machine: str | None = None,
+    read_transcript_lines: ReadTranscriptLinesFn | None = None,
 ) -> tuple[DigestResult, DigestCursor, list[str]]:
     """Build a non-blocking digest with optional delta cursor deduplication and compact peeks."""
     counts: dict[str, int] = {}
@@ -3177,6 +3281,8 @@ def execute_digest_with_cursor(
 
         prev = prev_map.get(space.workspace_id)
         cached_primary_raw: str | None = None
+        cached_primary_source: str | None = None
+        cached_primary_hint: str | None = None
         curr_peek_hash = (
             prev.peek_hash
             if (
@@ -3190,7 +3296,7 @@ def execute_digest_with_cursor(
         # Track sub-tab blocked changes and hashes.
         prev_sub_map = {pid: (rev, ph) for pid, rev, ph in (prev.blocked_subtabs if prev else ())}
         curr_blocked_subtabs: list[tuple[str, int, str | None]] = []
-        subtab_reads: list[tuple[dict[str, Any], str | None]] = []
+        subtab_reads: list[tuple[dict[str, Any], str | None, str | None, str | None]] = []
 
         if since_last:
             primary_reason: str | None = None
@@ -3230,38 +3336,59 @@ def execute_digest_with_cursor(
                     and peek_lines > 0
                 ):
                     try:
-                        read = read_pane(
+                        raw_text, eff_src, scr_hint, warn_msg = read_pane_with_fallback(
                             pane.pane_id,
+                            read_pane=read_pane,
                             has_agent=pane.agent_kind is not None,
                             source=peek_source,
                             lines=peek_lines,
+                            agent_kind=pane.agent_kind,
+                            agent_status=pane.effective_status,
+                            session_id=pane.session_id,
+                            cwd=pane.cwd,
+                            read_transcript_lines=read_transcript_lines,
+                            strict_transcript=False,
                         )
-                        raw_text = str(read["text"])
+                        if warn_msg:
+                            warnings.append(f"{space.workspace_id} ({pane.pane_id}): {warn_msg}")
                         curr_peek_hash = hash_peek_text(raw_text)
                         if prev.peek_hash is None or curr_peek_hash != prev.peek_hash:
                             primary_reason = "output_updated"
                             cached_primary_raw = raw_text
+                            cached_primary_source = eff_src
+                            cached_primary_hint = scr_hint
                     except CliError as exc:
                         warnings.append(f"{space.workspace_id} ({pane.pane_id}): {exc.message}")
 
             for bp in space.sub_tabs.blocked_panes:
                 bp_pid = str(bp["pane_id"])
                 bp_rev = int(bp.get("revision") or 0)
+                bp_kind = bp.get("agent_kind") if isinstance(bp.get("agent_kind"), str) else None
+                bp_sid = bp.get("session_id") if isinstance(bp.get("session_id"), str) else None
+                bp_cwd = bp.get("cwd") if isinstance(bp.get("cwd"), str) else None
                 prev_sub = prev_sub_map.get(bp_pid)
                 if prev_cursor is None or prev_sub is None:
-                    subtab_reads.append((bp, None))
+                    subtab_reads.append((bp, None, None, None))
                 elif bp_rev != prev_sub[0] and peek_lines > 0:
                     try:
-                        read = read_pane(
+                        bp_raw, bp_eff_src, bp_hint, bp_warn = read_pane_with_fallback(
                             bp_pid,
+                            read_pane=read_pane,
                             has_agent=True,
                             source=peek_source,
                             lines=peek_lines,
+                            agent_kind=bp_kind,
+                            agent_status="blocked",
+                            session_id=bp_sid,
+                            cwd=bp_cwd,
+                            read_transcript_lines=read_transcript_lines,
+                            strict_transcript=False,
                         )
-                        bp_raw = str(read["text"])
+                        if bp_warn:
+                            warnings.append(f"{space.workspace_id} ({bp_pid}): {bp_warn}")
                         bp_hash = hash_peek_text(bp_raw)
                         if prev_sub[1] is None or bp_hash != prev_sub[1]:
-                            subtab_reads.append((bp, bp_raw))
+                            subtab_reads.append((bp, bp_raw, bp_eff_src, bp_hint))
                         else:
                             curr_blocked_subtabs.append((bp_pid, bp_rev, prev_sub[1]))
                     except CliError as exc:
@@ -3335,7 +3462,7 @@ def execute_digest_with_cursor(
                 or (include_idle and is_idle_agent)
             )
             include_entry = needs_attention or include_all or workspace is not None
-            subtab_reads = [(bp, None) for bp in space.sub_tabs.blocked_panes]
+            subtab_reads = [(bp, None, None, None) for bp in space.sub_tabs.blocked_panes]
 
         peeks: list[DigestPeek] = []
         if include_entry and peek_lines > 0:
@@ -3361,13 +3488,23 @@ def execute_digest_with_cursor(
             if should_peek_primary and pane is not None:
                 try:
                     if cached_primary_raw is None:
-                        read = read_pane(
-                            pane.pane_id,
-                            has_agent=pane.agent_kind is not None,
-                            source=peek_source,
-                            lines=peek_lines,
+                        cached_primary_raw, cached_primary_source, cached_primary_hint, warn_msg = (
+                            read_pane_with_fallback(
+                                pane.pane_id,
+                                read_pane=read_pane,
+                                has_agent=pane.agent_kind is not None,
+                                source=peek_source,
+                                lines=peek_lines,
+                                agent_kind=pane.agent_kind,
+                                agent_status=pane.effective_status,
+                                session_id=pane.session_id,
+                                cwd=pane.cwd,
+                                read_transcript_lines=read_transcript_lines,
+                                strict_transcript=False,
+                            )
                         )
-                        cached_primary_raw = str(read["text"])
+                        if warn_msg:
+                            warnings.append(f"{space.workspace_id} ({pane.pane_id}): {warn_msg}")
                     curr_peek_hash = hash_peek_text(cached_primary_raw)
                     peeks.append(
                         _make_digest_peek(
@@ -3389,32 +3526,49 @@ def execute_digest_with_cursor(
                                 view=web_ui_view,
                                 machine=web_ui_machine,
                             ),
+                            effective_source=(
+                                cached_primary_source
+                                if cached_primary_source and cached_primary_source != peek_source
+                                else None
+                            ),
+                            scrolled_hint=cached_primary_hint,
                         )
                     )
                 except CliError as exc:
                     warnings.append(f"{space.workspace_id} ({pane.pane_id}): {exc.message}")
 
-            for bp, pre_raw in subtab_reads:
+            for bp, pre_raw, pre_src, pre_hint in subtab_reads:
                 bp_pane_id = str(bp["pane_id"])
                 bp_rev = int(bp.get("revision") or 0)
+                bp_kind = bp.get("agent_kind") if isinstance(bp.get("agent_kind"), str) else None
+                bp_sid = bp.get("session_id") if isinstance(bp.get("session_id"), str) else None
+                bp_cwd = bp.get("cwd") if isinstance(bp.get("cwd"), str) else None
                 try:
                     if pre_raw is None:
-                        read = read_pane(
+                        bp_raw, bp_eff_src, bp_hint, bp_warn = read_pane_with_fallback(
                             bp_pane_id,
+                            read_pane=read_pane,
                             has_agent=True,
                             source=peek_source,
                             lines=peek_lines,
+                            agent_kind=bp_kind,
+                            agent_status="blocked",
+                            session_id=bp_sid,
+                            cwd=bp_cwd,
+                            read_transcript_lines=read_transcript_lines,
+                            strict_transcript=False,
                         )
-                        bp_raw = str(read["text"])
+                        if bp_warn:
+                            warnings.append(f"{space.workspace_id} ({bp_pane_id}): {bp_warn}")
                     else:
-                        bp_raw = pre_raw
+                        bp_raw, bp_eff_src, bp_hint = pre_raw, pre_src, pre_hint
                     curr_blocked_subtabs.append((bp_pane_id, bp_rev, hash_peek_text(bp_raw)))
                     peeks.append(
                         _make_digest_peek(
                             tab_id=str(bp["tab_id"]),
                             tab_label=str(bp["tab_label"]),
                             pane_id=bp_pane_id,
-                            agent_kind=None,
+                            agent_kind=bp_kind,
                             agent_status="blocked",
                             is_primary=False,
                             lines=peek_lines,
@@ -3429,13 +3583,17 @@ def execute_digest_with_cursor(
                                 view=web_ui_view,
                                 machine=web_ui_machine,
                             ),
+                            effective_source=(
+                                bp_eff_src if bp_eff_src and bp_eff_src != peek_source else None
+                            ),
+                            scrolled_hint=bp_hint,
                         )
                     )
                 except CliError as exc:
                     warnings.append(f"{space.workspace_id} ({bp_pane_id}): {exc.message}")
                     curr_blocked_subtabs.append((bp_pane_id, bp_rev, None))
         elif since_last:
-            for bp, pre_raw in subtab_reads:
+            for bp, pre_raw, _pre_src, _pre_hint in subtab_reads:
                 bp_pane_id = str(bp["pane_id"])
                 bp_rev = int(bp.get("revision") or 0)
                 bp_hash = hash_peek_text(pre_raw) if pre_raw is not None else None

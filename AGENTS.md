@@ -16,7 +16,7 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 
 ## Rules
 
-- Keep runtime dependencies empty (Python >=3.11 standard library only).
+- Keep CLI and hook startup fast; prefer the standard library for simple tasks, and allow vetted lightweight runtime dependencies via uv when they materially improve maintainability.
 - Keep business logic pure in `config.py`, `snapshot.py`, `orchestrate.py`, and `formatters.py`; isolate socket, config-file, and subprocess I/O in `config.py`/`herdr_client.py` and stream I/O in `cli.py`.
 - Never assume the first tab of a workspace is `t1` or `number == 1`; always select `tabs[0]` per workspace (and `panes[0]` via layout order).
 - Verify changes with `just check` and install from `main` with `just sync`.

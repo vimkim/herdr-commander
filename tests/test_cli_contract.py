@@ -1934,6 +1934,69 @@ class CliContractTests(unittest.TestCase):
                 err_payload = json.loads(non_tty.stderr.strip().splitlines()[-1])
                 self.assertEqual(err_payload["error"]["code"], "NOT_A_TTY")
 
+    def test_peek_transcript_and_scrolled_fallback_via_socket(self) -> None:
+        snapshot = copy.deepcopy(json.loads(FIXTURE_PATH.read_text(encoding="utf-8")))
+        scrolled_viewport = (
+            "Old scrolled viewport\n"
+            "↓ 54 lines · 2 turns\n"
+            "────────────────────────────────────────\n"
+            "> \n"
+            "────────────────────────────────────────\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home_dir = Path(tmpdir) / "home"
+            logs_dir = (
+                home_dir
+                / ".gemini"
+                / "antigravity-cli"
+                / "brain"
+                / "sess-demo-1"
+                / ".system_generated"
+                / "logs"
+            )
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "transcript.jsonl").write_text(
+                json.dumps({"type": "USER_INPUT", "content": "status?"})
+                + "\n"
+                + json.dumps({"type": "PLANNER_RESPONSE", "content": "Latest hidden answer"})
+                + "\n",
+                encoding="utf-8",
+            )
+            sock_path = Path(tmpdir) / "herdr.sock"
+            with MockHerdrServer(
+                sock_path,
+                snapshot,
+                read_texts={("w1:p1", "recent_unwrapped"): scrolled_viewport},
+            ):
+                env = {"HOME": str(home_dir), "HERDR_WORKSPACE_ID": "w4"}
+                fb_proc = run_cli(
+                    ["--socket", str(sock_path), "peek", "w1", "--json"],
+                    env=env,
+                )
+                self.assertEqual(fb_proc.returncode, 0, fb_proc.stderr)
+                fb_data = json.loads(fb_proc.stdout)["data"]
+                self.assertEqual(fb_data["text"], "Latest hidden answer")
+                self.assertEqual(fb_data["effective_source"], "agy-transcript-fallback")
+                self.assertEqual(fb_data["scrolled_hint"], "↓ 54 lines · 2 turns")
+
+                tr_proc = run_cli(
+                    [
+                        "--socket",
+                        str(sock_path),
+                        "peek",
+                        "w1",
+                        "--source",
+                        "transcript",
+                        "--json",
+                    ],
+                    env=env,
+                )
+                self.assertEqual(tr_proc.returncode, 0, tr_proc.stderr)
+                tr_data = json.loads(tr_proc.stdout)["data"]
+                self.assertEqual(tr_data["text"], "Latest hidden answer")
+                self.assertEqual(tr_data["source"], "transcript")
+                self.assertEqual(tr_data["effective_source"], "agy-transcript")
+
 
 if __name__ == "__main__":
     unittest.main()

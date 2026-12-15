@@ -31,6 +31,7 @@ from .herdr_client import (
     list_handoff_files,
     load_handoff_state,
     notify_hermes,
+    read_agent_transcript_lines,
     resolve_auto_audit_path,
     resolve_auto_state_path,
     resolve_executable,
@@ -50,7 +51,7 @@ from .models import (
     RebindResult,
     SpaceSnapshot,
 )
-from .orchestrate import compact_peek_text
+from .orchestrate import compact_peek_text, read_pane_with_fallback
 from .snapshot import (
     parse_snapshot,
     parse_workspace_tabs,
@@ -211,9 +212,15 @@ def _fetch_blocked_snippets(
             continue
         target_pane_id: str | None = None
         has_agent = True
+        target_agent_kind: str | None = None
+        target_session_id: str | None = None
+        target_cwd: str | None = None
         if is_primary_blocked and space.primary_pane is not None:
             target_pane_id = space.primary_pane.pane_id
             has_agent = space.primary_pane.agent_kind is not None
+            target_agent_kind = space.primary_pane.agent_kind
+            target_session_id = space.primary_pane.session_id
+            target_cwd = space.primary_pane.cwd
         elif is_subtab_blocked:
             primary_id = space.primary_pane.pane_id if space.primary_pane else None
             for tab in parse_workspace_tabs(raw_snap, space.workspace_id):
@@ -221,20 +228,36 @@ def _fetch_blocked_snippets(
                     if pane.pane_id != primary_id and pane.effective_status == "blocked":
                         target_pane_id = pane.pane_id
                         has_agent = pane.agent_kind is not None
+                        target_agent_kind = pane.agent_kind
+                        target_session_id = pane.session_id
+                        target_cwd = pane.cwd
                         break
                 if target_pane_id:
                     break
         if not target_pane_id:
             continue
         try:
-            read = client.read_pane(
+            raw_text, _eff_src, _scr_hint, _warn = read_pane_with_fallback(
                 target_pane_id,
+                read_pane=lambda pid, *, has_agent, source="recent-unwrapped", lines=10: (
+                    client.read_pane(
+                        pid,
+                        has_agent=has_agent,
+                        source=source,
+                        lines=lines,
+                        timeout=3.0,
+                    )
+                ),
                 has_agent=has_agent,
                 source="recent-unwrapped",
                 lines=10,
-                timeout=3.0,
+                agent_kind=target_agent_kind,
+                agent_status="blocked",
+                session_id=target_session_id,
+                cwd=target_cwd,
+                read_transcript_lines=read_agent_transcript_lines,
             )
-            text, _ = compact_peek_text(str(read.get("text") or ""), max_chars=400)
+            text, _ = compact_peek_text(raw_text, max_chars=400)
             if text.strip():
                 snippets[space.workspace_id] = text.strip()
         except (CliError, ValueError, KeyError, TypeError):

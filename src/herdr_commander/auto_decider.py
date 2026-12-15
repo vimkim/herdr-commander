@@ -23,6 +23,7 @@ from .herdr_client import (
     invoke_llm_decider,
     load_custom_decider_policy,
     notify_hermes,
+    read_agent_transcript_lines,
     resolve_executable,
     workspace_close,
 )
@@ -44,6 +45,7 @@ from .orchestrate import (
     compact_peek_text,
     evaluate_auto_budget,
     execute_send,
+    read_pane_with_fallback,
 )
 from .snapshot import (
     classify_agy_detection,
@@ -872,14 +874,26 @@ def run_auto_decide_cycle(
             continue
 
         try:
-            read = client.read_pane(
+            recent_text, _eff_src, _scr_hint, _warn = read_pane_with_fallback(
                 pane.pane_id,
+                read_pane=lambda pid, *, has_agent, source="recent-unwrapped", lines=80: (
+                    client.read_pane(
+                        pid,
+                        has_agent=has_agent,
+                        source=source,
+                        lines=lines,
+                        timeout=5.0,
+                    )
+                ),
                 has_agent=True,
                 source="recent-unwrapped",
                 lines=80,
-                timeout=5.0,
+                agent_kind=pane.agent_kind,
+                agent_status=pane.effective_status,
+                session_id=pane.session_id,
+                cwd=pane.cwd,
+                read_transcript_lines=read_agent_transcript_lines,
             )
-            recent_text = str(read.get("text") or "")
         except (CliError, OSError):
             recent_text = detection_text
 
@@ -1424,14 +1438,26 @@ def _reverify_live_candidate(
         return "non_empty_prompt_buffer", None
 
     try:
-        read = client.read_pane(
+        fresh_text, _eff_src, _scr_hint, _warn = read_pane_with_fallback(
             pane.pane_id,
+            read_pane=lambda pid, *, has_agent, source="recent-unwrapped", lines=80: (
+                client.read_pane(
+                    pid,
+                    has_agent=has_agent,
+                    source=source,
+                    lines=lines,
+                    timeout=5.0,
+                )
+            ),
             has_agent=True,
             source="recent-unwrapped",
             lines=80,
-            timeout=5.0,
+            agent_kind=pane.agent_kind,
+            agent_status=pane.effective_status,
+            session_id=pane.session_id,
+            cwd=pane.cwd,
+            read_transcript_lines=read_agent_transcript_lines,
         )
-        fresh_text = str(read.get("text") or "")
     except (CliError, OSError):
         fresh_text = det_text
     fresh_hash = compute_content_hash(fresh_text.strip() or det_text, max_lines=40)
