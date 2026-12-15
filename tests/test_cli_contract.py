@@ -35,6 +35,7 @@ class MockHerdrServer:
         self.read_texts = read_texts or {}
         self.custom_events = custom_events
         self.burst_events = burst_events
+        self.focused_panes: list[str] = []
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(socket_path))
@@ -98,6 +99,26 @@ class MockHerdrServer:
                     "id": req_id,
                     "result": {"read": {"pane_id": target, "text": text}, "type": "agent_read"},
                 }
+                conn.sendall((json.dumps(resp) + "\n").encode())
+            elif method == "pane.focus":
+                pane_id = req.get("params", {}).get("pane_id")
+                pane_match = next(
+                    (p for p in self.snapshot.get("panes", []) if p.get("pane_id") == pane_id),
+                    None,
+                )
+                if pane_match is None:
+                    resp = {
+                        "id": req_id,
+                        "error": {"code": "not_found", "message": f"unknown pane {pane_id}"},
+                    }
+                else:
+                    self.focused_panes.append(str(pane_id))
+                    self.snapshot["focused_pane_id"] = pane_id
+                    self.snapshot["focused_tab_id"] = pane_match.get("tab_id")
+                    self.snapshot["focused_workspace_id"] = pane_match.get("workspace_id")
+                    for p in self.snapshot.get("panes", []):
+                        p["focused"] = p.get("pane_id") == pane_id
+                    resp = {"id": req_id, "result": {"type": "ok"}}
                 conn.sendall((json.dumps(resp) + "\n").encode())
             elif method == "events.subscribe":
                 ack = {"id": req_id, "result": {"type": "subscription_started"}}
@@ -167,10 +188,16 @@ def run_cli(
         "HERDR_WORKSPACE_ID",
         "HERDR_TAB_ID",
         "HERDR_PANE_ID",
+        "HERDR_ACTIVE_PANE_ID",
         "HERDR_TAB_ROLE",
         "HERDR_PANE_ROLE",
+        "HCMD_WEB_UI_BASE_URL",
+        "HCMD_WEB_UI_VIEW",
+        "HCMD_WEB_UI_MACHINE",
+        "HCMD_CONFIG_PATH",
     ):
         merged_env.pop(var, None)
+    merged_env["HCMD_CONFIG_PATH"] = "/nonexistent/herdr-commander-test/config.toml"
     merged_env["PYTHONPATH"] = str(REPO_ROOT / "src")
     if env:
         merged_env.update(env)
@@ -1763,6 +1790,149 @@ class CliContractTests(unittest.TestCase):
                 self.assertEqual(hard_serve.returncode, 1)
                 hard_err = json.loads(hard_serve.stderr.strip().splitlines()[-1])
                 self.assertEqual(hard_err["error"]["code"], "ROTATE_REQUIRED")
+
+    def test_web_ui_links_and_focus_jump_back_workflow(self) -> None:
+        snapshot = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+        # Mark w6:p2 as blocked so second `--since-last` produces a `still_blocked` item too.
+        for p in snapshot["panes"]:
+            if p["pane_id"] == "w6:p2":
+                p["agent_status"] = "blocked"
+        for a in snapshot["agents"]:
+            if a["pane_id"] == "w6:p2":
+                a["agent_status"] = "blocked"
+        for t in snapshot["tabs"]:
+            if t["tab_id"] == "w6:t2":
+                t["agent_status"] = "blocked"
+        for w in snapshot["workspaces"]:
+            if w["workspace_id"] == "w6":
+                w["agent_status"] = "blocked"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            sock = tmp_path / "herdr.sock"
+            state_dir = tmp_path / "state"
+            cfg_path = tmp_path / "config.toml"
+            cfg_path.write_text(
+                '[web_ui]\nbase_url = "https://dev2.baboon-rudd.ts.net"\nview = "terminal"\n',
+                encoding="utf-8",
+            )
+            base_env = {
+                "HERDR_ENV": "1",
+                "HERDR_SOCKET_PATH": str(sock),
+                "HERDR_WORKSPACE_ID": "w4",
+                "HERDR_TAB_ID": "w4:t1",
+                "HERDR_PANE_ID": "w4:p1",
+                "XDG_STATE_HOME": str(state_dir),
+            }
+            configured_env = {**base_env, "HCMD_CONFIG_PATH": str(cfg_path)}
+
+            with MockHerdrServer(
+                sock,
+                snapshot,
+                read_texts={
+                    ("w6:p2", "detection"): "Allow running tests? [y/n]",
+                    ("w1:p4", "recent_unwrapped"): "Approve PR merge?",
+                    ("w1:p1", "recent_unwrapped"): "All tests passed.",
+                    ("w6:p2", "recent_unwrapped"): "Waiting for approval.",
+                },
+            ) as srv:
+                # 1. Without [web_ui], digest omits `web_url`.
+                no_cfg = run_cli(["digest", "--compact", "--json"], env=base_env)
+                self.assertEqual(no_cfg.returncode, 0, no_cfg.stderr)
+                no_cfg_data = json.loads(no_cfg.stdout)["data"]
+                self.assertNotIn("web_url", no_cfg_data["entries"][0])
+
+                # 2. With [web_ui], status emits `web_url` in JSON and --plain --fields.
+                st_json = run_cli(["status", "--workers-only", "--json"], env=configured_env)
+                self.assertEqual(st_json.returncode, 0, st_json.stderr)
+                st_rows = json.loads(st_json.stdout)["data"]["workspaces"]
+                w1_row = next(r for r in st_rows if r["workspace_id"] == "w1")
+                self.assertEqual(
+                    w1_row["web_url"],
+                    "https://dev2.baboon-rudd.ts.net/?ws=w1-api-server&pane=w1%3Ap1&view=terminal",
+                )
+                st_plain = run_cli(
+                    ["status", "--workers-only", "--plain", "--fields", "workspace_id,web_url"],
+                    env=configured_env,
+                )
+                self.assertEqual(st_plain.returncode, 0, st_plain.stderr)
+                self.assertIn(
+                    "w1\thttps://dev2.baboon-rudd.ts.net/?ws=w1-api-server&pane=w1%3Ap1&view=terminal",
+                    st_plain.stdout,
+                )
+
+                # 3. `digest --since-last --compact --json` emits `web_url` on entries, peeks,
+                #    and caches numbered jump targets; second call puts `w6` in `still_blocked`.
+                dg1 = run_cli(["digest", "--since-last", "--compact", "--json"], env=configured_env)
+                self.assertEqual(dg1.returncode, 0, dg1.stderr)
+                dg1_data = json.loads(dg1.stdout)["data"]
+                self.assertTrue(dg1_data["entries"])
+                for entry in dg1_data["entries"]:
+                    self.assertIn("web_url", entry)
+                    for peek in entry["peeks"]:
+                        self.assertIn("web_url", peek)
+                        self.assertTrue(
+                            peek["web_url"].startswith("https://dev2.baboon-rudd.ts.net/?ws=")
+                        )
+
+                dg2 = run_cli(["digest", "--since-last", "--compact", "--json"], env=configured_env)
+                self.assertEqual(dg2.returncode, 0, dg2.stderr)
+                dg2_data = json.loads(dg2.stdout)["data"]
+                self.assertFalse(dg2_data["changed"])
+                self.assertTrue(dg2_data["still_blocked"])
+                sb0 = dg2_data["still_blocked"][0]
+                self.assertIn("pane_id", sb0)
+                self.assertTrue(sb0["web_url"].startswith("https://dev2.baboon-rudd.ts.net/?ws="))
+
+                # 4. `jump --list --json` shows cached targets; `--dry-run` skips pane.focus.
+                jlist = run_cli(["jump", "--list", "--json"], env=configured_env)
+                self.assertEqual(jlist.returncode, 0, jlist.stderr)
+                jdata = json.loads(jlist.stdout)["data"]
+                self.assertEqual(jdata["source"], "recent_digest")
+                self.assertGreaterEqual(jdata["count"], 1)
+                first_pane = jdata["targets"][0]["pane_id"]
+
+                dry_res = run_cli(["focus", "1", "--dry-run", "--json"], env=configured_env)
+                self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
+                self.assertEqual(srv.focused_panes, [])
+                self.assertTrue(json.loads(dry_res.stdout)["data"]["dry_run"])
+
+                # 5. `focus 1 --json` invokes `pane.focus` and records `previous_pane_id = w4:p1`.
+                f1 = run_cli(["focus", "1", "--json"], env=configured_env)
+                self.assertEqual(f1.returncode, 0, f1.stderr)
+                f1_data = json.loads(f1.stdout)["data"]
+                self.assertEqual(f1_data["pane_id"], first_pane)
+                self.assertEqual(f1_data["previous_pane_id"], "w4:p1")
+                self.assertEqual(f1_data["resolved_from"], "jump_index")
+                self.assertEqual(srv.focused_panes[-1], first_pane)
+
+                # 6. `jump --back --json` returns to `w4:p1`.
+                back_env = {**configured_env, "HERDR_PANE_ID": first_pane}
+                b1 = run_cli(["jump", "--back", "--json"], env=back_env)
+                self.assertEqual(b1.returncode, 0, b1.stderr)
+                b1_data = json.loads(b1.stdout)["data"]
+                self.assertEqual(b1_data["pane_id"], "w4:p1")
+                self.assertEqual(b1_data["resolved_from"], "previous_pane")
+                self.assertEqual(srv.focused_panes[-1], "w4:p1")
+
+                # 7. `focus <pane_id>` and `focus <label> --tab <tab>` resolve directly.
+                f_pane = run_cli(["focus", "w1:p4", "--json"], env=configured_env)
+                self.assertEqual(f_pane.returncode, 0, f_pane.stderr)
+                self.assertEqual(json.loads(f_pane.stdout)["data"]["resolved_from"], "pane_id")
+                self.assertEqual(srv.focused_panes[-1], "w1:p4")
+
+                f_tab = run_cli(
+                    ["focus", "api-server", "--tab", "t2", "--json"],
+                    env=configured_env,
+                )
+                self.assertEqual(f_tab.returncode, 0, f_tab.stderr)
+                self.assertEqual(json.loads(f_tab.stdout)["data"]["pane_id"], "w1:p2")
+
+                # 8. `jump --popup` without a TTY fails cleanly with NOT_A_TTY (exit 2).
+                non_tty = run_cli(["jump", "--popup", "--json"], env=configured_env)
+                self.assertEqual(non_tty.returncode, 2)
+                err_payload = json.loads(non_tty.stderr.strip().splitlines()[-1])
+                self.assertEqual(err_payload["error"]["code"], "NOT_A_TTY")
 
 
 if __name__ == "__main__":

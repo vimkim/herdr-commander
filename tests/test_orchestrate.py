@@ -17,7 +17,9 @@ from herdr_commander.models import (
     EXIT_USAGE,
     AutoState,
     CliError,
+    CommanderRecord,
     DigestResult,
+    JumpState,
     WaitResult,
 )
 from herdr_commander.orchestrate import (
@@ -26,6 +28,8 @@ from herdr_commander.orchestrate import (
     apply_auto_reset,
     build_agent_start_args,
     build_commander_kickoff_envelope,
+    build_jump_targets_from_digest,
+    build_jump_targets_from_spaces,
     build_pane_run_command,
     build_rotate_bootstrap_prompt,
     compact_peek_text,
@@ -41,6 +45,7 @@ from herdr_commander.orchestrate import (
     execute_send,
     execute_tab_spawn,
     execute_wait_with_cursor,
+    filter_live_jump_targets,
     hash_peek_text,
     normalize_peek_text,
     plan_ensure,
@@ -48,7 +53,9 @@ from herdr_commander.orchestrate import (
     plan_rotate,
     plan_tab_spawn,
     render_handoff_markdown,
+    resolve_back_target,
     resolve_backend_agent,
+    resolve_focus_target,
     sanitize_agent_name,
     validate_send,
 )
@@ -2971,6 +2978,96 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
         self.assertEqual(run_cmds[0], "ay --model gemini-4-hydrogen-medium --effort low")
         self.assertEqual(saved_rot[0][0]["model"], "gemini-4-hydrogen-medium")
         self.assertIn("model=gemini-4-hydrogen-medium effort=low", saved_rot[0][1])
+
+    def test_jump_targets_and_focus_back_resolution(self) -> None:
+        raw = copy.deepcopy(load_fixture())
+        spaces = parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
+
+        digest_res, _cursor, _warns = execute_digest_with_cursor(
+            [s for s in spaces if not s.is_self],
+            read_pane=lambda pid, **_kw: {"pane_id": pid, "text": "Needs approval?"},
+            since_last=True,
+            compact=True,
+            web_ui_base_url="https://dev2.baboon-rudd.ts.net",
+        )
+        targets = build_jump_targets_from_digest(
+            digest_res,
+            spaces,
+            web_ui_base_url="https://dev2.baboon-rudd.ts.net",
+        )
+        self.assertTrue(targets)
+        self.assertEqual([t.index for t in targets], list(range(1, len(targets) + 1)))
+        # Blocked sub-tab w1:p4 in api-server should be included with its web_url.
+        subtab_target = next(t for t in targets if t.pane_id == "w1:p4")
+        self.assertFalse(subtab_target.is_primary)
+        self.assertEqual(
+            subtab_target.web_url,
+            "https://dev2.baboon-rudd.ts.net/?ws=w1-api-server&pane=w1%3Ap4&view=terminal",
+        )
+
+        # Filtering removes closed panes and preserves live ones.
+        live_only = filter_live_jump_targets(
+            targets,
+            {
+                **raw,
+                "panes": [p for p in raw["panes"] if p["pane_id"] != "w1:p4"],
+            },
+            spaces,
+            web_ui_base_url="https://dev2.baboon-rudd.ts.net",
+        )
+        self.assertFalse(any(t.pane_id == "w1:p4" for t in live_only))
+        self.assertEqual([t.index for t in live_only], list(range(1, len(live_only) + 1)))
+
+        # `resolve_focus_target` handles jump index, exact pane ID, and workspace label.
+        idx_res = resolve_focus_target(raw, spaces, "1", jump_targets=targets)
+        self.assertEqual(idx_res[4], targets[0].pane_id)
+        self.assertEqual(idx_res[5], "jump_index")
+
+        pane_res = resolve_focus_target(raw, spaces, "w1:p4")
+        self.assertEqual((pane_res[0], pane_res[4], pane_res[5]), ("w1", "w1:p4", "pane_id"))
+
+        ws_res = resolve_focus_target(raw, spaces, "demo-skills")
+        self.assertEqual((ws_res[0], ws_res[4], ws_res[5]), ("w2", "w2:p4", "workspace"))
+
+        # `build_jump_targets_from_spaces` excludes caller pane when requested.
+        all_targets = build_jump_targets_from_spaces(spaces, exclude_pane_id="w4:p1")
+        self.assertFalse(any(t.pane_id == "w4:p1" for t in all_targets))
+
+        # `resolve_back_target` prefers previous_pane_id, then live commander, else raises.
+        back_prev = resolve_back_target(
+            raw,
+            spaces,
+            jump_state=JumpState(previous_pane_id="w2:p4"),
+            current_pane_id="w1:p4",
+        )
+        self.assertEqual((back_prev[4], back_prev[5]), ("w2:p4", "previous_pane"))
+
+        cmd_rec = CommanderRecord(
+            workspace_id="w4",
+            tab_id="w4:t1",
+            pane_id="w4:p1",
+            label="herdr-spaces-status",
+            socket_path="/tmp/herdr.sock",
+            claimed_at=100.0,
+        )
+        back_cmd = resolve_back_target(
+            raw,
+            spaces,
+            jump_state=JumpState(previous_pane_id="w99:p1"),
+            current_pane_id="w1:p4",
+            commander_record=cmd_rec,
+        )
+        self.assertEqual((back_cmd[4], back_cmd[5]), ("w4:p1", "commander"))
+
+        with self.assertRaises(CliError) as no_back:
+            resolve_back_target(
+                raw,
+                spaces,
+                jump_state=JumpState(),
+                current_pane_id="w4:p1",
+                commander_record=cmd_rec,
+            )
+        self.assertEqual(no_back.exception.code, "NO_PREVIOUS_PANE")
 
 
 if __name__ == "__main__":

@@ -12,13 +12,17 @@ from herdr_commander.cli import main as cli_main
 from herdr_commander.config import (
     DEFAULT_DECIDER_LAUNCHER,
     DEFAULT_ROTATE_LAUNCHER,
+    DEFAULT_WEB_UI_VIEW,
     LlmLauncherSpec,
     build_decider_argv,
+    build_web_ui_url,
     load_commander_config,
     parse_commander_config_text,
     render_default_config_toml,
     resolve_config_path,
     resolve_decider_selection,
+    resolve_web_ui_settings,
+    web_ui_workspace_slug,
 )
 from herdr_commander.models import LEGACY_AY_DEFAULT_MODEL, CliError
 
@@ -358,6 +362,74 @@ stdin_prompt = false
                 rc_dup = cli_main(["auto", "config", "init", "--json"])
             self.assertEqual(rc_dup, 1)
             self.assertEqual(json.loads(err_buf.getvalue())["error"]["code"], "CONFIG_EXISTS")
+
+    def test_web_ui_config_parsing_env_overrides_and_deep_links(self) -> None:
+        cfg = parse_commander_config_text(
+            "[web_ui]\n"
+            'base_url = "https://dev2.baboon-rudd.ts.net/"\n'
+            'view = "chat"\n'
+            'machine = "box1"\n',
+            config_path="/tmp/config.toml",
+        )
+        self.assertEqual(cfg.web_ui_base_url, "https://dev2.baboon-rudd.ts.net")
+        self.assertEqual(cfg.web_ui_view, "chat")
+        self.assertEqual(cfg.web_ui_machine, "box1")
+
+        # Invalid URL scheme and invalid view are rejected.
+        with self.assertRaises(CliError) as bad_url:
+            parse_commander_config_text(
+                '[web_ui]\nbase_url = "ftp://example.com"\n', config_path="/tmp/config.toml"
+            )
+        self.assertEqual(bad_url.exception.code, "INVALID_CONFIG")
+        with self.assertRaises(CliError) as bad_view:
+            parse_commander_config_text(
+                '[web_ui]\nbase_url = "https://example.com"\nview = "split"\n',
+                config_path="/tmp/config.toml",
+            )
+        self.assertEqual(bad_view.exception.code, "INVALID_CONFIG")
+
+        # Environment overrides and explicit disable via empty HCMD_WEB_UI_BASE_URL.
+        base, view, machine = resolve_web_ui_settings(
+            cfg,
+            {
+                "HCMD_WEB_UI_BASE_URL": "https://override.ts.net/",
+                "HCMD_WEB_UI_VIEW": "terminal",
+                "HCMD_WEB_UI_MACHINE": "",
+            },
+        )
+        self.assertEqual((base, view, machine), ("https://override.ts.net", "terminal", None))
+        disabled = resolve_web_ui_settings(cfg, {"HCMD_WEB_UI_BASE_URL": ""})
+        self.assertEqual(disabled, (None, "chat", "box1"))
+
+        # Slug mirroring & URL construction.
+        self.assertEqual(web_ui_workspace_slug("Herdr Web UI"), "herdr-web-ui")
+        self.assertEqual(web_ui_workspace_slug("한글 Space 123"), "space-123")
+        self.assertEqual(
+            web_ui_workspace_slug("alpha-beta-gamma-delta-epsilon-zeta"),
+            "alpha-beta-gamma-delta",
+        )
+        self.assertEqual(
+            build_web_ui_url(
+                "https://dev2.baboon-rudd.ts.net",
+                workspace_id="w2K",
+                label="Herdr Web UI",
+                pane_id="w2K:p1",
+                view=DEFAULT_WEB_UI_VIEW,
+            ),
+            "https://dev2.baboon-rudd.ts.net/?ws=w2K-herdr-web-ui&pane=w2K%3Ap1&view=terminal",
+        )
+        self.assertEqual(
+            build_web_ui_url(
+                "https://dev2.baboon-rudd.ts.net",
+                workspace_id="w2K",
+                label="한글",
+                pane_id="w2K:p1",
+                view="chat",
+                machine="box1",
+            ),
+            "https://dev2.baboon-rudd.ts.net/?machine=box1&ws=w2K&pane=w2K%3Ap1&view=chat",
+        )
+        self.assertIsNone(build_web_ui_url(None, workspace_id="w1", label="x", pane_id="w1:p1"))
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from .config import DEFAULT_WEB_UI_VIEW, build_web_ui_url
 from .models import (
     AI_SLOT_LAUNCHERS,
     AUTO_DISPATCH_ACTIONS,
@@ -40,6 +41,7 @@ from .models import (
     AutoState,
     CallerContext,
     CliError,
+    CommanderRecord,
     DigestCursor,
     DigestCursorEntry,
     DigestEntry,
@@ -47,6 +49,8 @@ from .models import (
     DigestResult,
     EnsurePlan,
     EnsureResult,
+    JumpState,
+    JumpTarget,
     PaneCloseResult,
     PaneInfo,
     PaneSpawnPlan,
@@ -69,10 +73,12 @@ from .snapshot import (
     count_workspace_non_primary_agents,
     find_matching_spaces,
     has_active_work,
+    is_commander_record_live,
     is_primary_exact_match,
     parse_snapshot,
     parse_workspace_tabs,
     resolve_pane_target,
+    resolve_peek_target,
     resolve_tab_target,
     resolve_target,
     strip_ansi,
@@ -3075,6 +3081,7 @@ def _make_digest_peek(
     raw_text: str,
     compact: bool,
     max_chars: int | None,
+    web_url: str | None = None,
 ) -> DigestPeek:
     if compact or max_chars is not None:
         text, truncated = compact_peek_text(raw_text, max_chars=max_chars)
@@ -3090,6 +3097,7 @@ def _make_digest_peek(
         lines=lines,
         text=text,
         truncated=truncated,
+        web_url=web_url,
     )
 
 
@@ -3132,6 +3140,9 @@ def execute_digest_with_cursor(
     now: float | None = None,
     ignore_output_updates: bool = False,
     wait_subtabs_done: bool = False,
+    web_ui_base_url: str | None = None,
+    web_ui_view: str = DEFAULT_WEB_UI_VIEW,
+    web_ui_machine: str | None = None,
 ) -> tuple[DigestResult, DigestCursor, list[str]]:
     """Build a non-blocking digest with optional delta cursor deduplication and compact peeks."""
     counts: dict[str, int] = {}
@@ -3289,15 +3300,33 @@ def execute_digest_with_cursor(
             )
             include_entry = change_reason is not None or include_all or workspace is not None
             if not include_entry and (space.attention == "blocked" or space.sub_tabs.any_blocked):
-                still_blocked.append(
-                    {
-                        "workspace_id": space.workspace_id,
-                        "label": space.label,
-                        "reason": (
-                            "primary_blocked" if space.attention == "blocked" else "subtab_blocked"
-                        ),
-                    }
+                sb_pane_id: str | None = None
+                if space.attention == "blocked" and pane is not None:
+                    sb_pane_id = pane.pane_id
+                elif space.sub_tabs.blocked_panes:
+                    sb_pane_id = str(space.sub_tabs.blocked_panes[0].get("pane_id") or "") or None
+                elif pane is not None:
+                    sb_pane_id = pane.pane_id
+                sb_item: dict[str, str] = {
+                    "workspace_id": space.workspace_id,
+                    "label": space.label,
+                    "reason": (
+                        "primary_blocked" if space.attention == "blocked" else "subtab_blocked"
+                    ),
+                }
+                sb_url = build_web_ui_url(
+                    web_ui_base_url,
+                    workspace_id=space.workspace_id,
+                    label=space.label,
+                    pane_id=sb_pane_id,
+                    view=web_ui_view,
+                    machine=web_ui_machine,
                 )
+                if sb_url is not None:
+                    if sb_pane_id is not None:
+                        sb_item["pane_id"] = sb_pane_id
+                    sb_item["web_url"] = sb_url
+                still_blocked.append(sb_item)
         else:
             change_reason = None
             needs_attention = (
@@ -3352,6 +3381,14 @@ def execute_digest_with_cursor(
                             raw_text=cached_primary_raw,
                             compact=compact,
                             max_chars=max_chars,
+                            web_url=build_web_ui_url(
+                                web_ui_base_url,
+                                workspace_id=space.workspace_id,
+                                label=space.label,
+                                pane_id=pane.pane_id,
+                                view=web_ui_view,
+                                machine=web_ui_machine,
+                            ),
                         )
                     )
                 except CliError as exc:
@@ -3384,6 +3421,14 @@ def execute_digest_with_cursor(
                             raw_text=bp_raw,
                             compact=compact,
                             max_chars=max_chars,
+                            web_url=build_web_ui_url(
+                                web_ui_base_url,
+                                workspace_id=space.workspace_id,
+                                label=space.label,
+                                pane_id=bp_pane_id,
+                                view=web_ui_view,
+                                machine=web_ui_machine,
+                            ),
                         )
                     )
                 except CliError as exc:
@@ -3414,12 +3459,22 @@ def execute_digest_with_cursor(
         )
 
         if include_entry:
+            primary_web_url = build_web_ui_url(
+                web_ui_base_url,
+                workspace_id=space.workspace_id,
+                label=space.label,
+                pane_id=curr_pane_id,
+                view=web_ui_view,
+                machine=web_ui_machine,
+            )
+            entry_web_url = primary_web_url or (peeks[0].web_url if peeks else None)
             entries.append(
                 DigestEntry(
                     space=space,
                     needs_attention=needs_attention,
                     peeks=tuple(peeks),
                     change_reason=change_reason,
+                    web_url=entry_web_url,
                 )
             )
 
@@ -4553,3 +4608,438 @@ def apply_auto_reset(
         state_path=state_path,
     )
     return next_state, audit_entry, res
+
+
+def attach_space_web_urls(
+    spaces: Sequence[SpaceSnapshot],
+    *,
+    web_ui_base_url: str | None,
+    web_ui_view: str = DEFAULT_WEB_UI_VIEW,
+    web_ui_machine: str | None = None,
+) -> list[SpaceSnapshot]:
+    """Attach optional Web UI deep-link URLs onto SpaceSnapshot items."""
+    if not web_ui_base_url:
+        return list(spaces)
+    updated: list[SpaceSnapshot] = []
+    for space in spaces:
+        pane_id = space.primary_pane.pane_id if space.primary_pane else None
+        url = build_web_ui_url(
+            web_ui_base_url,
+            workspace_id=space.workspace_id,
+            label=space.label,
+            pane_id=pane_id,
+            view=web_ui_view,
+            machine=web_ui_machine,
+        )
+        updated.append(replace(space, web_url=url))
+    return updated
+
+
+def build_jump_targets_from_digest(
+    result: DigestResult,
+    spaces: Sequence[SpaceSnapshot],
+    *,
+    web_ui_base_url: str | None = None,
+    web_ui_view: str = DEFAULT_WEB_UI_VIEW,
+    web_ui_machine: str | None = None,
+) -> tuple[JumpTarget, ...]:
+    """Build ordered, pane-deduplicated jump candidates from a `digest` result."""
+    space_map = {space.workspace_id: space for space in spaces}
+    targets: list[JumpTarget] = []
+    seen_panes: set[str] = set()
+
+    def _add(
+        *,
+        workspace_id: str,
+        label: str,
+        tab_id: str | None,
+        tab_label: str | None,
+        pane_id: str,
+        attention: str,
+        agent_kind: str | None,
+        change_reason: str | None,
+        is_primary: bool,
+        web_url: str | None,
+    ) -> None:
+        if not pane_id or pane_id in seen_panes:
+            return
+        seen_panes.add(pane_id)
+        resolved_url = web_url or build_web_ui_url(
+            web_ui_base_url,
+            workspace_id=workspace_id,
+            label=label,
+            pane_id=pane_id,
+            view=web_ui_view,
+            machine=web_ui_machine,
+        )
+        targets.append(
+            JumpTarget(
+                index=len(targets) + 1,
+                workspace_id=workspace_id,
+                label=label,
+                tab_id=tab_id,
+                tab_label=tab_label,
+                pane_id=pane_id,
+                attention=attention,
+                agent_kind=agent_kind,
+                change_reason=change_reason,
+                is_primary=is_primary,
+                web_url=resolved_url,
+            )
+        )
+
+    for entry in result.entries:
+        space = entry.space
+        pane = space.primary_pane
+        primary_tab_label = strip_tab_decorations(space.primary_tab_label or "Tab 1")
+        subtab_peeks = [p for p in entry.peeks if not p.is_primary]
+        primary_peeks = [p for p in entry.peeks if p.is_primary]
+
+        for p in subtab_peeks:
+            _add(
+                workspace_id=space.workspace_id,
+                label=space.label,
+                tab_id=p.tab_id,
+                tab_label=strip_tab_decorations(p.tab_label),
+                pane_id=p.pane_id,
+                attention=p.agent_status,
+                agent_kind=p.agent_kind,
+                change_reason=entry.change_reason or "subtab_blocked",
+                is_primary=False,
+                web_url=p.web_url,
+            )
+
+        include_primary = pane is not None and (
+            bool(primary_peeks) or space.attention in {"blocked", "done"} or not subtab_peeks
+        )
+        if include_primary and pane is not None:
+            p_peek = primary_peeks[0] if primary_peeks else None
+            _add(
+                workspace_id=space.workspace_id,
+                label=space.label,
+                tab_id=space.primary_tab_id,
+                tab_label=primary_tab_label,
+                pane_id=pane.pane_id,
+                attention=space.attention,
+                agent_kind=pane.agent_kind,
+                change_reason=entry.change_reason,
+                is_primary=True,
+                web_url=(p_peek.web_url if p_peek is not None else entry.web_url),
+            )
+
+    for item in result.still_blocked:
+        ws_id = str(item.get("workspace_id") or "")
+        space = space_map.get(ws_id)
+        if space is None:
+            continue
+        reason = str(item.get("reason") or "still_blocked")
+        if reason == "subtab_blocked" and space.sub_tabs.blocked_panes:
+            for bp in space.sub_tabs.blocked_panes:
+                bp_pid = str(bp.get("pane_id") or "")
+                _add(
+                    workspace_id=space.workspace_id,
+                    label=space.label,
+                    tab_id=str(bp.get("tab_id") or "") or None,
+                    tab_label=strip_tab_decorations(str(bp.get("tab_label") or "")) or None,
+                    pane_id=bp_pid,
+                    attention="blocked",
+                    agent_kind=None,
+                    change_reason="still_blocked",
+                    is_primary=False,
+                    web_url=item.get("web_url") if bp_pid == item.get("pane_id") else None,
+                )
+        elif space.primary_pane is not None:
+            pane = space.primary_pane
+            _add(
+                workspace_id=space.workspace_id,
+                label=space.label,
+                tab_id=space.primary_tab_id,
+                tab_label=strip_tab_decorations(space.primary_tab_label or "Tab 1"),
+                pane_id=pane.pane_id,
+                attention=space.attention,
+                agent_kind=pane.agent_kind,
+                change_reason="still_blocked",
+                is_primary=True,
+                web_url=item.get("web_url"),
+            )
+
+    return tuple(targets)
+
+
+def build_jump_targets_from_spaces(
+    spaces: Sequence[SpaceSnapshot],
+    *,
+    exclude_pane_id: str | None = None,
+    web_ui_base_url: str | None = None,
+    web_ui_view: str = DEFAULT_WEB_UI_VIEW,
+    web_ui_machine: str | None = None,
+) -> tuple[JumpTarget, ...]:
+    """Build attention-ordered jump targets across all live workspaces and blocked sub-tabs."""
+    targets: list[JumpTarget] = []
+    seen_panes: set[str] = set()
+
+    for space in spaces:
+        pane = space.primary_pane
+        if pane is not None and pane.pane_id != exclude_pane_id and pane.pane_id not in seen_panes:
+            seen_panes.add(pane.pane_id)
+            targets.append(
+                JumpTarget(
+                    index=len(targets) + 1,
+                    workspace_id=space.workspace_id,
+                    label=space.label,
+                    tab_id=space.primary_tab_id,
+                    tab_label=strip_tab_decorations(space.primary_tab_label or "Tab 1"),
+                    pane_id=pane.pane_id,
+                    attention=space.attention,
+                    agent_kind=pane.agent_kind,
+                    change_reason=None,
+                    is_primary=True,
+                    web_url=build_web_ui_url(
+                        web_ui_base_url,
+                        workspace_id=space.workspace_id,
+                        label=space.label,
+                        pane_id=pane.pane_id,
+                        view=web_ui_view,
+                        machine=web_ui_machine,
+                    ),
+                )
+            )
+        for bp in space.sub_tabs.blocked_panes:
+            bp_pid = str(bp.get("pane_id") or "")
+            if not bp_pid or bp_pid == exclude_pane_id or bp_pid in seen_panes:
+                continue
+            seen_panes.add(bp_pid)
+            targets.append(
+                JumpTarget(
+                    index=len(targets) + 1,
+                    workspace_id=space.workspace_id,
+                    label=space.label,
+                    tab_id=str(bp.get("tab_id") or "") or None,
+                    tab_label=strip_tab_decorations(str(bp.get("tab_label") or "")) or None,
+                    pane_id=bp_pid,
+                    attention="blocked",
+                    agent_kind=None,
+                    change_reason="subtab_blocked",
+                    is_primary=False,
+                    web_url=build_web_ui_url(
+                        web_ui_base_url,
+                        workspace_id=space.workspace_id,
+                        label=space.label,
+                        pane_id=bp_pid,
+                        view=web_ui_view,
+                        machine=web_ui_machine,
+                    ),
+                )
+            )
+    return tuple(targets)
+
+
+def filter_live_jump_targets(
+    targets: Sequence[JumpTarget],
+    raw_snap: Mapping[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    *,
+    web_ui_base_url: str | None = None,
+    web_ui_view: str = DEFAULT_WEB_UI_VIEW,
+    web_ui_machine: str | None = None,
+) -> tuple[JumpTarget, ...]:
+    """Filter persisted jump targets against the live snapshot and refresh live metadata."""
+    pane_map: dict[str, Mapping[str, Any]] = {}
+    for p in raw_snap.get("panes") or ():
+        if isinstance(p, Mapping) and isinstance(p.get("pane_id"), str):
+            pane_map[p["pane_id"]] = p
+
+    tab_map: dict[str, Mapping[str, Any]] = {}
+    for t in raw_snap.get("tabs") or ():
+        if isinstance(t, Mapping) and isinstance(t.get("tab_id"), str):
+            tab_map[t["tab_id"]] = t
+
+    space_map = {space.workspace_id: space for space in spaces}
+    live: list[JumpTarget] = []
+    seen_panes: set[str] = set()
+
+    for target in targets:
+        raw_pane = pane_map.get(target.pane_id)
+        if raw_pane is None or target.pane_id in seen_panes:
+            continue
+        seen_panes.add(target.pane_id)
+        ws_id = str(raw_pane.get("workspace_id") or target.workspace_id)
+        tab_id = str(raw_pane.get("tab_id") or "") or target.tab_id
+        raw_tab = tab_map.get(tab_id) if tab_id else None
+        raw_tab_label = (
+            strip_tab_decorations(str(raw_tab["label"]))
+            if raw_tab is not None and isinstance(raw_tab.get("label"), str)
+            else target.tab_label
+        )
+        space = space_map.get(ws_id)
+        ws_label = space.label if space is not None else target.label
+        is_primary = bool(
+            space is not None
+            and space.primary_pane is not None
+            and space.primary_pane.pane_id == target.pane_id
+        )
+        attention = (
+            space.attention
+            if (is_primary and space is not None)
+            else str(raw_pane.get("agent_status") or target.attention)
+        )
+        raw_agent = raw_pane.get("agent")
+        agent_kind = (
+            str(raw_agent)
+            if isinstance(raw_agent, str) and raw_agent
+            else (
+                space.primary_pane.agent_kind
+                if (is_primary and space is not None and space.primary_pane is not None)
+                else target.agent_kind
+            )
+        )
+        refreshed_url = build_web_ui_url(
+            web_ui_base_url,
+            workspace_id=ws_id,
+            label=ws_label,
+            pane_id=target.pane_id,
+            view=web_ui_view,
+            machine=web_ui_machine,
+        )
+        live.append(
+            JumpTarget(
+                index=len(live) + 1,
+                workspace_id=ws_id,
+                label=ws_label,
+                tab_id=tab_id,
+                tab_label=raw_tab_label,
+                pane_id=target.pane_id,
+                attention=attention,
+                agent_kind=agent_kind,
+                change_reason=target.change_reason,
+                is_primary=is_primary,
+                web_url=refreshed_url if web_ui_base_url is not None else target.web_url,
+            )
+        )
+    return tuple(live)
+
+
+def _lookup_tab_and_workspace_for_pane(
+    raw_snap: Mapping[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    pane_id: str,
+) -> tuple[str, str, str | None, str | None, str] | None:
+    """Resolve `(workspace_id, label, tab_id, tab_label, pane_id)` for a live pane ID."""
+    space_map = {space.workspace_id: space for space in spaces}
+    ws_raw_map = {
+        str(ws.get("workspace_id")): ws
+        for ws in (raw_snap.get("workspaces") or ())
+        if isinstance(ws, Mapping) and isinstance(ws.get("workspace_id"), str)
+    }
+    tab_map = {
+        str(tab.get("tab_id")): tab
+        for tab in (raw_snap.get("tabs") or ())
+        if isinstance(tab, Mapping) and isinstance(tab.get("tab_id"), str)
+    }
+    for raw_pane in raw_snap.get("panes") or ():
+        if not isinstance(raw_pane, Mapping) or raw_pane.get("pane_id") != pane_id:
+            continue
+        ws_id = str(raw_pane.get("workspace_id") or "")
+        tab_id = str(raw_pane.get("tab_id") or "") or None
+        raw_tab = tab_map.get(tab_id) if tab_id else None
+        tab_label = (
+            strip_tab_decorations(str(raw_tab["label"]))
+            if raw_tab is not None and isinstance(raw_tab.get("label"), str)
+            else None
+        )
+        space = space_map.get(ws_id)
+        if space is not None:
+            ws_label = space.label
+        else:
+            raw_ws = ws_raw_map.get(ws_id)
+            ws_label = str(raw_ws.get("label") or ws_id) if raw_ws is not None else ws_id
+        return ws_id, ws_label, tab_id, tab_label, pane_id
+    return None
+
+
+def resolve_focus_target(
+    raw_snap: dict[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    target: str,
+    *,
+    tab_selector: str | None = None,
+    pane_selector: str | None = None,
+    jump_targets: Sequence[JumpTarget] = (),
+) -> tuple[str, str, str | None, str | None, str, str]:
+    """Resolve a focus target by exact pane ID, 1-based jump index, or workspace selector."""
+    cleaned = target.strip()
+    if not cleaned:
+        raise CliError(
+            "MISSING_TARGET",
+            "Target cannot be empty.",
+            "Pass a pane ID, jump number (e.g. 1), workspace ID, or workspace label.",
+            exit_code=EXIT_USAGE,
+        )
+
+    if tab_selector is None and pane_selector is None:
+        direct = _lookup_tab_and_workspace_for_pane(raw_snap, spaces, cleaned)
+        if direct is not None:
+            return (*direct, "pane_id")
+
+        if cleaned.isdigit() and int(cleaned) >= 1:
+            wanted_idx = int(cleaned)
+            for candidate in jump_targets:
+                if candidate.index == wanted_idx:
+                    live = _lookup_tab_and_workspace_for_pane(raw_snap, spaces, candidate.pane_id)
+                    if live is not None:
+                        return (*live, "jump_index")
+                    raise CliError(
+                        "PANE_NOT_FOUND",
+                        f"Jump target [{wanted_idx}] pane {candidate.pane_id} is no longer live.",
+                        "Run `hcmd digest --since-last` or `hcmd jump --list` to refresh targets.",
+                    )
+
+    space, resolved_tab_id, pane = resolve_peek_target(
+        raw_snap,
+        spaces,
+        cleaned,
+        tab_selector=tab_selector,
+        pane_selector=pane_selector,
+    )
+    found = _lookup_tab_and_workspace_for_pane(raw_snap, spaces, pane.pane_id)
+    if found is not None:
+        return (*found, "workspace")
+    return (
+        space.workspace_id,
+        space.label,
+        resolved_tab_id,
+        None,
+        pane.pane_id,
+        "workspace",
+    )
+
+
+def resolve_back_target(
+    raw_snap: dict[str, Any],
+    spaces: Sequence[SpaceSnapshot],
+    *,
+    jump_state: JumpState,
+    current_pane_id: str | None,
+    commander_record: CommanderRecord | None = None,
+) -> tuple[str, str, str | None, str | None, str, str]:
+    """Resolve the previous pane or live Commander pane for `focus --back` / `jump --back`."""
+    prev_id = jump_state.previous_pane_id
+    if prev_id and prev_id != current_pane_id:
+        found = _lookup_tab_and_workspace_for_pane(raw_snap, spaces, prev_id)
+        if found is not None:
+            return (*found, "previous_pane")
+
+    if (
+        commander_record is not None
+        and is_commander_record_live(raw_snap, commander_record)
+        and commander_record.pane_id != current_pane_id
+    ):
+        found_cmd = _lookup_tab_and_workspace_for_pane(raw_snap, spaces, commander_record.pane_id)
+        if found_cmd is not None:
+            return (*found_cmd, "commander")
+
+    raise CliError(
+        "NO_PREVIOUS_PANE",
+        "No live previous pane or active Commander pane to jump back to.",
+        "Focus a target with `hcmd focus <target>` or `hcmd jump --popup` first.",
+    )

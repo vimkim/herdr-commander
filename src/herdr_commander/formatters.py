@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -31,6 +32,8 @@ from .models import (
     DigestResult,
     EnsureResult,
     FindResult,
+    FocusResult,
+    JumpListResult,
     PaneCloseResult,
     PaneInfo,
     PaneSpawnResult,
@@ -64,6 +67,7 @@ STATUS_FIELDS: tuple[str, ...] = (
     "focused",
     "is_self",
     "deleted_hint",
+    "web_url",
 )
 
 DEFAULT_PLAIN_FIELDS: tuple[str, ...] = (
@@ -205,6 +209,7 @@ def _extract_field(space: SpaceSnapshot, field: str) -> str:
         "focused": "true" if space.focused else "false",
         "is_self": "true" if space.is_self else "false",
         "deleted_hint": "true" if space.deleted_hint else "false",
+        "web_url": space.web_url or "-",
     }
     return mapping[field]
 
@@ -1833,3 +1838,93 @@ def format_commander_action(result: CommanderActionResult, mode: OutputMode) -> 
         f"Commander ({result.action}, {status_label}): {label} "
         f"({cmd.workspace_id}, tab {cmd.tab_id or '-'}, pane {cmd.pane_id})"
     )
+
+
+def format_focus(result: FocusResult, mode: OutputMode) -> str:
+    """Render `focus` / `jump` result in json, plain, or human format."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        return "\t".join(
+            (
+                "dry-run" if result.dry_run else "focused",
+                result.workspace_id,
+                result.tab_id or "-",
+                result.pane_id,
+                result.label,
+                result.web_url or "-",
+            )
+        )
+    prefix = "[dry-run] " if result.dry_run else ""
+    tab_part = f", {result.tab_label}" if result.tab_label else ""
+    url_part = f" [{result.web_url}]" if result.web_url else ""
+    return (
+        f"{prefix}Focused {result.label} ({result.workspace_id}, {result.pane_id}{tab_part})"
+        f"{url_part}"
+    )
+
+
+def format_jump_list(result: JumpListResult, mode: OutputMode) -> str:
+    """Render `jump --list` targets in json, plain, or human format."""
+    if mode.fmt == "json":
+        return format_json_success(result.to_dict())
+    if mode.fmt == "plain":
+        return "\n".join(
+            "\t".join(
+                (
+                    str(t.index),
+                    t.workspace_id,
+                    t.pane_id,
+                    t.attention,
+                    t.agent_kind or "shell",
+                    t.change_reason or "-",
+                    t.label,
+                    t.web_url or "-",
+                )
+            )
+            for t in result.targets
+        )
+    if not result.targets:
+        prev_note = (
+            f" (previous pane: {result.previous_pane_id})" if result.previous_pane_id else ""
+        )
+        return f"No jump targets available{prev_note}."
+
+    header_src = "recent digest" if result.source == "recent_digest" else "all workspaces"
+    lines = [f"Jump targets ({header_src}, {len(result.targets)}):"]
+    for t in result.targets:
+        attn = _colorize(f"{t.attention:<8}", t.attention, mode)
+        agent = t.agent_kind or "shell"
+        tab_suffix = f" / {t.tab_label}" if not t.is_primary and t.tab_label else ""
+        reason_suffix = f"  [{t.change_reason}]" if t.change_reason else ""
+        lines.append(
+            f"  [{t.index}]  {attn}  {t.pane_id:<9}  {agent:<7}  "
+            f"{t.label}{tab_suffix}{reason_suffix}"
+        )
+        if t.web_url:
+            lines.append(f"       {t.web_url}")
+    if result.previous_pane_id:
+        lines.append(f"Previous pane: {result.previous_pane_id}")
+    return "\n".join(lines)
+
+
+def fit_terminal_width(text: str, width: int) -> str:
+    """Truncate text to terminal column width accounting for East Asian wide characters."""
+    if width <= 0:
+        return ""
+    widths = [
+        0
+        if unicodedata.combining(ch)
+        else (2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1)
+        for ch in text
+    ]
+    if sum(widths) <= width:
+        return text
+    if width == 1:
+        return "…"
+    used = 0
+    for idx, col in enumerate(widths):
+        if used + col > width - 1:
+            return text[:idx] + "…"
+        used += col
+    return text

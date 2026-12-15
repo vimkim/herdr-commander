@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import os
+import select
+import shutil
 import sqlite3
 import sys
+import termios
 import time
+import tty
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .auto_daemon import (
@@ -29,14 +34,17 @@ from .auto_store import (
     resolve_latest_report_path,
 )
 from .config import (
+    build_web_ui_url,
     load_commander_config,
     render_default_config_toml,
     resolve_config_path,
     resolve_decider_selection,
+    resolve_web_ui_settings,
 )
 from .formatters import (
     STATUS_FIELDS,
     OutputMode,
+    fit_terminal_width,
     format_auto_check,
     format_auto_config,
     format_auto_config_inspect,
@@ -56,6 +64,8 @@ from .formatters import (
     format_ensure,
     format_error,
     format_find,
+    format_focus,
+    format_jump_list,
     format_pane_close,
     format_pane_list,
     format_pane_spawn,
@@ -91,6 +101,7 @@ from .herdr_client import (
     load_commander_record,
     load_digest_cursor,
     load_handoff_state,
+    load_jump_state,
     pane_close,
     pane_run,
     pane_split,
@@ -102,6 +113,7 @@ from .herdr_client import (
     resolve_cursor_scope,
     resolve_executable,
     resolve_handoff_paths,
+    resolve_jump_state_path,
     resolve_pending_cursor_path,
     resolve_self_context_health_path,
     resolve_socket_path,
@@ -109,6 +121,7 @@ from .herdr_client import (
     save_commander_record,
     save_digest_cursor,
     save_handoff_state,
+    save_jump_state,
     save_pending_cursor,
     tab_close,
     tab_create,
@@ -148,6 +161,10 @@ from .models import (
     CommanderActionResult,
     CommanderRecord,
     DigestCommitResult,
+    FocusResult,
+    JumpListResult,
+    JumpState,
+    JumpTarget,
     PaneInfo,
     PeekResult,
     SelfContextResult,
@@ -158,6 +175,9 @@ from .orchestrate import (
     TrustWorkspaceFn,
     apply_auto_record,
     apply_auto_reset,
+    attach_space_web_urls,
+    build_jump_targets_from_digest,
+    build_jump_targets_from_spaces,
     compose_send_prompt,
     evaluate_auto_budget,
     execute_digest_with_cursor,
@@ -174,10 +194,13 @@ from .orchestrate import (
     execute_tab_spawn,
     execute_tab_wait,
     execute_wait_with_cursor,
+    filter_live_jump_targets,
     plan_ensure,
     plan_pane_spawn,
     plan_rotate,
     plan_tab_spawn,
+    resolve_back_target,
+    resolve_focus_target,
     verify_tabs_claude_busy,
 )
 from .snapshot import (
@@ -1931,6 +1954,75 @@ def build_parser() -> argparse.ArgumentParser:
         help="Herdr socket snapshot timeout in seconds (default: 2.0)",
     )
 
+    p_focus = subparsers.add_parser(
+        "focus",
+        parents=[common],
+        help="Focus a Herdr pane by jump number, pane ID, or workspace",
+    )
+    p_focus.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Jump index (1..N), pane ID (e.g. w1:p1), workspace ID, or label",
+    )
+    p_focus.add_argument(
+        "--back",
+        action="store_true",
+        help="Jump back to the previous pane (or active Commander pane)",
+    )
+    p_focus.add_argument(
+        "--tab",
+        default=None,
+        help="Optional tab ID, 1-based tab index, or role label when targeting a workspace",
+    )
+    p_focus.add_argument(
+        "--pane",
+        default=None,
+        help="Optional pane ID or 1-based pane index when targeting a workspace",
+    )
+    p_focus.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve target without switching focus or updating jump history",
+    )
+
+    p_jump = subparsers.add_parser(
+        "jump",
+        parents=[common],
+        help="List, pick interactively, or jump to recent digest / live Space panes",
+    )
+    p_jump.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Optional jump index (1..N), pane ID, workspace ID, or label to focus",
+    )
+    p_jump.add_argument(
+        "--popup",
+        action="store_true",
+        help="Open interactive single-keypress Herdr popup picker",
+    )
+    p_jump.add_argument(
+        "--back",
+        action="store_true",
+        help="Jump back to the previous pane (or active Commander pane)",
+    )
+    p_jump.add_argument(
+        "--all",
+        action="store_true",
+        help="Include all live workspaces instead of only recent digest targets",
+    )
+    p_jump.add_argument(
+        "--list",
+        action="store_true",
+        help="List candidate jump targets without switching focus",
+    )
+    p_jump.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve target without switching focus or updating jump history",
+    )
+
     parser._subcommand_help_map = {  # type: ignore[attr-defined]
         "tab": p_tab,
         "pane": p_pane,
@@ -2110,6 +2202,13 @@ def _dispatch(
             workspace=ns.workspace,
             sort=ns.sort,
         )
+        web_base, web_view, web_machine = _resolve_web_ui(env)
+        filtered = attach_space_web_urls(
+            filtered,
+            web_ui_base_url=web_base,
+            web_ui_view=web_view,
+            web_ui_machine=web_machine,
+        )
         return format_status(
             filtered,
             mode,
@@ -2245,6 +2344,7 @@ def _dispatch(
             workspace=ns.workspace,
             sort="attention",
         )
+        web_base, web_view, web_machine = _resolve_web_ui(env)
         result, next_cursor, digest_warnings = execute_digest_with_cursor(
             filtered,
             read_pane=client.read_pane,
@@ -2259,6 +2359,9 @@ def _dispatch(
             prev_cursor=prev_cursor,
             cursor_scope=cursor_scope,
             wait_subtabs_done=bool(ns.wait_subtabs_done),
+            web_ui_base_url=web_base,
+            web_ui_view=web_view,
+            web_ui_machine=web_machine,
         )
         if ns.since_last and not ns.no_advance:
             if ns.stage_cursor:
@@ -2266,6 +2369,24 @@ def _dispatch(
                 result = replace(result, cursor_staged=True)
             else:
                 save_digest_cursor(cursor_path, next_cursor)
+        if not ns.no_advance and (result.entries or result.still_blocked):
+            jump_targets = build_jump_targets_from_digest(
+                result,
+                filtered,
+                web_ui_base_url=web_base,
+                web_ui_view=web_view,
+                web_ui_machine=web_machine,
+            )
+            if jump_targets:
+                jump_path = resolve_jump_state_path(state_dir, client.socket_path)
+                try:
+                    prev_jump = load_jump_state(jump_path)
+                    save_jump_state(
+                        jump_path,
+                        replace(prev_jump, updated_at=time.time(), targets=jump_targets),
+                    )
+                except OSError:
+                    pass
         for warn in digest_warnings:
             warnings.append(warn)
             if mode.fmt != "json":
@@ -2791,12 +2912,514 @@ def _dispatch(
     if cmd == "pane":
         return _dispatch_pane(ns, client, env, mode)
 
+    if cmd == "focus":
+        return _dispatch_focus(ns, client, env, self_workspace_id, mode)
+
+    if cmd == "jump":
+        return _dispatch_jump(ns, client, env, self_workspace_id, mode)
+
     raise CliError(
         "UNKNOWN_COMMAND",
         f"Unsupported command {cmd!r}.",
         "Run `hcmd --help`.",
         exit_code=EXIT_USAGE,
     )
+
+
+def _resolve_web_ui(env: Mapping[str, str]) -> tuple[str | None, str, str | None]:
+    cfg = load_commander_config(env)
+    return resolve_web_ui_settings(cfg, env)
+
+
+def _current_pane_from_snapshot_and_env(
+    raw_snap: Mapping[str, Any],
+    env: Mapping[str, str],
+) -> str | None:
+    active = env.get("HERDR_ACTIVE_PANE_ID", "").strip()
+    if active:
+        return active
+    focused = raw_snap.get("focused_pane_id")
+    if isinstance(focused, str) and focused.strip():
+        return focused.strip()
+    pane = env.get("HERDR_PANE_ID", "").strip()
+    return pane or None
+
+
+def _apply_focus(
+    *,
+    client: HerdrSocketClient,
+    jump_path: Path,
+    jump_state: JumpState,
+    current_pane_id: str | None,
+    ws_id: str,
+    label: str,
+    tab_id: str | None,
+    tab_label: str | None,
+    pane_id: str,
+    resolved_from: str,
+    web_base: str | None,
+    web_view: str,
+    web_machine: str | None,
+    dry_run: bool,
+) -> FocusResult:
+    web_url = build_web_ui_url(
+        web_base,
+        workspace_id=ws_id,
+        label=label,
+        pane_id=pane_id,
+        view=web_view,
+        machine=web_machine,
+    )
+    next_previous = (
+        current_pane_id
+        if current_pane_id and current_pane_id != pane_id
+        else jump_state.previous_pane_id
+    )
+    if not dry_run:
+        client.focus_pane(pane_id)
+        save_jump_state(
+            jump_path,
+            replace(
+                jump_state,
+                updated_at=time.time(),
+                last_pane_id=pane_id,
+                previous_pane_id=next_previous,
+            ),
+        )
+    return FocusResult(
+        workspace_id=ws_id,
+        label=label,
+        tab_id=tab_id,
+        tab_label=tab_label,
+        pane_id=pane_id,
+        previous_pane_id=next_previous,
+        web_url=web_url,
+        dry_run=dry_run,
+        resolved_from=resolved_from,
+    )
+
+
+def _execute_focus_action(
+    *,
+    target: str | None,
+    back: bool,
+    tab_selector: str | None,
+    pane_selector: str | None,
+    dry_run: bool,
+    client: HerdrSocketClient,
+    env: Mapping[str, str],
+    self_workspace_id: str | None,
+) -> FocusResult:
+    web_base, web_view, web_machine = _resolve_web_ui(env)
+    raw_snap = client.snapshot()
+    spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
+    current_pane_id = _current_pane_from_snapshot_and_env(raw_snap, env)
+    state_dir = resolve_state_dir(env)
+    jump_path = resolve_jump_state_path(state_dir, client.socket_path)
+    jump_state = load_jump_state(jump_path)
+
+    if back:
+        cmd_record = load_commander_record(resolve_commander_path(state_dir))
+        ws_id, label, tab_id, tab_label, pane_id, resolved_from = resolve_back_target(
+            raw_snap,
+            spaces,
+            jump_state=jump_state,
+            current_pane_id=current_pane_id,
+            commander_record=cmd_record,
+        )
+    else:
+        assert target is not None
+        live_targets = filter_live_jump_targets(
+            jump_state.targets,
+            raw_snap,
+            spaces,
+            web_ui_base_url=web_base,
+            web_ui_view=web_view,
+            web_ui_machine=web_machine,
+        )
+        ws_id, label, tab_id, tab_label, pane_id, resolved_from = resolve_focus_target(
+            raw_snap,
+            spaces,
+            target,
+            tab_selector=tab_selector,
+            pane_selector=pane_selector,
+            jump_targets=live_targets,
+        )
+
+    return _apply_focus(
+        client=client,
+        jump_path=jump_path,
+        jump_state=jump_state,
+        current_pane_id=current_pane_id,
+        ws_id=ws_id,
+        label=label,
+        tab_id=tab_id,
+        tab_label=tab_label,
+        pane_id=pane_id,
+        resolved_from=resolved_from,
+        web_base=web_base,
+        web_view=web_view,
+        web_machine=web_machine,
+        dry_run=dry_run,
+    )
+
+
+def _dispatch_focus(
+    ns: argparse.Namespace,
+    client: HerdrSocketClient,
+    env: Mapping[str, str],
+    self_workspace_id: str | None,
+    mode: OutputMode,
+) -> str:
+    if ns.back and ns.target is not None:
+        raise CliError(
+            "INVALID_FLAGS",
+            "Do not pass a positional target with --back.",
+            "Run `hcmd focus --back` alone.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.back and (ns.tab is not None or ns.pane is not None):
+        raise CliError(
+            "INVALID_FLAGS",
+            "--tab and --pane cannot be combined with --back.",
+            "Remove --tab/--pane when using --back.",
+            exit_code=EXIT_USAGE,
+        )
+    if not ns.back and ns.target is None:
+        raise CliError(
+            "MISSING_TARGET",
+            "Specify a target jump number, pane ID, or workspace (or pass --back).",
+            "Run `hcmd focus <target>` or `hcmd focus --back`.",
+            exit_code=EXIT_USAGE,
+        )
+    result = _execute_focus_action(
+        target=ns.target,
+        back=bool(ns.back),
+        tab_selector=ns.tab,
+        pane_selector=ns.pane,
+        dry_run=bool(ns.dry_run),
+        client=client,
+        env=env,
+        self_workspace_id=self_workspace_id,
+    )
+    return format_focus(result, mode)
+
+
+def _dispatch_jump(
+    ns: argparse.Namespace,
+    client: HerdrSocketClient,
+    env: Mapping[str, str],
+    self_workspace_id: str | None,
+    mode: OutputMode,
+) -> str:
+    if ns.popup and (ns.list or ns.back or ns.target is not None):
+        raise CliError(
+            "INVALID_FLAGS",
+            "--popup cannot be combined with --list, --back, or a positional target.",
+            "Run `hcmd jump --popup [--all]` alone.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.back and (ns.list or ns.target is not None):
+        raise CliError(
+            "INVALID_FLAGS",
+            "--back cannot be combined with --list or a positional target.",
+            "Run `hcmd jump --back` alone.",
+            exit_code=EXIT_USAGE,
+        )
+    if ns.list and (ns.target is not None or ns.dry_run):
+        raise CliError(
+            "INVALID_FLAGS",
+            "--list cannot be combined with a positional target or --dry-run.",
+            "Run `hcmd jump --list [--all]` alone.",
+            exit_code=EXIT_USAGE,
+        )
+
+    if ns.popup:
+        return _run_jump_popup(
+            client=client,
+            env=env,
+            self_workspace_id=self_workspace_id,
+            start_all=bool(ns.all),
+            dry_run=bool(ns.dry_run),
+            mode=mode,
+        )
+
+    if ns.back or ns.target is not None:
+        result = _execute_focus_action(
+            target=ns.target,
+            back=bool(ns.back),
+            tab_selector=None,
+            pane_selector=None,
+            dry_run=bool(ns.dry_run),
+            client=client,
+            env=env,
+            self_workspace_id=self_workspace_id,
+        )
+        return format_focus(result, mode)
+
+    web_base, web_view, web_machine = _resolve_web_ui(env)
+    raw_snap = client.snapshot()
+    spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
+    current_pane_id = _current_pane_from_snapshot_and_env(raw_snap, env)
+    state_dir = resolve_state_dir(env)
+    jump_state = load_jump_state(resolve_jump_state_path(state_dir, client.socket_path))
+
+    recent_targets = filter_live_jump_targets(
+        jump_state.targets,
+        raw_snap,
+        spaces,
+        web_ui_base_url=web_base,
+        web_ui_view=web_view,
+        web_ui_machine=web_machine,
+    )
+    if ns.all or not recent_targets:
+        source = "all_workspaces"
+        targets = build_jump_targets_from_spaces(
+            filter_spaces(spaces, workers_only=False, sort="attention"),
+            exclude_pane_id=current_pane_id,
+            web_ui_base_url=web_base,
+            web_ui_view=web_view,
+            web_ui_machine=web_machine,
+        )
+    else:
+        source = "recent_digest"
+        targets = recent_targets
+
+    return format_jump_list(
+        JumpListResult(
+            source=source,
+            previous_pane_id=jump_state.previous_pane_id,
+            targets=targets,
+        ),
+        mode,
+    )
+
+
+def _read_popup_key(fd: int) -> str:
+    raw = os.read(fd, 1)
+    if not raw:
+        return "quit"
+    if raw in (b"q", b"\x03"):
+        return "quit"
+    if raw in (b"\r", b"\n"):
+        return "enter"
+    if raw == b"\x1b":
+        ready, _, _ = select.select([fd], [], [], 0.03)
+        if not ready:
+            return "quit"
+        nxt = os.read(fd, 1)
+        if nxt == b"[" and select.select([fd], [], [], 0.03)[0]:
+            code = os.read(fd, 1)
+            if code == b"A":
+                return "up"
+            if code == b"B":
+                return "down"
+        return "noop"
+    ch = raw.decode("utf-8", errors="ignore")
+    if "1" <= ch <= "9":
+        return f"num:{ch}"
+    if ch in {"j", "k", "a", "b"}:
+        return ch
+    return "noop"
+
+
+def _render_popup_frame(
+    targets: Sequence[JumpTarget],
+    *,
+    show_all: bool,
+    cursor_idx: int,
+    previous_pane_id: str | None,
+    status_msg: str,
+) -> None:
+    term_size = shutil.get_terminal_size((80, 24))
+    width = max(20, term_size.columns - 1)
+    max_rows = max(3, term_size.lines - 5)
+    mode_label = "all workspaces" if show_all else "recent digest"
+    lines: list[str] = [
+        f"hcmd jump — {mode_label} ({len(targets)})",
+    ]
+    if not targets:
+        lines.append("  (no targets; press 'a' to toggle all/recent, 'b' for back)")
+    else:
+        window_start = 0
+        if cursor_idx >= max_rows:
+            window_start = cursor_idx - max_rows + 1
+        visible = targets[window_start : window_start + max_rows]
+        for offset, t in enumerate(visible):
+            idx = window_start + offset
+            pointer = ">" if idx == cursor_idx else " "
+            num_tag = f"[{t.index}]" if t.index <= 9 else f" {t.index:2d}"
+            tab_suffix = f" / {t.tab_label}" if not t.is_primary and t.tab_label else ""
+            reason = f" ({t.change_reason})" if t.change_reason else ""
+            agent = t.agent_kind or "shell"
+            row = (
+                f"{pointer} {num_tag} {t.attention:<7} {t.pane_id:<8} "
+                f"{agent:<6} {t.label}{tab_suffix}{reason}"
+            )
+            lines.append(row)
+
+    if status_msg:
+        lines.append(f"! {status_msg}")
+    elif previous_pane_id:
+        lines.append(f"prev: {previous_pane_id}")
+    lines.append("1-9: jump  j/k+Enter: select  b: back  a: all/recent  q/Esc: close")
+
+    sys.stdout.write("\x1b[2J\x1b[H")
+    for idx, line in enumerate(lines):
+        sep = "\r\n" if idx < len(lines) - 1 else ""
+        sys.stdout.write(fit_terminal_width(line, width) + sep)
+    sys.stdout.flush()
+
+
+def _run_jump_popup(
+    *,
+    client: HerdrSocketClient,
+    env: Mapping[str, str],
+    self_workspace_id: str | None,
+    start_all: bool,
+    dry_run: bool,
+    mode: OutputMode,
+) -> str:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise CliError(
+            "NOT_A_TTY",
+            "hcmd jump --popup requires an interactive TTY.",
+            "Run inside a Herdr popup or use `hcmd jump --list` / `hcmd focus <target>`.",
+            exit_code=EXIT_USAGE,
+        )
+
+    web_base, web_view, web_machine = _resolve_web_ui(env)
+    raw_snap = client.snapshot()
+    spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
+    current_pane_id = _current_pane_from_snapshot_and_env(raw_snap, env)
+    state_dir = resolve_state_dir(env)
+    jump_path = resolve_jump_state_path(state_dir, client.socket_path)
+    jump_state = load_jump_state(jump_path)
+    cmd_record = load_commander_record(resolve_commander_path(state_dir))
+
+    recent_targets = filter_live_jump_targets(
+        jump_state.targets,
+        raw_snap,
+        spaces,
+        web_ui_base_url=web_base,
+        web_ui_view=web_view,
+        web_ui_machine=web_machine,
+    )
+    all_targets = build_jump_targets_from_spaces(
+        filter_spaces(spaces, workers_only=False, sort="attention"),
+        exclude_pane_id=current_pane_id,
+        web_ui_base_url=web_base,
+        web_ui_view=web_view,
+        web_ui_machine=web_machine,
+    )
+
+    show_all = start_all or not recent_targets
+    cursor_idx = 0
+    status_msg = ""
+    fd = sys.stdin.fileno()
+    original = termios.tcgetattr(fd)
+    chosen_result: FocusResult | None = None
+    try:
+        tty.setcbreak(fd)
+        while True:
+            active_targets = all_targets if show_all else recent_targets
+            if active_targets:
+                cursor_idx = max(0, min(cursor_idx, len(active_targets) - 1))
+            else:
+                cursor_idx = 0
+            _render_popup_frame(
+                active_targets,
+                show_all=show_all,
+                cursor_idx=cursor_idx,
+                previous_pane_id=jump_state.previous_pane_id,
+                status_msg=status_msg,
+            )
+            action = _read_popup_key(fd)
+            status_msg = ""
+            if action == "quit":
+                return ""
+            if action in {"down", "j"} and active_targets:
+                cursor_idx = (cursor_idx + 1) % len(active_targets)
+            elif action in {"up", "k"} and active_targets:
+                cursor_idx = (cursor_idx - 1) % len(active_targets)
+            elif action == "a":
+                show_all = not show_all
+                cursor_idx = 0
+            elif action == "b":
+                try:
+                    ws_id, label, tab_id, tab_label, pane_id, resolved_from = resolve_back_target(
+                        raw_snap,
+                        spaces,
+                        jump_state=jump_state,
+                        current_pane_id=current_pane_id,
+                        commander_record=cmd_record,
+                    )
+                    chosen_result = _apply_focus(
+                        client=client,
+                        jump_path=jump_path,
+                        jump_state=jump_state,
+                        current_pane_id=current_pane_id,
+                        ws_id=ws_id,
+                        label=label,
+                        tab_id=tab_id,
+                        tab_label=tab_label,
+                        pane_id=pane_id,
+                        resolved_from=resolved_from,
+                        web_base=web_base,
+                        web_view=web_view,
+                        web_machine=web_machine,
+                        dry_run=dry_run,
+                    )
+                    break
+                except CliError as exc:
+                    status_msg = exc.message
+            elif action == "enter" and active_targets:
+                picked = active_targets[cursor_idx]
+                chosen_result = _apply_focus(
+                    client=client,
+                    jump_path=jump_path,
+                    jump_state=jump_state,
+                    current_pane_id=current_pane_id,
+                    ws_id=picked.workspace_id,
+                    label=picked.label,
+                    tab_id=picked.tab_id,
+                    tab_label=picked.tab_label,
+                    pane_id=picked.pane_id,
+                    resolved_from="popup",
+                    web_base=web_base,
+                    web_view=web_view,
+                    web_machine=web_machine,
+                    dry_run=dry_run,
+                )
+                break
+            elif action.startswith("num:"):
+                idx = int(action.split(":", 1)[1]) - 1
+                if 0 <= idx < len(active_targets):
+                    picked = active_targets[idx]
+                    chosen_result = _apply_focus(
+                        client=client,
+                        jump_path=jump_path,
+                        jump_state=jump_state,
+                        current_pane_id=current_pane_id,
+                        ws_id=picked.workspace_id,
+                        label=picked.label,
+                        tab_id=picked.tab_id,
+                        tab_label=picked.tab_label,
+                        pane_id=picked.pane_id,
+                        resolved_from="popup",
+                        web_base=web_base,
+                        web_view=web_view,
+                        web_machine=web_machine,
+                        dry_run=dry_run,
+                    )
+                    break
+                status_msg = f"No target [{idx + 1}]"
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, original)
+
+    if chosen_result is not None and mode.fmt == "json":
+        return format_focus(chosen_result, mode)
+    return ""
 
 
 def _execute_wait_command(

@@ -44,6 +44,9 @@ Handle entries returned by `hcmd digest` strictly in this order:
 
 Present only what needs action, keeping code, commands, paths, and identifiers verbatim:
 
-1. **사용자 결정 필요** (1줄씩: `[Space] 핵심 질문 -> 추천: <권장안>` — 없으면 `"결정 필요 항목 없음"`).
-2. **자동 처리 / 기본값** (`still_blocked` 리마인드, 정리 후보).
+1. **사용자 결정 필요** (1줄씩, 우선순위 순 번호 부여: `1. [Space](<web_url>) 핵심 질문 -> 추천: <권장안>` — 없으면 `"결정 필요 항목 없음"`).
+   - 번호(`1.`, `2.`, ...)는 `hcmd digest` 출력 순서대로 매겨 `hcmd jump --popup` (`1`..`9`) 및 `hcmd focus <번호>`와 일치시킨다.
+   - `hcmd digest` JSON에 `web_url`이 있으면(`peek.web_url`, `entry.web_url`, 또는 `still_blocked[i].web_url`), Space/pane 이름을 `[Space명](<web_url>)` (차단된 sub-tab이면 `[Space명 / tab_label](<web_url>)`) 형태의 클릭 가능한 마크다운 링크로 출력한다. JSON의 `web_url`을 그대로 사용하며, 필드가 없을 때는 URL을 지어내지 않고 `[Space명]`만 표기한다.
+2. **자동 처리 / 기본값** (`still_blocked` 리마인드 — `web_url`이 있으면 `[Space명](<web_url>)` 링크 포함, 정리 후보).
 3. **Space 현황 요약** (`changed` 엔트리 요약 + 활성/유휴 카운트; 변경 없으면 1줄로 종료).
+   - `hcmd jump --popup` (또는 `hcmd focus <번호>` / `hcmd jump --back`)로 TUI에서 해당 pane으로 바로 이동하거나 복귀할 수 있음을 필요 시 짧게 활용한다.

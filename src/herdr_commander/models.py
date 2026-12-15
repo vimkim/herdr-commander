@@ -179,6 +179,7 @@ class SpaceSnapshot:
     sub_tabs: SubTabRollup
     attention: str
     tabs: tuple[TabSummary, ...]
+    web_url: str | None = None
 
     def to_dict(self, *, include_tabs: bool = False) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -196,6 +197,8 @@ class SpaceSnapshot:
         }
         if include_tabs:
             data["tabs"] = [tab.to_dict() for tab in self.tabs]
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
         return data
 
 
@@ -230,6 +233,7 @@ class DigestPeek:
     lines: int
     text: str
     truncated: bool = False
+    web_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -244,6 +248,8 @@ class DigestPeek:
         }
         if self.truncated:
             data["truncated"] = True
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
         return data
 
     def to_compact_dict(self) -> dict[str, Any]:
@@ -260,6 +266,8 @@ class DigestPeek:
             data["tab_label"] = self.tab_label
         if self.truncated:
             data["truncated"] = True
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
         return data
 
 
@@ -380,6 +388,7 @@ class DigestEntry:
     needs_attention: bool
     peeks: tuple[DigestPeek, ...] = ()
     change_reason: str | None = None
+    web_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -389,6 +398,8 @@ class DigestEntry:
         }
         if self.change_reason is not None:
             data["change_reason"] = self.change_reason
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
         return data
 
     def to_compact_dict(self) -> dict[str, Any]:
@@ -430,6 +441,8 @@ class DigestEntry:
         }
         if self.change_reason is not None:
             data["change_reason"] = self.change_reason
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
         return data
 
 
@@ -1838,3 +1851,159 @@ class AutoServeResult:
         if self.self_context is not None:
             payload["self_context"] = self.self_context
         return payload
+
+
+@dataclass(frozen=True)
+class JumpTarget:
+    """One numbered pane jump candidate persisted from digest or built from live spaces."""
+
+    index: int
+    workspace_id: str
+    label: str
+    tab_id: str | None
+    tab_label: str | None
+    pane_id: str
+    attention: str
+    agent_kind: str | None
+    change_reason: str | None = None
+    is_primary: bool = True
+    web_url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "index": self.index,
+            "workspace_id": self.workspace_id,
+            "label": self.label,
+            "tab_id": self.tab_id,
+            "tab_label": self.tab_label,
+            "pane_id": self.pane_id,
+            "attention": self.attention,
+            "agent_kind": self.agent_kind,
+            "is_primary": self.is_primary,
+        }
+        if self.change_reason is not None:
+            data["change_reason"] = self.change_reason
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, default_index: int = 1) -> JumpTarget | None:
+        pane_id = raw.get("pane_id")
+        workspace_id = raw.get("workspace_id")
+        if not isinstance(pane_id, str) or not pane_id or not isinstance(workspace_id, str):
+            return None
+        raw_index = raw.get("index")
+        index = (
+            raw_index
+            if isinstance(raw_index, int) and not isinstance(raw_index, bool) and raw_index >= 1
+            else default_index
+        )
+        return cls(
+            index=index,
+            workspace_id=workspace_id,
+            label=str(raw.get("label") or workspace_id),
+            tab_id=str(raw["tab_id"]) if isinstance(raw.get("tab_id"), str) else None,
+            tab_label=str(raw["tab_label"]) if isinstance(raw.get("tab_label"), str) else None,
+            pane_id=pane_id,
+            attention=str(raw.get("attention") or "unknown"),
+            agent_kind=str(raw["agent_kind"]) if isinstance(raw.get("agent_kind"), str) else None,
+            change_reason=(
+                str(raw["change_reason"]) if isinstance(raw.get("change_reason"), str) else None
+            ),
+            is_primary=bool(raw.get("is_primary", True)),
+            web_url=str(raw["web_url"]) if isinstance(raw.get("web_url"), str) else None,
+        )
+
+
+@dataclass(frozen=True)
+class JumpState:
+    """Persisted pane-jump history and recent digest target list."""
+
+    schema_version: int = 1
+    updated_at: float = 0.0
+    last_pane_id: str | None = None
+    previous_pane_id: str | None = None
+    targets: tuple[JumpTarget, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "updated_at": round(self.updated_at, 3),
+            "last_pane_id": self.last_pane_id,
+            "previous_pane_id": self.previous_pane_id,
+            "targets": [target.to_dict() for target in self.targets],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> JumpState:
+        targets: list[JumpTarget] = []
+        raw_targets = raw.get("targets")
+        if isinstance(raw_targets, list):
+            for idx, item in enumerate(raw_targets, start=1):
+                if isinstance(item, Mapping):
+                    parsed = JumpTarget.from_dict(item, default_index=idx)
+                    if parsed is not None:
+                        targets.append(parsed)
+        raw_updated = raw.get("updated_at")
+        updated_at = float(raw_updated) if isinstance(raw_updated, (int, float)) else 0.0
+        return cls(
+            schema_version=int(raw.get("schema_version") or 1),
+            updated_at=updated_at,
+            last_pane_id=(
+                str(raw["last_pane_id"]) if isinstance(raw.get("last_pane_id"), str) else None
+            ),
+            previous_pane_id=(
+                str(raw["previous_pane_id"])
+                if isinstance(raw.get("previous_pane_id"), str)
+                else None
+            ),
+            targets=tuple(targets),
+        )
+
+
+@dataclass(frozen=True)
+class FocusResult:
+    """Result of focusing a Herdr pane via `hcmd focus` or `hcmd jump`."""
+
+    workspace_id: str
+    label: str
+    tab_id: str | None
+    tab_label: str | None
+    pane_id: str
+    previous_pane_id: str | None
+    web_url: str | None = None
+    dry_run: bool = False
+    resolved_from: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "workspace_id": self.workspace_id,
+            "label": self.label,
+            "tab_id": self.tab_id,
+            "tab_label": self.tab_label,
+            "pane_id": self.pane_id,
+            "previous_pane_id": self.previous_pane_id,
+            "dry_run": self.dry_run,
+            "resolved_from": self.resolved_from,
+        }
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
+        return data
+
+
+@dataclass(frozen=True)
+class JumpListResult:
+    """Candidate pane targets for `hcmd jump --list`."""
+
+    source: str
+    previous_pane_id: str | None
+    targets: tuple[JumpTarget, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "previous_pane_id": self.previous_pane_id,
+            "count": len(self.targets),
+            "targets": [target.to_dict() for target in self.targets],
+        }

@@ -29,6 +29,7 @@ from .models import (
     CliError,
     CommanderRecord,
     DigestCursor,
+    JumpState,
 )
 
 _T = TypeVar("_T")
@@ -156,6 +157,10 @@ class HerdrSocketClient:
                 "Check `herdr api snapshot`.",
             )
         return snap
+
+    def focus_pane(self, pane_id: str, *, timeout: float = 5.0) -> dict[str, Any]:
+        """Focus a pane (and its enclosing tab and workspace) via Herdr socket RPC."""
+        return self.request("pane.focus", {"pane_id": pane_id}, timeout=timeout)
 
     def read_detection(self, pane_id: str, *, lines: int = 60, timeout: float = 3.0) -> str:
         """Read the detection bottom-buffer text for an agent pane."""
@@ -1719,3 +1724,33 @@ def read_recent_audit_lines(state_dir: Path, limit: int = 10) -> list[str]:
     except OSError:
         return []
     return lines[-limit:]
+
+
+def resolve_jump_state_path(state_dir: Path, socket_path: str) -> Path:
+    """Return path to persisted jump state JSON scoped by Herdr socket path."""
+    sock_hash = hashlib.sha256(socket_path.encode("utf-8")).hexdigest()[:10]
+    return state_dir / "jump" / f"{sock_hash}.json"
+
+
+def load_jump_state(path: Path) -> JumpState:
+    """Load persisted JumpState under an advisory lock, degrading cleanly on errors."""
+    if not path.exists():
+        return JumpState()
+    try:
+        with _config_file_lock(path):
+            raw = path.read_text(encoding="utf-8")
+            if not raw.strip():
+                return JumpState()
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return JumpState()
+            return JumpState.from_dict(parsed)
+    except (OSError, ValueError):
+        return JumpState()
+
+
+def save_jump_state(path: Path, state: JumpState) -> None:
+    """Persist JumpState atomically under an advisory lock."""
+    serialized = json.dumps(state.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    with _config_file_lock(path):
+        _write_text_atomic(path, serialized, default_mode=0o600)

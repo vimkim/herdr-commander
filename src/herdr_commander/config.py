@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from .models import (
     AI_SLOT_LAUNCHERS,
@@ -21,6 +24,10 @@ from .models import (
 DEFAULT_DECIDER_LAUNCHER = "auto"
 DEFAULT_ROTATE_LAUNCHER = "claude"
 DEFAULT_DECIDER_TIMEOUT_SECONDS = 120
+DEFAULT_WEB_UI_VIEW = "terminal"
+VALID_WEB_UI_VIEWS = ("terminal", "chat")
+_WEB_UI_SLUG_MAX = 24
+_WEB_UI_SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 AUTO_DECIDER_CANDIDATES: tuple[str, ...] = ("claude", "codex", "agy", "ay")
 VALID_LLM_PROTOCOLS = ("claude_print", "codex_exec", "ay_print", "argv_json")
 VALID_ROTATE_LAUNCHERS = (
@@ -137,6 +144,9 @@ class CommanderConfig:
     rotate_model: str | None = None
     rotate_effort: str | None = None
     launchers: dict[str, LlmLauncherSpec] | None = None
+    web_ui_base_url: str | None = None
+    web_ui_view: str = DEFAULT_WEB_UI_VIEW
+    web_ui_machine: str | None = None
 
     def resolved_launchers(self) -> dict[str, LlmLauncherSpec]:
         if self.launchers is None:
@@ -155,6 +165,9 @@ class CommanderConfig:
             "rotate_launcher": self.rotate_launcher,
             "rotate_model": self.rotate_model,
             "rotate_effort": self.rotate_effort,
+            "web_ui_base_url": self.web_ui_base_url,
+            "web_ui_view": self.web_ui_view,
+            "web_ui_machine": self.web_ui_machine,
             "launchers": {name: spec.to_dict() for name, spec in sorted(launchers.items())},
         }
 
@@ -435,6 +448,43 @@ def parse_commander_config_text(
             exit_code=EXIT_CONFIG,
         )
 
+    web_raw = raw.get("web_ui")
+    if web_raw is None:
+        web_tbl: Mapping[str, Any] = {}
+    elif isinstance(web_raw, Mapping):
+        web_tbl = web_raw
+    else:
+        raise CliError(
+            "INVALID_CONFIG",
+            f"[web_ui] in {config_path} must be a TOML table.",
+            f"Fix `[web_ui]` in {config_path}.",
+            exit_code=EXIT_CONFIG,
+        )
+
+    web_ui_base_url = _opt_nonempty_str(
+        web_tbl, "base_url", section="web_ui", config_path=config_path
+    )
+    if web_ui_base_url is not None:
+        web_ui_base_url = _validate_web_ui_base_url(
+            web_ui_base_url, source=f"[web_ui].base_url in {config_path}"
+        )
+
+    web_ui_view = (
+        _opt_nonempty_str(web_tbl, "view", section="web_ui", config_path=config_path)
+        or DEFAULT_WEB_UI_VIEW
+    )
+    if web_ui_view not in VALID_WEB_UI_VIEWS:
+        raise CliError(
+            "INVALID_CONFIG",
+            f"[web_ui].view must be one of {', '.join(VALID_WEB_UI_VIEWS)}, got {web_ui_view!r}.",
+            f"Fix `view` in {config_path}.",
+            exit_code=EXIT_CONFIG,
+        )
+
+    web_ui_machine = _opt_nonempty_str(
+        web_tbl, "machine", section="web_ui", config_path=config_path
+    )
+
     return CommanderConfig(
         config_path=config_path,
         exists=exists,
@@ -446,6 +496,9 @@ def parse_commander_config_text(
         rotate_model=rotate_model,
         rotate_effort=rotate_effort,
         launchers=launchers,
+        web_ui_base_url=web_ui_base_url,
+        web_ui_view=web_ui_view,
+        web_ui_machine=web_ui_machine,
     )
 
 
@@ -730,8 +783,97 @@ def render_default_config_toml() -> str:
         '# protocol = "argv_json"\n'
         '# executable = "my-llm-cli"\n'
         '# command = ["my-llm-cli", "-p", "{prompt}", "--json-schema", "{schema_path}"]\n'
-        "# stdin_prompt = false\n"
+        "# stdin_prompt = false\n\n"
+        "# [web_ui]\n"
+        "# Base URL of Herdr Web UI (e.g., Tailscale Serve HTTPS URL) for clickable pane links.\n"
+        '# base_url = "https://dev2.baboon-rudd.ts.net"\n'
+        '# Default view opened by deep links: "terminal" or "chat".\n'
+        '# view = "terminal"\n'
+        "# Optional machine id for remote machines (omit for local).\n"
+        '# machine = "local"\n'
     )
+
+
+def _validate_web_ui_base_url(value: str, *, source: str) -> str:
+    cleaned = value.strip().rstrip("/")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")) or len(cleaned) <= 8:
+        raise CliError(
+            "INVALID_CONFIG",
+            f"{source} must start with http:// or https://, got {value!r}.",
+            "Set a valid Web UI URL such as https://host.ts.net.",
+            exit_code=EXIT_CONFIG,
+        )
+    return cleaned
+
+
+def resolve_web_ui_settings(
+    cfg: CommanderConfig,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str, str | None]:
+    """Resolve effective `(base_url, view, machine)` with `HCMD_WEB_UI_*` overrides."""
+    source = env if env is not None else os.environ
+    if "HCMD_WEB_UI_BASE_URL" in source:
+        raw_base = source["HCMD_WEB_UI_BASE_URL"].strip()
+        base_url = (
+            _validate_web_ui_base_url(raw_base, source="HCMD_WEB_UI_BASE_URL") if raw_base else None
+        )
+    else:
+        base_url = cfg.web_ui_base_url
+
+    raw_view = source.get("HCMD_WEB_UI_VIEW", "").strip()
+    view = raw_view or cfg.web_ui_view or DEFAULT_WEB_UI_VIEW
+    if view not in VALID_WEB_UI_VIEWS:
+        raise CliError(
+            "INVALID_CONFIG",
+            f"Web UI view must be one of {', '.join(VALID_WEB_UI_VIEWS)}, got {view!r}.",
+            "Set HCMD_WEB_UI_VIEW or [web_ui].view to 'terminal' or 'chat'.",
+            exit_code=EXIT_CONFIG,
+        )
+
+    if "HCMD_WEB_UI_MACHINE" in source:
+        machine = source["HCMD_WEB_UI_MACHINE"].strip() or None
+    else:
+        machine = cfg.web_ui_machine
+
+    return base_url, view, machine
+
+
+def web_ui_workspace_slug(label: str | None) -> str:
+    """Mirror `herdr-web-ui`'s `slugOf()` helper for safe workspace deep links."""
+    normalized = unicodedata.normalize("NFKD", label or "")
+    stripped = "".join(ch for ch in normalized if not unicodedata.combining(ch)).lower()
+    words = _WEB_UI_SLUG_NON_ALNUM_RE.sub("-", stripped).strip("-")
+    if len(words) <= _WEB_UI_SLUG_MAX:
+        return words
+    cut = words[: _WEB_UI_SLUG_MAX + 1]
+    end = cut.rfind("-")
+    bounded = cut[:end] if end > _WEB_UI_SLUG_MAX // 2 else words[:_WEB_UI_SLUG_MAX]
+    return bounded.rstrip("-")
+
+
+def build_web_ui_url(
+    base_url: str | None,
+    *,
+    workspace_id: str,
+    label: str | None = None,
+    pane_id: str | None = None,
+    view: str = DEFAULT_WEB_UI_VIEW,
+    machine: str | None = None,
+) -> str | None:
+    """Build a canonical Herdr Web UI deep link (`/?ws=...&pane=...&view=...`)."""
+    if not base_url or not workspace_id:
+        return None
+    slug = web_ui_workspace_slug(label)
+    ws_param = f"{workspace_id}-{slug}" if slug else workspace_id
+    params: list[tuple[str, str]] = []
+    if machine and machine != "local":
+        params.append(("machine", machine))
+    params.append(("ws", ws_param))
+    if pane_id:
+        params.append(("pane", pane_id))
+        if view in VALID_WEB_UI_VIEWS:
+            params.append(("view", view))
+    return f"{base_url.rstrip('/')}/?{urlencode(params)}"
 
 
 __all__ = [
@@ -741,13 +883,18 @@ __all__ = [
     "DEFAULT_DECIDER_LAUNCHER",
     "DEFAULT_DECIDER_TIMEOUT_SECONDS",
     "DEFAULT_ROTATE_LAUNCHER",
+    "DEFAULT_WEB_UI_VIEW",
     "LlmLauncherSpec",
     "VALID_LLM_PROTOCOLS",
     "VALID_ROTATE_LAUNCHERS",
+    "VALID_WEB_UI_VIEWS",
     "build_decider_argv",
+    "build_web_ui_url",
     "load_commander_config",
     "parse_commander_config_text",
     "render_default_config_toml",
     "resolve_config_path",
     "resolve_decider_selection",
+    "resolve_web_ui_settings",
+    "web_ui_workspace_slug",
 ]

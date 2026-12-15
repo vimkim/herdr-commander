@@ -214,6 +214,11 @@ class SkillPackagingTests(unittest.TestCase):
         ):
             self.assertIn(marker, body)
 
+    def test_hcmd_check_documents_web_links_and_jump_alignment(self) -> None:
+        check_text = (SKILL_ROOT / "hcmd-check" / "SKILL.md").read_text(encoding="utf-8")
+        for marker in ("web_url", "hcmd jump --popup", "hcmd focus", "hcmd jump --back"):
+            self.assertIn(marker, check_text)
+
 
 if __name__ == "__main__":
     unittest.main()
