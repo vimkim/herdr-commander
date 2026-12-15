@@ -1,53 +1,57 @@
 ---
 name: hcmd-check
-description: Harvest live Herdr workspace deltas via hcmd digest --since-last --compact and surface only user-required decisions in a concise Korean brief. Use for Space check-ins, progress updates, or wakeup reconciliation.
+description: Run `hcmd check` (zero-token delta pre-filter plus a toolless 1-shot LLM brief) and show its concise Korean decision-first brief, then dispatch the user's decisions. Use for Space check-ins, progress updates, or wakeup reconciliation.
 ---
 
 # Herdr Check (`hcmd-check`)
 
-Fast, lean Commander check-in focused exclusively on **what changed in live Herdr Spaces** and **what decisions the user must make**.
+Fast, lean Commander check-in. `hcmd check` does the harvesting and summarizing outside Commander context; Commander only **presents the brief** and **dispatches user decisions**.
 
 ## Boundaries (No Duplication)
 
-- **`hcmd-check` owns**: Live Herdr Space delta inspection (`hcmd digest --since-last`), targeted `hcmd peek` drill-down, and decision-first reporting.
-- **`/musk` (`/decide`) alignment**: Output follows decision-first brevity (Korean, 1 line per decision with recommendation; reversible defaults handled silently and listed concisely).
+- **`hcmd check` owns**: the delta digest (`--since-last --compact`), the zero-token skip, deeper peeks (`--lines 60`) for blocked or truncated panes, the toolless 1-shot LLM call, numbering, `web_url` links, and the 2-phase cursor commit.
+- **Commander owns**: showing the brief verbatim and sending the user's decisions to workers.
+- **`/musk` (`/decide`) alignment**: the brief is decision-first (Korean, 1 line per decision with a recommendation; reversible defaults listed concisely).
 
-## 1. Pull Live Delta
+## 1. Run the Brief
 
-Verify `HERDR_ENV=1` and fetch only changes since the last cursor:
+Verify `HERDR_ENV=1`, then run:
 
 ```bash
-hcmd digest --since-last --compact --json
+hcmd check
 ```
 
-Notes:
-- Pass `--cursor <name>` if operating under a named watch/cron slot so independent callers do not consume each other's deltas.
-- Pass `--no-advance` for read-only previews that must not move the watermark.
-- If `changed == false` and `still_blocked` is empty, report a 1-line status (`변경 없음 — 활성 N개, 유휴 M개`) and stop.
+- Show stdout to the user **as-is** (it is already a Markdown brief). Do not re-summarize it, and do not pull raw `hcmd digest` JSON into context.
+- `변경 없음 — 활성 N개, 유휴 M개` means nothing changed and no LLM was called. Report that line and stop.
+- Flags:
+  - `--cursor <name>`: use a named cursor slot (watch/cron callers) so callers do not consume each other's deltas.
+  - `--no-advance`: read-only preview; the cursor does not move.
+  - `--with-auto-decisions`: add open `auto.db` decisions for Spaces that are still live (closed-Space leftovers are dropped).
+  - `--all`, `--include-idle`, `--workspace <ws>`: widen or narrow the scope (same meaning as `hcmd digest`).
+  - `--launcher <name>`, `--model <m>`, `--effort <e>`, `--timeout <s>`: override `[llm].check_*` in `~/.config/herdr-commander/config.toml` (default: the `decider_launcher` settings).
+  - `--dry-run`: build the LLM input without calling it and without moving the cursor; prints a Python-only fallback brief.
+  - `--json`: structured items (`decisions`, `defaults`, `status_items`) plus the rendered `brief`. `--plain`: one tab-separated row per item.
 
-## 2. Triage in Priority Order
+## 2. Failure Handling
 
-Handle entries returned by `hcmd digest` strictly in this order:
+- The cursor is staged before the LLM call and committed only after it succeeds. On a timeout, quota, or invalid-JSON error the command exits non-zero, the cursor is **not** advanced, and the next `hcmd check` sees the same delta.
+- Report the error in one line and retry once later. If the user needs the raw state now, run `hcmd digest --since-last --compact --no-advance --json` and summarize only the blocked entries.
 
-1. **`blocked` / `subtab_blocked` and `still_blocked` (Highest priority)**:
-   - New `blocked` or `subtab_blocked` entries include a compact peek. Call `hcmd peek <ws> [--tab <tab_id_or_label>] --lines 60` **only** if `truncated: true` or the approval question is ambiguous.
-   - Never pass `--force` to bypass `AGENT_BLOCKED`.
-   - `still_blocked` lists previously surfaced blockers that were not re-peeked; remind the user briefly without flooding context.
-2. **`settled_done` / `settled_idle` / `output_updated`**:
-   - Note that Claude Code sessions routinely settle directly to `idle`; `--since-last` catches `working`/`busy_bg` -> `idle` transitions automatically as `settled_idle`.
-   - Check `workspace.sub_tabs.any_working` before declaring a Space completely finished; if sub-tabs are still running while Tab 1 settled, report that sub-tabs remain active (or ask Tab 1 to confirm).
-   - If `truncated: true` and evidence (commit/PR/test count) is cut off, run a targeted `hcmd peek <ws> --lines 60`.
-   - Scrolled alt-screen panes (`agy`/`claude`) automatically fall back to local transcripts (`effective_source: *-transcript-fallback`); when you actively want to reset a scrolled pane's live TUI viewport to the bottom (or when a transcript is unavailable), use `hcmd peek <ws> [--tab ...] [--pane ...] --scroll-bottom` (or `--source transcript` to read the latest turn directly).
-3. **`closed_workspaces`**:
-   - Report closed workspaces so external task notes or cleanups can be reconciled.
+## 3. Brief Format (produced by `hcmd check`)
 
-## 3. Output Format (Korean Decision-First Brief)
+1. **### 1. 사용자 결정 필요**: `N. [Space](<web_url>) (wXXX) 핵심 질문 -> 추천: <권장안>`. The next line is `   - 회신: \`<text>\`` (text to send) or, for a blocked approval menu, `   - 선택: \`<option>\`` (option to pick in the pane). If there are none: `결정 필요 항목 없음`.
+2. **### 2. 자동 처리 / 기본값**: routine items with a safe default (`-> 기본값: ...`).
+3. **### 3. Space 현황 요약**: progress or finished updates, closed Spaces (`닫힘:`), and the `활성 N개, 유휴 M개` line with a one-line overview.
 
-Present only what needs action, keeping code, commands, paths, and identifiers verbatim:
+- Numbers follow `hcmd digest` order, so `N` matches `hcmd focus <N>` and `hcmd jump --popup` (`1`..`9`). Items with no pane (for example auto-decisions) use `-`.
+- Links come from the digest `web_url` field, never invented by the LLM. A blocked sub-tab shows as `[Space / tab_label](<web_url>)`. Without `web_url` the item shows `[Space]` only.
+- `(wXXX)` is the workspace ID to target with `hcmd send`.
 
-1. **사용자 결정 필요** (1줄씩, 우선순위 순 번호 부여: `1. [Space](<web_url>) 핵심 질문 -> 추천: <권장안>` — 없으면 `"결정 필요 항목 없음"`).
-   - 번호(`1.`, `2.`, ...)는 `hcmd digest` 출력 순서대로 매겨 `hcmd jump --popup` (`1`..`9`) 및 `hcmd focus <번호>`와 일치시킨다.
-   - `hcmd digest` JSON에 `web_url`이 있으면(`peek.web_url`, `entry.web_url`, 또는 `still_blocked[i].web_url`), Space/pane 이름을 `[Space명](<web_url>)` (차단된 sub-tab이면 `[Space명 / tab_label](<web_url>)`) 형태의 클릭 가능한 마크다운 링크로 출력한다. JSON의 `web_url`을 그대로 사용하며, 필드가 없을 때는 URL을 지어내지 않고 `[Space명]`만 표기한다.
-2. **자동 처리 / 기본값** (`still_blocked` 리마인드 — `web_url`이 있으면 `[Space명](<web_url>)` 링크 포함, 정리 후보).
-3. **Space 현황 요약** (`changed` 엔트리 요약 + 활성/유휴 카운트; 변경 없으면 1줄로 종료).
-   - `hcmd jump --popup` (또는 `hcmd focus <번호>` / `hcmd jump --back`)로 TUI에서 해당 pane으로 바로 이동하거나 복귀할 수 있음을 필요 시 짧게 활용한다.
+## 4. Dispatch User Decisions
+
+- **"추천대로" / "N번 추천대로"** on a `회신` item: send the text as-is with `hcmd send <wXXX> --prompt "<회신>"`. You do not need to peek again.
+- **`선택` items (blocked approval menus, including blocked sub-tabs)**: `hcmd send` refuses blocked panes. Tell the user which option to pick and point them to `hcmd focus <N>` or the item's link; the user answers in the pane.
+- If an item has neither line, or the user asks for detail, run `hcmd peek <wXXX> [--tab <tab>] --lines 60` for that item only.
+- Never pass `--force` to bypass `AGENT_BLOCKED`. Never approve a PR merge, force push, or external post without an explicit user answer.
+- Scrolled `agy`/`claude` panes: `hcmd peek <ws> --scroll-bottom` (or `--source transcript`) resets or bypasses the scrolled viewport.
+- Navigation: `hcmd jump --popup`, `hcmd focus <N>`, and `hcmd jump --back` move the TUI to an item's pane and back.

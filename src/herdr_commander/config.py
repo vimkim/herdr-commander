@@ -143,6 +143,10 @@ class CommanderConfig:
     rotate_launcher: str = DEFAULT_ROTATE_LAUNCHER
     rotate_model: str | None = None
     rotate_effort: str | None = None
+    check_launcher: str | None = None
+    check_model: str | None = None
+    check_effort: str | None = None
+    check_timeout_seconds: int | None = None
     launchers: dict[str, LlmLauncherSpec] | None = None
     web_ui_base_url: str | None = None
     web_ui_view: str = DEFAULT_WEB_UI_VIEW
@@ -165,6 +169,10 @@ class CommanderConfig:
             "rotate_launcher": self.rotate_launcher,
             "rotate_model": self.rotate_model,
             "rotate_effort": self.rotate_effort,
+            "check_launcher": self.check_launcher,
+            "check_model": self.check_model,
+            "check_effort": self.check_effort,
+            "check_timeout_seconds": self.check_timeout_seconds,
             "web_ui_base_url": self.web_ui_base_url,
             "web_ui_view": self.web_ui_view,
             "web_ui_machine": self.web_ui_machine,
@@ -448,6 +456,44 @@ def parse_commander_config_text(
             exit_code=EXIT_CONFIG,
         )
 
+    check_launcher = _opt_nonempty_str(
+        llm_tbl, "check_launcher", section="llm", config_path=config_path
+    )
+    if check_launcher is not None and check_launcher != "auto" and check_launcher not in launchers:
+        valid = ", ".join(["auto", *sorted(launchers)])
+        raise CliError(
+            "INVALID_CONFIG",
+            f"[llm].check_launcher {check_launcher!r} in {config_path} is not registered.",
+            (
+                f"Choose a registered launcher ({valid}) or define "
+                f"`[llm.launchers.{check_launcher}]`."
+            ),
+            exit_code=EXIT_CONFIG,
+        )
+    check_model = _opt_nonempty_str(llm_tbl, "check_model", section="llm", config_path=config_path)
+    check_effort = _opt_nonempty_str(
+        llm_tbl, "check_effort", section="llm", config_path=config_path
+    )
+    if check_effort is not None and check_effort not in VALID_EFFORT_LEVELS:
+        raise CliError(
+            "INVALID_CONFIG",
+            f"[llm].check_effort must be one of {', '.join(VALID_EFFORT_LEVELS)}, "
+            f"got {check_effort!r}.",
+            f"Fix `check_effort` in {config_path}.",
+            exit_code=EXIT_CONFIG,
+        )
+    check_timeout_seconds: int | None = None
+    if "check_timeout_seconds" in llm_tbl:
+        raw_cto = llm_tbl["check_timeout_seconds"]
+        if isinstance(raw_cto, bool) or not isinstance(raw_cto, int) or raw_cto <= 0:
+            raise CliError(
+                "INVALID_CONFIG",
+                f"[llm].check_timeout_seconds in {config_path} must be a positive integer.",
+                f"Set e.g. `check_timeout_seconds = 120` in {config_path}.",
+                exit_code=EXIT_CONFIG,
+            )
+        check_timeout_seconds = raw_cto
+
     web_raw = raw.get("web_ui")
     if web_raw is None:
         web_tbl: Mapping[str, Any] = {}
@@ -495,6 +541,10 @@ def parse_commander_config_text(
         rotate_launcher=rotate_launcher,
         rotate_model=rotate_model,
         rotate_effort=rotate_effort,
+        check_launcher=check_launcher,
+        check_model=check_model,
+        check_effort=check_effort,
+        check_timeout_seconds=check_timeout_seconds,
         launchers=launchers,
         web_ui_base_url=web_ui_base_url,
         web_ui_view=web_ui_view,
@@ -625,6 +675,87 @@ def resolve_decider_selection(
         resolved_effort = spec.default_effort
 
     return spec, resolved_model, resolved_effort, source
+
+
+def resolve_check_selection(
+    cfg: CommanderConfig,
+    *,
+    cli_launcher: str | None = None,
+    cli_model: str | None = None,
+    cli_effort: str | None = None,
+    cli_timeout: int | None = None,
+    env: Mapping[str, str] | None = None,
+    executable_resolver: Callable[[str], str | None] | None = None,
+) -> tuple[LlmLauncherSpec, str | None, str | None, int, str]:
+    """Resolve the `hcmd check` launcher, model, effort, timeout, and launcher source.
+
+    Precedence: CLI flag > `HCMD_CHECK_*` env > `[llm].check_*` > `[llm].decider_*` > auto.
+    """
+    env_map = env if env is not None else os.environ
+    launchers = cfg.resolved_launchers()
+
+    def _clean(value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    env_launcher = _clean(env_map.get("HCMD_CHECK_LAUNCHER"))
+    if _clean(cli_launcher) is not None:
+        chosen_name, source = str(_clean(cli_launcher)), "cli"
+    elif env_launcher is not None:
+        chosen_name, source = env_launcher, "env"
+    elif cfg.check_launcher is not None:
+        chosen_name, source = cfg.check_launcher, "config"
+    else:
+        chosen_name = cfg.decider_launcher
+        source = "config" if cfg.exists else "default"
+    # Model/effort set for the decider only apply when check falls back to the decider launcher.
+    inherits_decider = chosen_name == cfg.decider_launcher and cfg.check_launcher is None
+
+    if chosen_name == "auto":
+        detected: str | None = None
+        if executable_resolver is not None:
+            for cand_name in AUTO_DECIDER_CANDIDATES:
+                cand_spec = launchers.get(cand_name)
+                if cand_spec is not None and executable_resolver(cand_spec.executable):
+                    detected = cand_name
+                    break
+        spec = launchers[detected or "claude"]
+        source = "auto"
+    else:
+        found = launchers.get(chosen_name)
+        if found is None:
+            valid = ", ".join(["auto", *sorted(launchers)])
+            raise CliError(
+                "INVALID_LAUNCHER",
+                f"Unknown check launcher {chosen_name!r}.",
+                f"Choose one of: {valid}, or register `[llm.launchers.{chosen_name}]` in "
+                f"{cfg.config_path}.",
+                exit_code=EXIT_USAGE,
+            )
+        spec = found
+
+    model = (
+        _clean(cli_model)
+        or _clean(env_map.get("HCMD_CHECK_MODEL"))
+        or cfg.check_model
+        or (cfg.decider_model if inherits_decider else None)
+        or spec.default_model
+    )
+    effort = (
+        _clean(cli_effort)
+        or _clean(env_map.get("HCMD_CHECK_EFFORT"))
+        or cfg.check_effort
+        or (cfg.decider_effort if inherits_decider else None)
+        or spec.default_effort
+    )
+    if effort is not None and effort not in VALID_EFFORT_LEVELS:
+        raise CliError(
+            "INVALID_EFFORT",
+            f"Unsupported check effort {effort!r}.",
+            f"Choose one of: {', '.join(VALID_EFFORT_LEVELS)}.",
+            exit_code=EXIT_USAGE,
+        )
+    timeout = cli_timeout or cfg.check_timeout_seconds or cfg.decider_timeout_seconds
+    return spec, model, effort, int(timeout), source
 
 
 def _expand_argv_template(
@@ -772,6 +903,11 @@ def render_default_config_toml() -> str:
         'rotate_launcher = "claude"\n'
         '# rotate_model = "sonnet"\n'
         '# rotate_effort = "medium"\n\n'
+        "# Toolless 1-shot launcher used by `hcmd check` (defaults to decider_launcher).\n"
+        '# check_launcher = "claude"\n'
+        '# check_model = "sonnet"\n'
+        '# check_effort = "low"\n'
+        "# check_timeout_seconds = 120\n\n"
         "# Register custom script-mode (-p) launchers or override built-in defaults:\n"
         "# [llm.launchers.claude-haiku]\n"
         '# protocol = "claude_print"\n'
@@ -894,6 +1030,7 @@ __all__ = [
     "parse_commander_config_text",
     "render_default_config_toml",
     "resolve_config_path",
+    "resolve_check_selection",
     "resolve_decider_selection",
     "resolve_web_ui_settings",
     "web_ui_workspace_slug",

@@ -1558,6 +1558,36 @@ def commit_pending_cursor(cursor_path: Path, pending_path: Path) -> tuple[bool, 
         return True, cursor.updated_at
 
 
+def discard_pending_cursor(cursor_path: Path, pending_path: Path) -> bool:
+    """Drop a staged pending cursor without touching the committed cursor (rollback)."""
+    with _config_file_lock(cursor_path):
+        existed = pending_path.exists()
+        pending_path.unlink(missing_ok=True)
+        return existed
+
+
+def prepare_check_workdir(state_dir: Path, schema: Mapping[str, Any]) -> tuple[Path, Path, str]:
+    """Write the `hcmd check` JSON schema; return (workdir, schema_path, compact schema JSON)."""
+    workdir = state_dir / "check"
+    schema_path = workdir / "check-schema.json"
+    schema_json = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    _write_text_atomic(
+        schema_path,
+        json.dumps(schema, ensure_ascii=False, indent=2) + "\n",
+        default_mode=0o600,
+    )
+    return workdir, schema_path, schema_json
+
+
+def save_check_input(workdir: Path, payload: Mapping[str, Any]) -> Path:
+    """Persist the last `hcmd check` LLM input for debugging and evidence."""
+    path = workdir / "last-input.json"
+    _write_text_atomic(
+        path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", default_mode=0o600
+    )
+    return path
+
+
 def delete_digest_cursor(path: Path) -> bool:
     """Delete an existing cursor file (and any pending cursor) safely under lock."""
     with _config_file_lock(path):

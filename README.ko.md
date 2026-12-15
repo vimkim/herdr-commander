@@ -93,6 +93,8 @@ hcmd-auto down
 ### 주요 `hcmd` 명령
 
 ```bash
+hcmd check
+hcmd check --no-advance --dry-run --json
 hcmd digest --since-last --compact --json
 hcmd status --workers-only --verify-busy --json
 hcmd find --label my-project --cwd ~/gh/my-project --verify-busy --json
@@ -102,6 +104,8 @@ hcmd peek w1 --lines 60
 hcmd self-context --rotate-ctx 20 --rotate-tokens 60k --json
 hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 ```
+
+`hcmd check`는 `digest --since-last --compact` 변경분을 짧은 한국어 결정 우선 브리핑으로 바꿉니다. 변경이 없고 계속 막힌 항목도 없으면 LLM을 부르지 않고 `변경 없음 — 활성 N개, 유휴 M개`만 출력합니다. 그 외에는 막혔거나 잘린 pane을 60줄로 다시 읽고, 구조화한 요약을 도구 없는 1-shot script-mode 런처(`[llm].check_launcher`, 없으면 `decider_launcher`; `--launcher`, `--model`, `--effort`, `--timeout`으로 덮어쓰기)에 보낸 뒤, `digest` 점프 번호와 `web_url` 링크, workspace ID를 붙인 브리핑을 Python에서 렌더링합니다. 커서는 LLM 호출 전에 스테이징하고 호출이 성공한 뒤에만 커밋하므로, 타임아웃이나 쿼터 오류가 나도 변경분을 잃지 않습니다. `--with-auto-decisions`는 살아 있는 Space의 열린 `auto.db` 결정을 더하고, `--dry-run`은 LLM을 부르지 않고 입력만 미리 봅니다.
 
 ### 4계층 구조 및 기본 제한
 
@@ -149,7 +153,7 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 
 ## 아키텍처 및 모듈 구성
 
-도메인 로직은 `snapshot.py`, `orchestrate.py`, `formatters.py`에 순수 함수로 두고, 소켓·서브프로세스 입출력은 `herdr_client.py`와 `auto_daemon.py`에, 스트림 출력과 프로세스 종료 처리는 `cli.py`에 격리합니다.
+도메인 로직은 `snapshot.py`, `orchestrate.py`, `check_brief.py`, `formatters.py`에 순수 함수로 두고, 소켓·서브프로세스 입출력은 `herdr_client.py`와 `auto_daemon.py`에, 스트림 출력과 프로세스 종료 처리는 `cli.py`에 격리합니다.
 
 | 구성 요소 | 역할 |
 | --- | --- |
@@ -161,11 +165,12 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 | [`src/herdr_commander/auto_daemon.py`](./src/herdr_commander/auto_daemon.py) | `systemd --user` 서비스 제어, 소켓 이벤트 감시 루프, 10분 리포트 생성기, 셸 대시보드, doctor 점검 |
 | [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | 스냅샷 파싱, `tabs[0]`/`panes[0]` 해석, 계층 권한 검사, `busy_bg` 판별, 워크스페이스 매칭 |
 | [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | `ensure`, `send`, `wait`, `tab`, `pane`, `rotate` 순수 계획 및 실행 |
+| [`src/herdr_commander/check_brief.py`](./src/herdr_commander/check_brief.py) | `hcmd check` 순수 로직: 0-token 사전 필터, 심층 peek 계획, 1-shot LLM 프롬프트·스키마, 브리핑 조립 |
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | 출력 모드 판별 및 `human`, `plain`, `json` 포매터 |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` 및 `hcmd-auto` CLI 진입점 |
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Commander 스킬 안내 전용 가이드 |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | 비동기 워크스페이스 초기화, 중복 검사, `--handoff` 인계 스킬 |
-| [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | 변경분만 수거해 한국어 브리핑을 만드는 수동 점검 스킬 |
+| [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | `hcmd check` 브리핑을 보여 주고 사용자 결정을 전달하는 수동 점검 스킬 |
 | [`skills/hcmd-role/SKILL.md`](./skills/hcmd-role/SKILL.md) | `hcmd whoami`로 현재 Herdr 역할을 검증하고 `hcmd tab`/`hcmd pane` 플레이북을 재강조하는 수동 스킬 |
 | [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 켜기 스킬 |
 | [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | 영구 백그라운드 `hcmd-auto` 데몬 끄기 (`hcmd auto down` / `off`, `--watch-only` 선택 가능) 스킬 |

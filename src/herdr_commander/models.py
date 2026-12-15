@@ -2034,3 +2034,101 @@ class JumpListResult:
             "count": len(self.targets),
             "targets": [target.to_dict() for target in self.targets],
         }
+
+
+CHECK_SECTIONS = ("decision", "default", "status")
+
+
+@dataclass(frozen=True)
+class CheckBriefItem:
+    """One line of the `hcmd check` decision-first brief, numbered in `digest` jump order."""
+
+    section: str  # "decision" | "default" | "status"
+    index: int  # `hcmd focus <N>` / `hcmd jump --popup` number; 0 when not jumpable
+    workspace_id: str
+    label: str
+    summary: str
+    recommendation: str = ""
+    reply_prompt: str = ""
+    tab_label: str | None = None
+    pane_id: str | None = None
+    web_url: str | None = None
+    source: str = "llm"  # "llm" | "fallback" | "auto_decision"
+    blocked: bool = False  # interactive approval menu: answer in the pane, not via `hcmd send`
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "section": self.section,
+            "index": self.index,
+            "workspace_id": self.workspace_id,
+            "label": self.label,
+            "summary": self.summary,
+            "recommendation": self.recommendation,
+            "reply_prompt": self.reply_prompt,
+            "source": self.source,
+            "blocked": self.blocked,
+        }
+        if self.tab_label is not None:
+            data["tab_label"] = self.tab_label
+        if self.pane_id is not None:
+            data["pane_id"] = self.pane_id
+        if self.web_url is not None:
+            data["web_url"] = self.web_url
+        return data
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Outcome of one `hcmd check` run (pre-filter skip, dry-run, or LLM brief)."""
+
+    status: str  # "no_change" | "dry_run" | "brief"
+    llm_called: bool
+    active_count: int
+    idle_count: int
+    total_workspaces: int
+    counts: dict[str, int]
+    cursor_scope: str
+    cursor_action: str  # "committed" | "not_advanced"
+    items: tuple[CheckBriefItem, ...] = ()
+    overview: str = ""
+    closed_workspaces: tuple[dict[str, str], ...] = ()
+    launcher: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    enriched_panes: tuple[str, ...] = ()
+    auto_decision_count: int = 0
+    llm_input: dict[str, Any] | None = None
+    prompt_chars: int | None = None
+    usage: dict[str, Any] | None = None
+
+    def section_items(self, section: str) -> tuple[CheckBriefItem, ...]:
+        return tuple(item for item in self.items if item.section == section)
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "status": self.status,
+            "llm_called": self.llm_called,
+            "active_count": self.active_count,
+            "idle_count": self.idle_count,
+            "total_workspaces": self.total_workspaces,
+            "counts": self.counts,
+            "cursor": {"scope": self.cursor_scope, "action": self.cursor_action},
+            "overview": self.overview,
+            "decisions": [item.to_dict() for item in self.section_items("decision")],
+            "defaults": [item.to_dict() for item in self.section_items("default")],
+            "status_items": [item.to_dict() for item in self.section_items("status")],
+            "closed_workspaces": list(self.closed_workspaces),
+            "enriched_panes": list(self.enriched_panes),
+            "auto_decision_count": self.auto_decision_count,
+        }
+        if self.launcher is not None:
+            data["launcher"] = self.launcher
+            data["model"] = self.model
+            data["effort"] = self.effort
+        if self.prompt_chars is not None:
+            data["prompt_chars"] = self.prompt_chars
+        if self.llm_input is not None:
+            data["llm_input"] = self.llm_input
+        if self.usage is not None:
+            data["usage"] = self.usage
+        return data

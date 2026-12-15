@@ -9,6 +9,7 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 - `src/herdr_commander/herdr_client.py`: Unix socket RPC/event client and subprocess adapters for `herdr`, `herdr-next-to-current`, `ai-agent`, `ay`, `hermes-notify`, and configured script-mode LLM deciders, plus workspace trust and optional policy file loading.
 - `src/herdr_commander/snapshot.py`: Pure snapshot parsing, first-tab resolution, caller hierarchy role resolution, sub-tab rollup, Claude/Antigravity busy classification, and filtering.
 - `src/herdr_commander/orchestrate.py`: Pure planning and execution for `ensure`, `send`, `wait`, `tab`, `pane`, and `rotate`.
+- `src/herdr_commander/check_brief.py`: Pure `hcmd check` logic: zero-token pre-filter, deep-peek enrichment plan, toolless 1-shot LLM prompt/schema/response parsing, and brief item assembly in `digest` jump order.
 - `src/herdr_commander/formatters.py`: Output mode detection and `human`, `plain`, and `json` renderers.
 - `src/herdr_commander/cli.py`: CLI entry point; only module permitted to write to stdout/stderr or exit.
 - `skills/`: Commander skills (`hcmd-init`, `hcmd-check`, `hcmd-role`, `hcmd-auto-on`, `hcmd-auto-off`, `hcmd-auto-status`, `hcmd-auto-serve`, and user-only guide skill `herdr-commander`) installed by `just install-skills`.
@@ -17,6 +18,6 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 ## Rules
 
 - Keep CLI and hook startup fast; prefer the standard library for simple tasks, and allow vetted lightweight runtime dependencies via uv when they materially improve maintainability.
-- Keep business logic pure in `config.py`, `snapshot.py`, `orchestrate.py`, and `formatters.py`; isolate socket, config-file, and subprocess I/O in `config.py`/`herdr_client.py` and stream I/O in `cli.py`.
+- Keep business logic pure in `config.py`, `snapshot.py`, `orchestrate.py`, `check_brief.py`, and `formatters.py`; isolate socket, config-file, and subprocess I/O in `config.py`/`herdr_client.py` and stream I/O in `cli.py`.
 - Never assume the first tab of a workspace is `t1` or `number == 1`; always select `tabs[0]` per workspace (and `panes[0]` via layout order).
 - Verify changes with `just check` and install from `main` with `just sync`.

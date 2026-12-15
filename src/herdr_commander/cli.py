@@ -11,10 +11,10 @@ import sys
 import termios
 import time
 import tty
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import __version__
 from .auto_daemon import (
@@ -33,10 +33,23 @@ from .auto_store import (
     resolve_auto_db_path,
     resolve_latest_report_path,
 )
+from .check_brief import (
+    CHECK_BRIEF_JSON_SCHEMA,
+    assemble_check_items,
+    build_check_input,
+    build_check_prompt,
+    count_active_idle,
+    execute_check_enrichment,
+    filter_live_auto_decisions,
+    parse_check_response,
+    plan_check_enrichment,
+    should_skip_llm,
+)
 from .config import (
     build_web_ui_url,
     load_commander_config,
     render_default_config_toml,
+    resolve_check_selection,
     resolve_config_path,
     resolve_decider_selection,
     resolve_web_ui_settings,
@@ -58,6 +71,7 @@ from .formatters import (
     format_auto_serve,
     format_auto_status,
     format_auto_toggle,
+    format_check,
     format_commander_action,
     format_digest,
     format_digest_commit,
@@ -96,8 +110,10 @@ from .herdr_client import (
     create_workspace_cwd,
     delete_commander_record,
     delete_digest_cursor,
+    discard_pending_cursor,
     ensure_trusted_workspace,
     has_pending_cursor,
+    invoke_llm_decider,
     load_commander_record,
     load_digest_cursor,
     load_handoff_state,
@@ -105,6 +121,7 @@ from .herdr_client import (
     pane_close,
     pane_run,
     pane_split,
+    prepare_check_workdir,
     read_agent_transcript_lines,
     record_self_context_parse_result,
     resolve_auto_audit_path,
@@ -119,6 +136,7 @@ from .herdr_client import (
     resolve_self_context_health_path,
     resolve_socket_path,
     resolve_state_dir,
+    save_check_input,
     save_commander_record,
     save_digest_cursor,
     save_handoff_state,
@@ -158,10 +176,14 @@ from .models import (
     AutoConfigInspectResult,
     AutoStatusResult,
     AutoToggleResult,
+    CheckResult,
     CliError,
     CommanderActionResult,
     CommanderRecord,
+    DecisionRecord,
     DigestCommitResult,
+    DigestCursor,
+    DigestResult,
     FocusResult,
     JumpListResult,
     JumpState,
@@ -169,6 +191,7 @@ from .models import (
     PaneInfo,
     PeekResult,
     SelfContextResult,
+    SpaceSnapshot,
     WhoamiResult,
 )
 from .orchestrate import (
@@ -461,6 +484,73 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("visible", "recent", "recent-unwrapped", "detection", "transcript"),
         default="recent-unwrapped",
         help="Herdr read source (default: recent-unwrapped)",
+    )
+
+    p_check = subparsers.add_parser(
+        "check",
+        parents=[common],
+        help=(
+            "1-shot LLM brief of the digest delta (zero-token skip when nothing changed; "
+            "cursor advances only after the LLM succeeds)"
+        ),
+    )
+    p_check.add_argument(
+        "--cursor",
+        default=None,
+        metavar="NAME",
+        help="Named digest cursor slot (default: scoped by socket + caller workspace)",
+    )
+    p_check.add_argument(
+        "--no-advance",
+        action="store_true",
+        help="Read the delta without staging or committing the digest cursor",
+    )
+    p_check.add_argument(
+        "--all",
+        action="store_true",
+        help="Include all watched workspaces instead of only changed/blocked ones",
+    )
+    p_check.add_argument(
+        "--include-idle",
+        action="store_true",
+        help="Include idle agent workspaces in initial baseline runs",
+    )
+    p_check.add_argument("--workspace", help="Check one workspace ID or label")
+    p_check.add_argument(
+        "--with-auto-decisions",
+        action="store_true",
+        help="Also brief open auto-decider decisions (auto.db) for currently live workspaces",
+    )
+    p_check.add_argument(
+        "--launcher",
+        default=None,
+        help="Script-mode LLM launcher (default: [llm].check_launcher, then decider_launcher)",
+    )
+    p_check.add_argument("--model", default=None, help="Model override for the launcher")
+    p_check.add_argument(
+        "--effort",
+        choices=VALID_EFFORT_LEVELS,
+        default=None,
+        help="Reasoning effort override for the launcher",
+    )
+    p_check.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        metavar="SECONDS",
+        help="LLM timeout (default: [llm].check_timeout_seconds or decider_timeout_seconds)",
+    )
+    p_check.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build the LLM input but do not call the LLM or advance the cursor",
+    )
+    p_check.add_argument(
+        "--no-verify-busy",
+        dest="verify_busy",
+        action="store_false",
+        default=True,
+        help="Skip Claude detection-buffer check for background busy panes",
     )
 
     p_peek = subparsers.add_parser(
@@ -2344,83 +2434,41 @@ def _dispatch(
                 exit_code=EXIT_USAGE,
             )
 
-        cursor_scope = resolve_cursor_scope(client.socket_path, self_workspace_id, ns.cursor)
-        state_dir = resolve_state_dir(env)
-        cursor_path = resolve_cursor_path(state_dir, cursor_scope)
-        pending_path = resolve_pending_cursor_path(state_dir, cursor_scope)
-        if ns.reset_cursor:
-            delete_digest_cursor(cursor_path)
-
-        prev_cursor = None
-        warnings: list[str] = []
-        if ns.since_last:
-            prev_cursor, cursor_warn = load_digest_cursor(cursor_path)
-            if cursor_warn:
-                warnings.append(cursor_warn)
-                if mode.fmt != "json":
-                    sys.stderr.write(f"Warning: {cursor_warn}\n")
-
-        spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
-        _record_commander_identity(env, spaces=spaces)
-        if ns.verify_busy:
-            spaces = verify_agent_busy(spaces, client.read_detection)
-        filtered = filter_spaces(
-            spaces,
-            workers_only=not bool(ns.include_self),
-            workspace=ns.workspace,
-            sort="attention",
-        )
-        web_base, web_view, web_machine = _resolve_web_ui(env)
-        result, next_cursor, digest_warnings = execute_digest_with_cursor(
-            filtered,
-            read_pane=client.read_pane,
+        run = _run_digest(
+            client,
+            env,
+            self_workspace_id,
+            since_last=bool(ns.since_last),
+            cursor_name=ns.cursor,
+            reset_cursor=bool(ns.reset_cursor),
             include_all=bool(ns.all),
             include_idle=bool(ns.include_idle),
             workspace=ns.workspace,
+            include_self=bool(ns.include_self),
+            verify_busy=bool(ns.verify_busy),
             peek_lines=peek_lines,
             peek_source=ns.source,
             compact=bool(ns.compact),
             max_peek_chars=ns.max_peek_chars,
-            since_last=bool(ns.since_last),
-            prev_cursor=prev_cursor,
-            cursor_scope=cursor_scope,
             wait_subtabs_done=bool(ns.wait_subtabs_done),
-            web_ui_base_url=web_base,
-            web_ui_view=web_view,
-            web_ui_machine=web_machine,
-            read_transcript_lines=lambda kind, sid, *, cwd=None: read_agent_transcript_lines(
-                kind, sid, cwd=cwd, env=env
-            ),
         )
+        result = run.result
         if ns.since_last and not ns.no_advance:
             if ns.stage_cursor:
-                save_pending_cursor(cursor_path, pending_path, next_cursor)
+                save_pending_cursor(run.cursor_path, run.pending_path, run.next_cursor)
                 result = replace(result, cursor_staged=True)
             else:
-                save_digest_cursor(cursor_path, next_cursor)
+                save_digest_cursor(run.cursor_path, run.next_cursor)
         if not ns.no_advance and (result.entries or result.still_blocked):
-            jump_targets = build_jump_targets_from_digest(
-                result,
-                filtered,
-                web_ui_base_url=web_base,
-                web_ui_view=web_view,
-                web_ui_machine=web_machine,
-            )
-            if jump_targets:
-                jump_path = resolve_jump_state_path(state_dir, client.socket_path)
-                try:
-                    prev_jump = load_jump_state(jump_path)
-                    save_jump_state(
-                        jump_path,
-                        replace(prev_jump, updated_at=time.time(), targets=jump_targets),
-                    )
-                except OSError:
-                    pass
-        for warn in digest_warnings:
-            warnings.append(warn)
-            if mode.fmt != "json":
+            _save_digest_jump_targets(client, run, result)
+        warnings = run.warnings
+        if mode.fmt != "json":
+            for warn in warnings:
                 sys.stderr.write(f"Warning: {warn}\n")
         return format_digest(result, mode, warnings=warnings)
+
+    if cmd == "check":
+        return _run_check(ns, client, env, self_workspace_id, mode)
 
     if cmd == "peek":
         if ns.lines <= 0:
@@ -2976,6 +3024,311 @@ def _dispatch(
         "Run `hcmd --help`.",
         exit_code=EXIT_USAGE,
     )
+
+
+class _DigestRun(NamedTuple):
+    """Digest computation shared by `hcmd digest` and `hcmd check` (cursor not yet written)."""
+
+    result: DigestResult
+    next_cursor: DigestCursor
+    warnings: list[str]
+    spaces: list[SpaceSnapshot]
+    cursor_scope: str
+    cursor_path: Path
+    pending_path: Path
+    state_dir: Path
+    web_ui: tuple[str | None, str, str | None]
+
+
+def _run_digest(
+    client: HerdrSocketClient,
+    env: dict[str, str],
+    self_workspace_id: str | None,
+    *,
+    since_last: bool,
+    cursor_name: str | None,
+    reset_cursor: bool = False,
+    include_all: bool = False,
+    include_idle: bool = False,
+    workspace: str | None = None,
+    include_self: bool = False,
+    verify_busy: bool = True,
+    peek_lines: int = 20,
+    peek_source: str = "recent-unwrapped",
+    compact: bool = True,
+    max_peek_chars: int | None = None,
+    wait_subtabs_done: bool = False,
+) -> _DigestRun:
+    cursor_scope = resolve_cursor_scope(client.socket_path, self_workspace_id, cursor_name)
+    state_dir = resolve_state_dir(env)
+    cursor_path = resolve_cursor_path(state_dir, cursor_scope)
+    pending_path = resolve_pending_cursor_path(state_dir, cursor_scope)
+    if reset_cursor:
+        delete_digest_cursor(cursor_path)
+
+    prev_cursor = None
+    warnings: list[str] = []
+    if since_last:
+        prev_cursor, cursor_warn = load_digest_cursor(cursor_path)
+        if cursor_warn:
+            warnings.append(cursor_warn)
+
+    spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
+    _record_commander_identity(env, spaces=spaces)
+    if verify_busy:
+        spaces = verify_agent_busy(spaces, client.read_detection)
+    filtered = filter_spaces(
+        spaces,
+        workers_only=not include_self,
+        workspace=workspace,
+        sort="attention",
+    )
+    web_ui = _resolve_web_ui(env)
+    web_base, web_view, web_machine = web_ui
+    result, next_cursor, digest_warnings = execute_digest_with_cursor(
+        filtered,
+        read_pane=client.read_pane,
+        include_all=include_all,
+        include_idle=include_idle,
+        workspace=workspace,
+        peek_lines=peek_lines,
+        peek_source=peek_source,
+        compact=compact,
+        max_peek_chars=max_peek_chars,
+        since_last=since_last,
+        prev_cursor=prev_cursor,
+        cursor_scope=cursor_scope,
+        wait_subtabs_done=wait_subtabs_done,
+        web_ui_base_url=web_base,
+        web_ui_view=web_view,
+        web_ui_machine=web_machine,
+        read_transcript_lines=_transcript_reader(env),
+    )
+    warnings.extend(digest_warnings)
+    return _DigestRun(
+        result=result,
+        next_cursor=next_cursor,
+        warnings=warnings,
+        spaces=list(filtered),
+        cursor_scope=cursor_scope,
+        cursor_path=cursor_path,
+        pending_path=pending_path,
+        state_dir=state_dir,
+        web_ui=web_ui,
+    )
+
+
+def _transcript_reader(env: dict[str, str]):
+    return lambda kind, sid, *, cwd=None: read_agent_transcript_lines(kind, sid, cwd=cwd, env=env)
+
+
+def _digest_jump_targets(run: _DigestRun, result: DigestResult) -> tuple[JumpTarget, ...]:
+    web_base, web_view, web_machine = run.web_ui
+    return build_jump_targets_from_digest(
+        result,
+        run.spaces,
+        web_ui_base_url=web_base,
+        web_ui_view=web_view,
+        web_ui_machine=web_machine,
+    )
+
+
+def _save_digest_jump_targets(
+    client: HerdrSocketClient,
+    run: _DigestRun,
+    result: DigestResult,
+    targets: tuple[JumpTarget, ...] | None = None,
+) -> None:
+    jump_targets = targets if targets is not None else _digest_jump_targets(run, result)
+    if not jump_targets:
+        return
+    jump_path = resolve_jump_state_path(run.state_dir, client.socket_path)
+    try:
+        prev_jump = load_jump_state(jump_path)
+        save_jump_state(
+            jump_path,
+            replace(prev_jump, updated_at=time.time(), targets=jump_targets),
+        )
+    except OSError:
+        pass
+
+
+def _load_live_auto_decisions(
+    env: dict[str, str],
+    state_dir: Path,
+    spaces: Sequence[SpaceSnapshot],
+) -> tuple[DecisionRecord, ...]:
+    """Read open auto.db decisions for live workspaces only (never creates auto.db)."""
+    if not resolve_auto_db_path(state_dir).exists():
+        return ()
+    store, *_ = _open_auto_store(env)
+    decisions = store.list_decisions(status="open", limit=200)
+    return filter_live_auto_decisions(decisions, {s.workspace_id for s in spaces})
+
+
+def _emit_check(result: CheckResult, mode: OutputMode, warnings: Sequence[str]) -> str:
+    if mode.fmt != "json":
+        for warn in warnings:
+            sys.stderr.write(f"Warning: {warn}\n")
+    return format_check(result, mode, warnings=warnings)
+
+
+def _run_check(
+    ns: argparse.Namespace,
+    client: HerdrSocketClient,
+    env: dict[str, str],
+    self_workspace_id: str | None,
+    mode: OutputMode,
+    *,
+    llm_runner: Callable[..., dict[str, Any]] = invoke_llm_decider,
+) -> str:
+    """`hcmd check`: zero-token pre-filter, deep peeks, toolless 1-shot LLM, 2-phase cursor."""
+    if ns.timeout is not None and ns.timeout <= 0:
+        raise CliError(
+            "INVALID_TIMEOUT",
+            "--timeout must be a positive integer.",
+            "Pass e.g. `--timeout 120`.",
+            exit_code=EXIT_USAGE,
+        )
+    spec, model, effort, timeout, _source = resolve_check_selection(
+        load_commander_config(env),
+        cli_launcher=ns.launcher,
+        cli_model=ns.model,
+        cli_effort=ns.effort,
+        cli_timeout=ns.timeout,
+        env=env,
+        executable_resolver=lambda exe: resolve_executable(exe, env),
+    )
+    run = _run_digest(
+        client,
+        env,
+        self_workspace_id,
+        since_last=True,
+        cursor_name=ns.cursor,
+        include_all=bool(ns.all),
+        include_idle=bool(ns.include_idle),
+        workspace=ns.workspace,
+        verify_busy=bool(ns.verify_busy),
+        peek_lines=20,
+        compact=True,
+    )
+    result = run.result
+    warnings = list(run.warnings)
+    advance = not ns.no_advance and not ns.dry_run
+    auto_decisions = (
+        _load_live_auto_decisions(env, run.state_dir, run.spaces) if ns.with_auto_decisions else ()
+    )
+    active, idle = count_active_idle(result.counts, result.total_workspaces)
+    base = CheckResult(
+        status="no_change",
+        llm_called=False,
+        active_count=active,
+        idle_count=idle,
+        total_workspaces=result.total_workspaces,
+        counts=dict(result.counts),
+        cursor_scope=run.cursor_scope,
+        cursor_action="committed" if advance else "not_advanced",
+        closed_workspaces=result.closed_workspaces,
+        auto_decision_count=len(auto_decisions),
+    )
+
+    if should_skip_llm(result, auto_decisions):
+        if advance:
+            save_digest_cursor(run.cursor_path, run.next_cursor)
+        return _emit_check(base, mode, warnings)
+
+    targets = _digest_jump_targets(run, result)
+    if advance:
+        _save_digest_jump_targets(client, run, result, targets)
+    requests = plan_check_enrichment(result, targets)
+    enriched, enrich_warnings = execute_check_enrichment(
+        requests,
+        read_pane=client.read_pane,
+        read_transcript_lines=_transcript_reader(env),
+    )
+    warnings.extend(enrich_warnings)
+    check_input = build_check_input(
+        result, targets, enriched=enriched, auto_decisions=auto_decisions
+    )
+    prompt = build_check_prompt(check_input)
+    web_base, web_view, web_machine = run.web_ui
+    space_links = {
+        s.workspace_id: (s.label, s.web_url)
+        for s in attach_space_web_urls(
+            run.spaces,
+            web_ui_base_url=web_base,
+            web_ui_view=web_view,
+            web_ui_machine=web_machine,
+        )
+    }
+    workdir, schema_path, schema_json = prepare_check_workdir(
+        run.state_dir, CHECK_BRIEF_JSON_SCHEMA
+    )
+    save_check_input(
+        workdir,
+        {"launcher": spec.name, "model": model, "prompt_chars": len(prompt), "input": check_input},
+    )
+    base = replace(
+        base,
+        launcher=spec.name,
+        model=model,
+        effort=effort,
+        enriched_panes=tuple(req.pane_id for req in requests if req.pane_id in enriched),
+        prompt_chars=len(prompt),
+    )
+
+    if ns.dry_run:
+        items, _overview, item_warnings = assemble_check_items(
+            None, targets, auto_decisions=auto_decisions, space_links=space_links
+        )
+        warnings.extend(item_warnings)
+        dry = replace(base, status="dry_run", items=items, llm_input=check_input)
+        return _emit_check(dry, mode, warnings)
+
+    if advance:
+        save_pending_cursor(run.cursor_path, run.pending_path, run.next_cursor)
+    try:
+        envelope = llm_runner(
+            spec=spec,
+            prompt=prompt,
+            schema_path=schema_path,
+            schema_json=schema_json,
+            model=model,
+            effort=effort,
+            cwd=workdir,
+            timeout_seconds=timeout,
+            env=env,
+        )
+        body, usage = parse_check_response(envelope, launcher_name=spec.name)
+    except CliError as exc:
+        if advance:
+            discard_pending_cursor(run.cursor_path, run.pending_path)
+        raise CliError(
+            exc.code,
+            f"{exc.message} (digest cursor not advanced)",
+            (
+                f"{exc.fix} The delta is kept for the next `hcmd check`; for a raw view run "
+                "`hcmd digest --since-last --compact --no-advance --json`."
+            ),
+            exit_code=exc.exit_code,
+            transient=exc.transient,
+            details=exc.details,
+        ) from exc
+    except BaseException:
+        if advance:
+            discard_pending_cursor(run.cursor_path, run.pending_path)
+        raise
+    if advance:
+        commit_pending_cursor(run.cursor_path, run.pending_path)
+
+    items, overview, item_warnings = assemble_check_items(
+        body, targets, auto_decisions=auto_decisions, space_links=space_links
+    )
+    warnings.extend(item_warnings)
+    brief = replace(
+        base, status="brief", llm_called=True, items=items, overview=overview, usage=usage
+    )
+    return _emit_check(brief, mode, warnings)
 
 
 def _resolve_web_ui(env: Mapping[str, str]) -> tuple[str | None, str, str | None]:

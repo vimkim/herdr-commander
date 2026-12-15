@@ -93,6 +93,8 @@ All commands accept `--json`, `--plain`, `--no-color`, and `--socket PATH`. Unde
 ### Core `hcmd` commands
 
 ```bash
+hcmd check
+hcmd check --no-advance --dry-run --json
 hcmd digest --since-last --compact --json
 hcmd status --workers-only --verify-busy --json
 hcmd find --label my-project --cwd ~/gh/my-project --verify-busy --json
@@ -102,6 +104,8 @@ hcmd peek w1 --lines 60
 hcmd self-context --rotate-ctx 20 --rotate-tokens 60k --json
 hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 ```
+
+`hcmd check` turns the `digest --since-last --compact` delta into a short Korean decision-first brief. When nothing changed and nothing is still blocked, it prints `변경 없음 — 활성 N개, 유휴 M개` without calling an LLM. Otherwise it re-reads blocked or truncated panes at 60 lines, sends a structured summary to a toolless 1-shot script-mode launcher (`[llm].check_launcher`, falling back to `decider_launcher`; override with `--launcher`, `--model`, `--effort`, `--timeout`), and renders the brief in Python with `digest` jump numbers, `web_url` links, and workspace IDs. The cursor is staged before the LLM call and committed only after it succeeds, so a timeout or quota error does not lose the delta. `--with-auto-decisions` adds open `auto.db` decisions for live Spaces, and `--dry-run` previews the LLM input without calling it.
 
 ### 4-tier hierarchy and default caps
 
@@ -149,7 +153,7 @@ Two guards protect Tab 1, the Space Lead's primary tab:
 
 ## Architecture and modules
 
-Business logic stays pure in `snapshot.py`, `orchestrate.py`, and `formatters.py`; socket and subprocess I/O stays isolated in `herdr_client.py` and `auto_daemon.py`, and stream/exit handling stays in `cli.py`.
+Business logic stays pure in `snapshot.py`, `orchestrate.py`, `check_brief.py`, and `formatters.py`; socket and subprocess I/O stays isolated in `herdr_client.py` and `auto_daemon.py`, and stream/exit handling stays in `cli.py`.
 
 | Component | Responsibility |
 | --- | --- |
@@ -161,11 +165,12 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, and `formatters.py
 | [`src/herdr_commander/auto_daemon.py`](./src/herdr_commander/auto_daemon.py) | `systemd --user` control, socket event watcher, 10-minute report writer, shell dashboard, and prerequisite doctor |
 | [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | Pure snapshot parsing, `tabs[0]` / `panes[0]` resolution, role checks, `busy_bg` detection, and workspace matching |
 | [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | Pure planning and execution for `ensure`, `send`, `wait`, `tab`, `pane`, and `rotate` |
+| [`src/herdr_commander/check_brief.py`](./src/herdr_commander/check_brief.py) | Pure `hcmd check` logic: zero-token pre-filter, deep-peek plan, 1-shot LLM prompt/schema, and brief assembly |
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | Output mode detection and `human`, `plain`, and `json` renderers |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` and `hcmd-auto` CLI entry points |
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Explanation-only guide for Commander skills |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | Async workspace bootstrap, pre-launch dedup, and `--handoff` resume skill |
-| [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | On-demand delta harvest and Korean brief skill |
+| [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | On-demand check-in that shows the `hcmd check` brief and dispatches user decisions |
 | [`skills/hcmd-role/SKILL.md`](./skills/hcmd-role/SKILL.md) | User-only Herdr role verification (`hcmd whoami`) and `hcmd tab`/`hcmd pane` playbook skill |
 | [`skills/hcmd-auto-on/SKILL.md`](./skills/hcmd-auto-on/SKILL.md) | Turn ON persistent `hcmd-auto` background daemon |
 | [`skills/hcmd-auto-off/SKILL.md`](./skills/hcmd-auto-off/SKILL.md) | Turn OFF persistent `hcmd-auto` daemon (`hcmd auto down` / `off`, `--watch-only` optional) |

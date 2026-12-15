@@ -25,6 +25,8 @@ from .models import (
     AutoStatusResult,
     AutoToggleResult,
     CallerContext,
+    CheckBriefItem,
+    CheckResult,
     CliError,
     CommanderActionResult,
     DecisionRecord,
@@ -986,6 +988,105 @@ def format_rotate(result: RotateResult, mode: OutputMode) -> str:
         f"({result.agent_kind or result.launcher}:{result.agent_status or 'pending'}{model_str}), "
         f"handoff={result.handoff_md_path}"
     )
+
+
+def render_check_counts(active: int, idle: int) -> str:
+    """Return the zero-token `hcmd check` no-change line."""
+    return f"변경 없음 — 활성 {active}개, 유휴 {idle}개"
+
+
+def _check_item_lines(item: CheckBriefItem) -> list[str]:
+    name = f"{item.label} / {item.tab_label}" if item.tab_label else item.label
+    safe = name.replace("[", "(").replace("]", ")")
+    link = f"[{safe}](<{item.web_url}>)" if item.web_url else f"[{safe}]"
+    bullet = f"{item.index}." if item.index > 0 else "-"
+    line = f"{bullet} {link} ({item.workspace_id})"
+    if item.summary:
+        line += f" {item.summary}"
+    if item.recommendation:
+        tag = {"decision": "추천", "default": "기본값"}.get(item.section, "다음")
+        line += f" -> {tag}: {item.recommendation}"
+    lines = [line]
+    if item.reply_prompt and item.section != "status":
+        reply = " ".join(item.reply_prompt.split())
+        if item.blocked:
+            where = f"`hcmd focus {item.index}`" if item.index > 0 else "pane"
+            lines.append(f"   - 선택: `{reply}` (승인 메뉴 — {where}에서 직접 응답)")
+        else:
+            lines.append(f"   - 회신: `{reply}`")
+    return lines
+
+
+def render_check_brief(result: CheckResult) -> str:
+    """Render the Korean decision-first `hcmd check` markdown brief."""
+    counts_line = render_check_counts(result.active_count, result.idle_count)
+    if result.status == "no_change":
+        return counts_line
+
+    out: list[str] = []
+    if result.status == "dry_run":
+        out.append(
+            f"[dry-run] LLM 미호출 — launcher={result.launcher or '-'}, "
+            f"model={result.model or 'default'}, prompt {result.prompt_chars or 0}자 "
+            "(아래는 Python fallback 브리프)"
+        )
+        out.append("")
+
+    headings = (
+        ("decision", "### 1. 사용자 결정 필요", "결정 필요 항목 없음"),
+        ("default", "### 2. 자동 처리 / 기본값", "없음"),
+        ("status", "### 3. Space 현황 요약", None),
+    )
+    for section, heading, empty in headings:
+        out.append(heading)
+        section_items = result.section_items(section)
+        for item in section_items:
+            out.extend(_check_item_lines(item))
+        if not section_items and empty is not None:
+            out.append(f"- {empty}")
+        if section == "status":
+            if result.closed_workspaces:
+                closed = ", ".join(
+                    f"{c.get('workspace_id', '')} ({c.get('label', '')})"
+                    for c in result.closed_workspaces
+                )
+                out.append(f"- 닫힘: {closed}")
+            tail = f"- 활성 {result.active_count}개, 유휴 {result.idle_count}개"
+            out.append(tail + (f" — {result.overview}" if result.overview else ""))
+        out.append("")
+    return "\n".join(out).rstrip()
+
+
+def format_check(result: CheckResult, mode: OutputMode, *, warnings: Sequence[str] = ()) -> str:
+    """Render `hcmd check` output in json, plain, or human (markdown brief) format."""
+    if mode.fmt == "json":
+        payload = result.to_dict()
+        payload["brief"] = render_check_brief(result)
+        if warnings:
+            payload["warnings"] = list(warnings)
+        return format_json_success(payload)
+    if mode.fmt == "plain":
+        if result.status == "no_change":
+            return "\t".join(
+                ("no_change", "-", "-", str(result.active_count), str(result.idle_count))
+            )
+        rows = [
+            "\t".join(
+                (
+                    item.section,
+                    str(item.index),
+                    item.workspace_id,
+                    item.label + (f" / {item.tab_label}" if item.tab_label else ""),
+                    item.summary or "-",
+                    item.recommendation or "-",
+                    " ".join(item.reply_prompt.split()) or "-",
+                    item.web_url or "-",
+                )
+            )
+            for item in result.items
+        ]
+        return "\n".join(rows)
+    return render_check_brief(result)
 
 
 def format_digest_commit(result: DigestCommitResult, mode: OutputMode) -> str:
