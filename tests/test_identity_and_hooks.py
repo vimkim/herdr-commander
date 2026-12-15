@@ -579,7 +579,7 @@ class IdentityCliAndHookTests(unittest.TestCase):
             self.assertEqual(broken_proc.stderr, "")
             self.assertEqual(json.loads(broken_proc.stdout), {})
 
-    def test_ensure_and_send_block_non_space_leads_and_status_preserves_commander(self) -> None:
+    def test_ensure_and_send_allow_all_roles_and_preserve_commander(self) -> None:
         snap = load_fixture()
         with tempfile.TemporaryDirectory() as tmpdir:
             sock_path = Path(tmpdir) / "herdr.sock"
@@ -599,9 +599,17 @@ class IdentityCliAndHookTests(unittest.TestCase):
             store.set_commander_identity("w1", "/home/user/gh/api-server")
 
             with _IdentityMockServer(sock_path, snap):
-                # commander_tab / tab_lead cannot run ensure or send
+                # commander_tab / tab_lead can run ensure and send
                 for cmd_args in (
-                    ["ensure", "--label", "new-ws", "--dry-run", "--json"],
+                    [
+                        "ensure",
+                        "--label",
+                        "new-ws",
+                        "--launcher",
+                        "shell",
+                        "--dry-run",
+                        "--json",
+                    ],
                     ["send", "w2", "--prompt", "hi", "--dry-run", "--json"],
                 ):
                     proc = _run_hcmd(
@@ -615,23 +623,58 @@ class IdentityCliAndHookTests(unittest.TestCase):
                             "XDG_STATE_HOME": str(state_home),
                         },
                     )
-                    self.assertEqual(proc.returncode, 1)
-                    self.assertEqual(json.loads(proc.stderr)["error"]["code"], "NOT_SPACE_LEAD")
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
 
-                # pane_worker cannot run ensure or send
-                worker_send = _run_hcmd(
-                    ["send", "w1", "--prompt", "hi", "--dry-run", "--json"],
+                # commander_tab / tab_lead is still blocked from spawning sub-tabs
+                tab_spawn = _run_hcmd(
+                    [
+                        "tab",
+                        "spawn",
+                        "--label",
+                        "child",
+                        "--launcher",
+                        "shell",
+                        "--dry-run",
+                        "--json",
+                    ],
                     env={
                         "HERDR_ENV": "1",
                         "HERDR_SOCKET_PATH": str(sock_path),
-                        "HERDR_WORKSPACE_ID": "w2",
-                        "HERDR_TAB_ID": "w2:t4",
-                        "HERDR_PANE_ID": "w2:p5",
+                        "HERDR_WORKSPACE_ID": "w1",
+                        "HERDR_TAB_ID": "w1:t2",
+                        "HERDR_PANE_ID": "w1:p2",
                         "XDG_STATE_HOME": str(state_home),
                     },
                 )
-                self.assertEqual(worker_send.returncode, 1)
-                self.assertEqual(json.loads(worker_send.stderr)["error"]["code"], "NOT_SPACE_LEAD")
+                self.assertEqual(tab_spawn.returncode, 1)
+                self.assertEqual(json.loads(tab_spawn.stderr)["error"]["code"], "NOT_SPACE_LEAD")
+
+                # pane_worker can run ensure and send without clobbering Commander identity
+                for cmd_args in (
+                    [
+                        "ensure",
+                        "--label",
+                        "new-ws",
+                        "--launcher",
+                        "shell",
+                        "--dry-run",
+                        "--json",
+                    ],
+                    ["send", "w1", "--prompt", "hi", "--dry-run", "--json"],
+                ):
+                    worker_proc = _run_hcmd(
+                        cmd_args,
+                        env={
+                            "HERDR_ENV": "1",
+                            "HERDR_SOCKET_PATH": str(sock_path),
+                            "HERDR_WORKSPACE_ID": "w2",
+                            "HERDR_TAB_ID": "w2:t4",
+                            "HERDR_PANE_ID": "w2:p5",
+                            "XDG_STATE_HOME": str(state_home),
+                        },
+                    )
+                    self.assertEqual(worker_proc.returncode, 0, worker_proc.stderr)
+                self.assertEqual(store.get_commander_identity()[0], "w1")
 
                 # External orchestrator (no pane IDs) and Space Lead succeed
                 ext_send = _run_hcmd(

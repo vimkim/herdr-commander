@@ -957,9 +957,10 @@ def whoami_rules_summary(role: str) -> str:
         ),
         "commander_tab": (
             "You are a delegated execution/Q&A tab inside the Commander Space, NOT the Commander. "
-            "Execute or answer directly, never spawn Spaces or new tabs, persist decisive evidence "
-            "to files, and end your final/blocked response with "
-            "Status / Summary / Evidence / Decision / Next."
+            "Execute or answer directly, never create new tabs here (hcmd tab), and open an "
+            "independent Space (hcmd ensure/send) only for discovered separate/follow-up work or "
+            "when the user asks. Persist decisive evidence to files and end your final/blocked "
+            "response with Status / Summary / Evidence / Decision / Next."
         ),
         "space_lead": (
             "You are the Space Lead (tabs[0], panes[0]) for this Space. You may spawn and manage "
@@ -969,12 +970,14 @@ def whoami_rules_summary(role: str) -> str:
         ),
         "tab_lead": (
             "You are a Tab Lead (tabs[1..], panes[0]) in this Space. You may split worker panes "
-            "inside this tab via hcmd pane, but never create new Spaces or tabs. Persist decisive "
-            "evidence to files and report back clearly."
+            "inside this tab via hcmd pane, never create new tabs here (hcmd tab), and may open "
+            "an independent Space (hcmd ensure/send) only for discovered separate/follow-up work "
+            "or when the user asks. Persist decisive evidence to files and report back clearly."
         ),
         "pane_worker": (
-            "You are a Pane Worker (panes[1..]). Execute your assigned task only; never create "
-            "Spaces, tabs, or split panes. Persist decisive evidence to files."
+            "You are a Pane Worker (panes[1..]). Execute your assigned task directly; never create "
+            "tabs or split panes in this Space, and do not spawn Spaces unless explicitly asked. "
+            "Persist decisive evidence to files."
         ),
         "outside_herdr": "",
     }
@@ -1051,43 +1054,6 @@ def resolve_whoami(
         is_commander_pane=is_cmd_pane,
         rules_summary=whoami_rules_summary(role),
     )
-
-
-def require_space_lead_or_external(
-    raw: dict[str, Any],
-    env: Mapping[str, str],
-    *,
-    command_name: str,
-    path_exists: Callable[[str], bool] = os.path.exists,
-) -> None:
-    """Reject `tab_lead`, `commander_tab`, and `pane_worker` from Space-level dispatch."""
-    tab_role_env = env.get("HERDR_TAB_ROLE", "").strip().lower()
-    pane_role_env = env.get("HERDR_PANE_ROLE", "").strip().lower()
-    if tab_role_env == "worker" or pane_role_env == "worker":
-        raise CliError(
-            "NOT_SPACE_LEAD",
-            (
-                f"Only a Herdr Commander, Space Lead, or external orchestrator may run "
-                f"`hcmd {command_name}`."
-            ),
-            "Run `hcmd pane spawn` inside a Tab Lead, or report back to Tab 1.",
-        )
-
-    ws_id = env.get("HERDR_WORKSPACE_ID", "").strip()
-    tab_id = env.get("HERDR_TAB_ID", "").strip()
-    pane_id = env.get("HERDR_PANE_ID", "").strip()
-    if ws_id and tab_id and pane_id:
-        caller = resolve_caller_context(raw, env, path_exists=path_exists)
-        if caller.role != "space_lead":
-            raise CliError(
-                "NOT_SPACE_LEAD",
-                (
-                    f"Only a Herdr Commander, Space Lead, or external orchestrator may run "
-                    f"`hcmd {command_name}`; caller is {caller.role}."
-                ),
-                "Run `hcmd pane spawn` inside a Tab Lead, or report back to Tab 1.",
-                details=caller.to_dict(),
-            )
 
 
 def count_workspace_non_primary_agents(tabs: Sequence[WorkspaceTabInfo]) -> int:

@@ -74,7 +74,7 @@ Follow the section matching your verified `data.role`:
   Objective: <task brief and file path for decisive evidence>.
   EOF
   ```
-- **Hard boundary**: **never** create new Herdr Spaces (`hcmd ensure`) or new tabs (`hcmd tab spawn` is forbidden here).
+- **Boundaries**: **never** create new tabs in this Space (`hcmd tab spawn` is forbidden here). Execute assigned work inside this tab by default; open an independent Herdr Space (`hcmd ensure` / `hcmd send`) only when you discover separate repo/worktree/follow-up work that warrants its own Space or when the user asks.
 - **Launcher, waiting, & cleanup**:
   - Default launcher is `ai-agent` (never fall back to `codex` on `NO_ELIGIBLE_BACKEND`); respect the 50 live AI agents session cap and single writer per worktree.
   - Wait with `hcmd pane wait --target <pane_id> --json`, inspect with `hcmd pane peek <pane_id>`, send follow-ups with `hcmd pane send <pane_id> --prompt ... --json`, and close finished worker panes with `hcmd pane close <pane_id> --json` (never close `panes[0]`).
@@ -83,13 +83,13 @@ Follow the section matching your verified `data.role`:
 ### `commander_tab` (`tabs[1..]` inside Commander Space)
 
 - You are a delegated execution or Q&A sub-tab inside the Commander Space, **NOT** the Commander.
-- Execute or answer the assigned task directly without spawning Herdr Spaces or new tabs.
+- Execute or answer the assigned task directly without creating new tabs here (`hcmd tab` is forbidden). Open an independent Herdr Space (`hcmd ensure` / `hcmd send`) only when you discover separate repo/worktree/follow-up work that belongs in its own Space or when the user asks.
 - Persist decisive evidence to files and end every final or blocked response with `Status / Summary / Evidence / Decision / Next`.
 
 ### `pane_worker` (`panes[1..]` or `HERDR_PANE_ROLE=worker`)
 
 - Execute your assigned task directly inside this pane.
-- Never create Herdr Spaces, tabs, or split panes.
+- Never create tabs or split panes in this Space; do not spawn new Spaces unless explicitly asked.
 - Persist decisive evidence to files and report back concisely with `Status / Summary / Evidence / Decision / Next`.
 
 ### `commander` (active registered Commander pane)

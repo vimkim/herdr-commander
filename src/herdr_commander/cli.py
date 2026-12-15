@@ -216,7 +216,6 @@ from .snapshot import (
     parse_snapshot,
     parse_token_threshold,
     parse_workspace_tabs,
-    require_space_lead_or_external,
     resolve_caller_context,
     resolve_pane_target,
     resolve_peek_target,
@@ -2449,7 +2448,6 @@ def _dispatch(
                 exit_code=EXIT_USAGE,
             )
         raw_snap = client.snapshot()
-        require_space_lead_or_external(raw_snap, env, command_name="ensure")
         spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
         panes_by_workspace = collect_workspace_panes(raw_snap)
         plan = plan_ensure(
@@ -2536,7 +2534,6 @@ def _dispatch(
             )
         raw_prompt = _read_prompt_arg(ns.prompt, sys.stdin.isatty())
         raw_snap = client.snapshot()
-        require_space_lead_or_external(raw_snap, env, command_name="send")
         spaces = parse_snapshot(raw_snap, self_workspace_id=self_workspace_id)
         _record_commander_identity(env, spaces=spaces)
         space = resolve_target(spaces, ns.target)
