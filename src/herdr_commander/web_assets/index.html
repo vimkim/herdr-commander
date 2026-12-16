@@ -143,6 +143,7 @@
   .kv-label {
     color: var(--muted);
     font-size: 12px;
+    white-space: nowrap;
   }
   .kv-val {
     font-weight: 600;
@@ -323,6 +324,9 @@
   .col-ev-out { width: 14%; }
   .col-ev-msg { width: 36%; }
 
+  .list-more {
+    margin-top: 8px;
+  }
   .empty {
     padding: 14px 8px;
     color: var(--muted);
@@ -413,6 +417,7 @@
       </div>
     </div>
     <ul class="list" id="decisions-list"></ul>
+    <div class="list-more" id="decisions-more" hidden></div>
   </section>
 
   <section id="sec-spaces">
@@ -495,6 +500,7 @@
     data: null,
     decStatus: "open",
     decCat: "all",
+    decExpanded: false,
     spaceScope: "live",
     spaceFilter: "all",
     logTab: "audit",
@@ -510,6 +516,7 @@
   const summaryCounts = document.getElementById("summary-counts");
   const summaryConfig = document.getElementById("summary-config");
   const decisionsList = document.getElementById("decisions-list");
+  const decisionsMore = document.getElementById("decisions-more");
   const decisionsCount = document.getElementById("decisions-count");
   const spacesBody = document.getElementById("spaces-body");
   const spacesCount = document.getElementById("spaces-count");
@@ -657,12 +664,17 @@
     });
     decisionsCount.textContent = String(items.length);
     if (!items.length) {
+      decisionsMore.hidden = true;
+      decisionsMore.replaceChildren();
       decisionsList.replaceChildren(
         el("li", { className: "empty", textContent: "조건에 맞는 결정 항목이 없습니다." })
       );
       return;
     }
-    const nodes = items.map((item) => {
+    const DEFAULT_LIMIT = 15;
+    const showAll = state.decExpanded || Boolean(state.query) || items.length <= DEFAULT_LIMIT;
+    const visible = showAll ? items : items.slice(0, DEFAULT_LIMIT);
+    const nodes = visible.map((item) => {
       const catClass = item.category === "blocked" || item.category === "escalation"
         ? "blocked"
         : (item.category === "approval" ? "approval" : "decision");
@@ -695,6 +707,22 @@
       return el("li", { className: "decision-item" }, body);
     });
     decisionsList.replaceChildren(...nodes);
+    if (!state.query && items.length > DEFAULT_LIMIT) {
+      const btn = el("button", {
+        className: "btn",
+        type: "button",
+        textContent: state.decExpanded ? `${DEFAULT_LIMIT}건만 보기` : `나머지 ${items.length - DEFAULT_LIMIT}건 모두 보기`,
+      });
+      btn.addEventListener("click", () => {
+        state.decExpanded = !state.decExpanded;
+        renderDecisions(state.data);
+      });
+      decisionsMore.hidden = false;
+      decisionsMore.replaceChildren(btn);
+    } else {
+      decisionsMore.hidden = true;
+      decisionsMore.replaceChildren();
+    }
   }
 
   function renderSpaces(data) {
