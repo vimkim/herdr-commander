@@ -88,6 +88,19 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                             "description": "Filter sticky decisions included in the snapshot.",
                         },
                         {
+                            "name": "decision_scope",
+                            "in": "query",
+                            "required": False,
+                            "schema": {
+                                "type": "string",
+                                "enum": ["live", "all"],
+                                "default": "live",
+                            },
+                            "description": (
+                                "Include decisions for live Spaces (`live`) or all (`all`)."
+                            ),
+                        },
+                        {
                             "name": "audit_limit",
                             "in": "query",
                             "required": False,
@@ -153,6 +166,7 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                             "required": False,
                             "schema": {"type": "string"},
                         },
+                        _scope_param(),
                         _limit_param(100),
                     ],
                     "responses": {
@@ -298,8 +312,11 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                         "db_exists": {"type": "boolean"},
                         "decisions": {"type": "array", "items": {"type": "object"}},
                         "open_total": {"type": "integer"},
+                        "open_live_total": {"type": "integer"},
+                        "open_offline_total": {"type": "integer"},
                         "resolved_total": {"type": "integer"},
                         "open_by_category": {"type": "object"},
+                        "open_live_by_category": {"type": "object"},
                     },
                 },
                 "SpacesResponse": {

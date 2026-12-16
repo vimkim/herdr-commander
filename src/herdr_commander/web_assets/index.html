@@ -408,6 +408,8 @@
     <div class="sec-head">
       <h2>결정 대기 목록 <span class="sec-count" id="decisions-count">0</span></h2>
       <div class="tabs">
+        <button class="tab" data-dec-scope="live" aria-pressed="true" type="button">활성 Space</button>
+        <button class="tab" data-dec-scope="all" aria-pressed="false" type="button">과거 포함</button>
         <button class="tab" data-dec-status="open" aria-pressed="true" type="button">미해결</button>
         <button class="tab" data-dec-status="resolved" aria-pressed="false" type="button">해결됨</button>
         <button class="tab" data-dec-cat="all" aria-pressed="true" type="button">전체</button>
@@ -498,6 +500,7 @@
   const REFRESH_MS = 15000;
   const state = {
     data: null,
+    decScope: "live",
     decStatus: "open",
     decCat: "all",
     decExpanded: false,
@@ -626,7 +629,11 @@
       d.last_decide_summary ? kv("결정 요약", d.last_decide_summary) : null
     );
 
-    const byCat = s.open_by_category || {};
+    const liveCat = s.open_live_by_category || {};
+    const offlineOpen = s.open_decisions_offline || 0;
+    const decSummaryText =
+      `활성 ${s.open_decisions_live ?? 0} (blocked ${liveCat.blocked ?? 0} · approval ${liveCat.approval ?? 0} · decision ${liveCat.decision ?? 0})` +
+      (offlineOpen > 0 ? ` · 종료됨 ${offlineOpen}` : "");
     summaryCounts.replaceChildren(
       kv("활성 Space", s.live_spaces ?? 0),
       kv("working", s.working_spaces ?? 0),
@@ -634,7 +641,7 @@
       kv("done", s.done_spaces ?? 0),
       kv("일시정지", s.paused_spaces ?? 0, { dot: (s.paused_spaces || 0) > 0 ? "warn" : null }),
       kv("트립 Space", s.tripped_spaces ?? 0, { dot: (s.tripped_spaces || 0) > 0 ? "danger" : null }),
-      kv("미해결 결정", `${s.open_decisions ?? 0} (blocked ${byCat.blocked ?? 0} · approval ${byCat.approval ?? 0} · decision ${byCat.decision ?? 0})`),
+      kv("미해결 결정", decSummaryText),
       kv("추적 PR", `${s.tracked_prs ?? 0} (트립 ${s.tripped_prs ?? 0})`)
     );
 
@@ -681,6 +688,7 @@
       const top = [
         el("code", { textContent: `#${item.id}` }),
         el("span", { className: `tag ${catClass}`, textContent: item.category }),
+        item.live === false ? el("span", { className: "tag", textContent: "종료됨" }) : null,
         item.label ? el("strong", { textContent: item.label }) : null,
         item.workspace_id ? el("code", { className: "muted", textContent: item.workspace_id }) : null,
         item.pr_number ? el("code", { className: "muted", textContent: `PR #${item.pr_number}` }) : null,
@@ -892,6 +900,7 @@
   async function loadStatus() {
     const params = new URLSearchParams({
       scope: state.spaceScope,
+      decision_scope: state.decScope,
       decision_status: state.decStatus,
       audit_limit: "50",
       events_limit: "50",
@@ -912,8 +921,16 @@
   document.addEventListener("click", (event) => {
     const btn = event.target.closest("button.tab");
     if (!btn) return;
-    if (btn.dataset.decStatus) {
+    if (btn.dataset.decScope) {
+      state.decScope = btn.dataset.decScope;
+      state.decExpanded = false;
+      for (const b of document.querySelectorAll("[data-dec-scope]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      loadStatus();
+    } else if (btn.dataset.decStatus) {
       state.decStatus = btn.dataset.decStatus;
+      state.decExpanded = false;
       for (const b of document.querySelectorAll("[data-dec-status]")) {
         b.setAttribute("aria-pressed", String(b === btn));
       }

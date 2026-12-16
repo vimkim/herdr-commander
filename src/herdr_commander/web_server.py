@@ -102,6 +102,7 @@ def make_handler(
                     dec_status = _parse_enum_param(
                         query, "decision_status", "open", ("open", "resolved", "all")
                     )
+                    dec_scope = _parse_enum_param(query, "decision_scope", "live", ("live", "all"))
                     audit_limit = _parse_int_param(query, "audit_limit", 40)
                     events_limit = _parse_int_param(query, "events_limit", 40)
                     payload = load_web_status(
@@ -109,6 +110,7 @@ def make_handler(
                         lock_path,
                         spaces_scope=scope,
                         decision_status=dec_status,
+                        decision_scope=dec_scope,
                         audit_limit=audit_limit,
                         events_limit=events_limit,
                     )
@@ -121,6 +123,7 @@ def make_handler(
                         "all",
                         ("all", "blocked", "approval", "decision", "escalation"),
                     )
+                    scope = _parse_enum_param(query, "scope", "live", ("live", "all"))
                     workspace = query.get("workspace") or None
                     limit = _parse_int_param(query, "limit", 100)
                     self._send_json(
@@ -129,6 +132,7 @@ def make_handler(
                             status=status,
                             category=category,
                             workspace_id=workspace,
+                            scope=scope,
                             limit=limit,
                         )
                     )

@@ -27,7 +27,7 @@ s = d.get("summary", {})
 print(
     f"  {url}  mode={d.get('effective_mode')} "
     f"daemon_running={d.get('daemon_running')} "
-    f"open_decisions={s.get('open_decisions', 0)} "
+    f"open_decisions_live={s.get('open_decisions_live', 0)}/{s.get('open_decisions', 0)} "
     f"live_spaces={s.get('live_spaces', 0)}"
 )
 PY

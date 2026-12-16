@@ -104,6 +104,13 @@ def _seed_store(db_path: Path) -> None:
         pr_number="200",
         now=1022.0,
     )
+    store.add_decision(
+        summary="Offline decision item",
+        category="decision",
+        workspace_id="w99",
+        label="old-closed-space",
+        now=1023.0,
+    )
     store.record_audit_entry(
         {
             "workspace_id": "w20",
@@ -150,11 +157,19 @@ class WebSnapshotTests(unittest.TestCase):
             self.assertEqual(snap["effective_mode"], "configured_daemon_stopped")
             self.assertEqual(snap["summary"]["live_spaces"], 2)
             self.assertEqual(snap["summary"]["paused_spaces"], 1)
-            self.assertEqual(snap["summary"]["open_decisions"], 4)
+            self.assertEqual(snap["summary"]["open_decisions"], 5)
+            self.assertEqual(snap["summary"]["open_decisions_live"], 4)
+            self.assertEqual(snap["summary"]["open_decisions_offline"], 1)
             self.assertEqual(
                 [d["category"] for d in snap["decisions"]],
                 ["blocked", "blocked", "approval", "decision"],
             )
+            self.assertTrue(all(d["live"] for d in snap["decisions"]))
+            snap_all = load_web_status(db_path, lock_path, env={}, decision_scope="all")
+            self.assertEqual(len(snap_all["decisions"]), 5)
+            offline_items = [d for d in snap_all["decisions"] if d["workspace_id"] == "w99"]
+            self.assertEqual(len(offline_items), 1)
+            self.assertFalse(offline_items[0]["live"])
             self.assertEqual(snap["recent_audit"][0]["action"], "escalate_human")
             self.assertEqual(snap["recent_events"][0]["event_type"], "attention_changed")
 
@@ -246,8 +261,15 @@ class WebServerTests(unittest.TestCase):
                 self.assertIn(ARCHIFY_THEME_LIGHT, arch_html)
                 self.assertNotIn(ARCHIFY_THEME_DEFAULT, arch_html)
 
+                with urllib.request.urlopen(base + "/api/decisions?scope=live") as resp:
+                    dec_live = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(dec_live["decisions"]), 4)
+                with urllib.request.urlopen(base + "/api/decisions?scope=all") as resp:
+                    dec_all = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(dec_all["decisions"]), 5)
+
                 with self.assertRaises(urllib.error.HTTPError) as ctx_400:
-                    urllib.request.urlopen(base + "/api/status?scope=invalid")
+                    urllib.request.urlopen(base + "/api/status?decision_scope=invalid")
                 self.assertEqual(ctx_400.exception.code, 400)
                 ctx_400.exception.close()
 
