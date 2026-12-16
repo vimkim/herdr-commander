@@ -2715,6 +2715,7 @@ def _dispatch(
             kickoff=bool(ns.kickoff),
             client=client,
             send_keys=agent_send_keys,
+            read_pane=getattr(client, "read_pane", None),
         )
         if ns.auto_action is not None and not ns.dry_run:
             assert auto_store is not None
@@ -4374,6 +4375,7 @@ def _dispatch_tab(
             disallow_primary_tab=external_workspace,
             client=client,
             send_keys=agent_send_keys,
+            read_pane=getattr(client, "read_pane", None),
         )
         return format_send(result, mode)
 
@@ -4574,6 +4576,7 @@ def _dispatch_pane(
             prompt_fn=agent_prompt,
             client=client,
             send_keys=agent_send_keys,
+            read_pane=getattr(client, "read_pane", None),
         )
         return format_send(result, mode)
 

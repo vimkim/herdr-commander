@@ -76,6 +76,8 @@ from .snapshot import (
     extract_agent_transcript_tail,
     find_matching_spaces,
     has_active_work,
+    has_non_empty_prompt_buffer,
+    is_agy_prompt_ready,
     is_commander_record_live,
     is_primary_exact_match,
     parse_snapshot,
@@ -936,6 +938,47 @@ def _dismiss_startup_overlay_if_present(
     return dismissed
 
 
+def _check_launched_agent_ready(
+    *,
+    pane: PaneInfo,
+    read_pane: ReadPaneFn | None,
+    send_keys: SendKeysFn | None,
+    sleep_fn: Callable[[float], None],
+    agy_ready_streak: int,
+) -> tuple[bool, int]:
+    """Return (is_ready, next_agy_ready_streak) for a newly launched agent pane."""
+    if not (pane.interactive_ready or pane.raw_status in {"idle", "done"}):
+        return False, 0
+    if pane.agent_kind != "agy" or read_pane is None:
+        return True, agy_ready_streak
+    if pane.interactive_ready:
+        _dismiss_startup_overlay_if_present(
+            pane_id=pane.pane_id,
+            agent_kind=pane.agent_kind,
+            read_pane=read_pane,
+            send_keys=send_keys,
+            sleep_fn=sleep_fn,
+        )
+        return True, agy_ready_streak
+    try:
+        vis = str(
+            read_pane(pane.pane_id, has_agent=True, source="visible", lines=25).get("text") or ""
+        )
+    except CliError:
+        return False, 0
+    if detect_startup_overlay(vis):
+        if send_keys is not None:
+            try:
+                send_keys(pane.pane_id, ("esc",))
+            except CliError:
+                pass
+        return False, 0
+    if is_agy_prompt_ready(vis):
+        next_streak = agy_ready_streak + 1
+        return next_streak >= 2, next_streak
+    return False, 0
+
+
 def _wait_for_launched_agent(
     *,
     client: SnapshotClient,
@@ -951,6 +994,7 @@ def _wait_for_launched_agent(
     deadline = time.monotonic() + timeout
     expected_label = " or ".join(expected_agents)
     last_space: SpaceSnapshot | None = None
+    agy_ready_streak = 0
     while True:
         spaces = parse_snapshot(client.snapshot(), self_workspace_id=self_workspace_id)
         space = next((s for s in spaces if s.workspace_id == workspace_id), None)
@@ -968,15 +1012,37 @@ def _wait_for_launched_agent(
                         f"Inspect it with `hcmd peek {workspace_id}`.",
                         details={"workspace_id": workspace_id, "pane_id": pane.pane_id},
                     )
-                if pane.interactive_ready or pane.raw_status in {"idle", "done"}:
-                    _dismiss_startup_overlay_if_present(
-                        pane_id=pane.pane_id,
-                        agent_kind=pane.agent_kind,
-                        read_pane=read_pane,
-                        send_keys=send_keys,
-                        sleep_fn=sleep_fn,
-                    )
+                pane_info = PaneInfo(
+                    pane_id=pane.pane_id,
+                    tab_id=space.primary_tab_id or "",
+                    workspace_id=workspace_id,
+                    index=0,
+                    is_primary=True,
+                    is_self=space.is_self,
+                    cwd=pane.cwd,
+                    foreground_cwd=pane.foreground_cwd,
+                    cwd_exists=pane.cwd_exists,
+                    agent_kind=pane.agent_kind,
+                    agent_name=pane.agent_name,
+                    raw_status=pane.raw_status,
+                    effective_status=pane.effective_status,
+                    interactive_ready=pane.interactive_ready,
+                    session_id=pane.session_id,
+                    revision=pane.revision,
+                )
+                ready, agy_ready_streak = _check_launched_agent_ready(
+                    pane=pane_info,
+                    read_pane=read_pane,
+                    send_keys=send_keys,
+                    sleep_fn=sleep_fn,
+                    agy_ready_streak=agy_ready_streak,
+                )
+                if ready:
                     return space
+            else:
+                agy_ready_streak = 0
+        else:
+            agy_ready_streak = 0
         if time.monotonic() >= deadline:
             raise CliError(
                 "AGENT_READY_TIMEOUT",
@@ -1135,16 +1201,30 @@ def _verify_send_submission(
     submit_window: float,
     poll_interval: float,
     sleep_fn: Callable[[float], None],
+    read_pane: ReadPaneFn | None = None,
 ) -> None:
     """Confirm a no-wait paste-prone prompt left the input box of an idle agent pane."""
     if (
         client is None
         or send_keys is None
-        or pane.agent_kind in {None, "agy"}
+        or pane.agent_kind is None
         or pane.raw_status not in {"idle", "done"}
         or not prompt_needs_submit_check(prompt)
     ):
         return
+    if pane.agent_kind == "agy":
+        if read_pane is None or pane.raw_status != "idle":
+            return
+        try:
+            vis = str(
+                read_pane(pane.pane_id, has_agent=True, source="visible", lines=25).get("text")
+                or ""
+            )
+        except CliError:
+            return
+        has_draft, _ = has_non_empty_prompt_buffer(vis, "agy")
+        if not has_draft:
+            return
     after, accepted = _confirm_prompt_submitted(
         client=client,
         workspace_id=workspace_id,
@@ -1183,6 +1263,7 @@ def execute_send(
     kickoff: bool = False,
     client: SnapshotClient | None = None,
     send_keys: SendKeysFn | None = None,
+    read_pane: ReadPaneFn | None = None,
     submit_window: float = _SUBMIT_WINDOW_CAP,
     poll_interval: float = 0.4,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1223,6 +1304,7 @@ def execute_send(
             submit_window=submit_window,
             poll_interval=poll_interval,
             sleep_fn=sleep_fn,
+            read_pane=read_pane,
         )
     settled = result.get("agent_status") or result.get("status")
     return SendResult(
@@ -1824,6 +1906,7 @@ def _wait_for_pane_agent(
 ) -> PaneInfo:
     deadline = time.monotonic() + timeout
     expected_label = " or ".join(expected_agents)
+    agy_ready_streak = 0
     while True:
         pane = _find_pane_in_workspace(client.snapshot(), workspace_id, pane_id)
         if pane is not None and pane.agent_kind in expected_agents:
@@ -1837,15 +1920,17 @@ def _wait_for_pane_agent(
                     ),
                     details={"workspace_id": workspace_id, "pane_id": pane.pane_id},
                 )
-            if pane.interactive_ready or pane.raw_status in {"idle", "done"}:
-                _dismiss_startup_overlay_if_present(
-                    pane_id=pane.pane_id,
-                    agent_kind=pane.agent_kind,
-                    read_pane=read_pane,
-                    send_keys=send_keys,
-                    sleep_fn=sleep_fn,
-                )
+            ready, agy_ready_streak = _check_launched_agent_ready(
+                pane=pane,
+                read_pane=read_pane,
+                send_keys=send_keys,
+                sleep_fn=sleep_fn,
+                agy_ready_streak=agy_ready_streak,
+            )
+            if ready:
                 return pane
+        else:
+            agy_ready_streak = 0
         if time.monotonic() >= deadline:
             raise CliError(
                 "AGENT_READY_TIMEOUT",
@@ -2045,7 +2130,8 @@ def _send_kickoff_prompt_verified(
                             )
                         except CliError:
                             vis = ""
-                        if not detect_startup_overlay(vis):
+                        has_draft, _ = has_non_empty_prompt_buffer(vis, "agy")
+                        if not detect_startup_overlay(vis) and not has_draft:
                             return pane, True
                     else:
                         return pane, True
@@ -2092,6 +2178,37 @@ def _send_kickoff_prompt_verified(
     pane_after, accepted = poll_accepted(initial_revision)
     if accepted:
         return pane_after
+
+    if agent_kind == "agy" and read_pane is not None and send_keys is not None:
+        try:
+            vis_after = str(
+                read_pane(pane_id, has_agent=True, source="visible", lines=25).get("text") or ""
+            )
+        except CliError:
+            vis_after = ""
+        has_draft_after, _ = has_non_empty_prompt_buffer(vis_after, "agy")
+        if not detect_startup_overlay(vis_after) and has_draft_after:
+            # Prompt text already sits in the `>` input box; nudge Enter rather than pasting twice.
+            nudged_pane, nudged_ok = _confirm_prompt_submitted(
+                client=client,
+                workspace_id=workspace_id,
+                pane_id=pane_id,
+                pre_status="idle",
+                send_keys=send_keys,
+                window=min(verify_timeout, _SUBMIT_WINDOW_CAP),
+                poll_interval=poll_interval,
+                sleep_fn=sleep_fn,
+                self_tab_id=self_tab_id,
+                self_pane_id=self_pane_id,
+            )
+            if nudged_ok or nudged_pane is None or nudged_pane.raw_status != "idle":
+                return nudged_pane
+            raise _prompt_not_submitted_error(
+                workspace_id=workspace_id,
+                pane_id=pane_id,
+                agent_kind=agent_kind,
+                detail="pane remained idle with unsubmitted text after Enter retries",
+            )
 
     # Prompt may have been swallowed by a late startup overlay on `ay`; dismiss and retry once.
     if agent_kind == "agy":
@@ -2140,6 +2257,7 @@ def _send_to_pane(
     peek_fix: str,
     client: SnapshotClient | None = None,
     send_keys: SendKeysFn | None = None,
+    read_pane: ReadPaneFn | None = None,
     submit_window: float = _SUBMIT_WINDOW_CAP,
     poll_interval: float = 0.4,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -2199,6 +2317,7 @@ def _send_to_pane(
             submit_window=submit_window,
             poll_interval=poll_interval,
             sleep_fn=sleep_fn,
+            read_pane=read_pane,
         )
     settled = result.get("agent_status") or result.get("status")
     return SendResult(
@@ -2474,6 +2593,7 @@ def execute_tab_send(
     disallow_primary_tab: bool = False,
     client: SnapshotClient | None = None,
     send_keys: SendKeysFn | None = None,
+    read_pane: ReadPaneFn | None = None,
     submit_window: float = _SUBMIT_WINDOW_CAP,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SendResult:
@@ -2507,6 +2627,7 @@ def execute_tab_send(
         peek_fix=f"Inspect tab {tab.tab_id} with `hcmd tab peek {tab.tab_id}` first.",
         client=client,
         send_keys=send_keys,
+        read_pane=read_pane,
         submit_window=submit_window,
         sleep_fn=sleep_fn,
     )
@@ -2907,6 +3028,7 @@ def execute_pane_send(
     prompt_fn: PromptAgentFn,
     client: SnapshotClient | None = None,
     send_keys: SendKeysFn | None = None,
+    read_pane: ReadPaneFn | None = None,
     submit_window: float = _SUBMIT_WINDOW_CAP,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> SendResult:
@@ -2934,6 +3056,7 @@ def execute_pane_send(
         peek_fix=f"Inspect pane {pane.pane_id} with `hcmd pane peek {pane.pane_id}` first.",
         client=client,
         send_keys=send_keys,
+        read_pane=read_pane,
         submit_window=submit_window,
         sleep_fn=sleep_fn,
     )

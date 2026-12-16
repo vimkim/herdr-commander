@@ -527,6 +527,19 @@ def verify_agent_busy(
     return verify_agy_busy(verify_claude_busy(spaces, read_detection), read_detection)
 
 
+def is_agy_prompt_ready(text: str) -> bool:
+    """Return True when visible terminal output shows `agy`'s interactive prompt UI."""
+    cleaned = strip_ansi(text)
+    if not cleaned.strip():
+        return False
+    if classify_agy_detection(cleaned) == "agy_busy":
+        return False
+    if classify_agy_detection(cleaned) == "eligible":
+        return True
+    non_empty = [line for line in cleaned.splitlines() if line.strip()][-10:]
+    return any(_AGY_PROMPT.match(line) or "? for shortcuts" in line.lower() for line in non_empty)
+
+
 def has_non_empty_prompt_buffer(
     text: str,
     agent_kind: str | None = None,

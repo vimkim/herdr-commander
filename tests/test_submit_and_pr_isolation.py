@@ -10,9 +10,11 @@ from test_orchestrate import load_fixture
 
 from herdr_commander.models import CliError
 from herdr_commander.orchestrate import (
+    execute_ensure,
     execute_send,
     execute_tab_send,
     execute_tab_spawn,
+    plan_ensure,
     plan_tab_spawn,
     prompt_needs_submit_check,
 )
@@ -242,3 +244,305 @@ class MultilinePromptSubmitTests(unittest.TestCase):
         )
         self.assertEqual(client.prompts, [MULTILINE])
         self.assertEqual(client.keys, [("w1:p5", ("enter",))])
+
+
+class AgyReadinessAndPromptDeliveryTests(unittest.TestCase):
+    """#89: Do not inject kickoff prompts into booting `agy` panes before TUI readiness."""
+
+    _READY_SCREEN = "\n".join(
+        [
+            "────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────",
+            "Orchestrator (Neon) │ ~/repo │ ? for shortcuts",
+        ]
+    )
+
+    def test_tab_spawn_ay_waits_for_two_ready_reads_and_dismisses_overlay(self) -> None:
+        base = load_fixture()
+        idle = _with_worker_pane(base, "idle", agent="agy")
+        for entry in idle["agents"]:
+            if entry.get("pane_id") == "w1:p5":
+                entry["interactive_ready"] = False
+        working = copy.deepcopy(idle)
+        for entry in (*working["panes"], *working["agents"]):
+            if entry.get("pane_id") == "w1:p5":
+                entry["agent_status"] = "working"
+                entry["revision"] = 11
+
+        screens = [
+            "~/repo> ay",
+            "⠋ Starting Antigravity CLI...",
+            "Introducing Gemini 4 Neon\nesc to dismiss",
+            self._READY_SCREEN,
+            self._READY_SCREEN,
+        ]
+        reads: list[str] = []
+        prompts: list[str] = []
+        keys: list[tuple[str, tuple[str, ...]]] = []
+
+        class BootingAgyClient:
+            def snapshot(self) -> dict:
+                return working if prompts else idle
+
+        def fake_read_pane(pane_id: str, **_kw) -> dict:
+            text = screens[min(len(reads), len(screens) - 1)]
+            reads.append(text)
+            return {"pane_id": pane_id, "text": text}
+
+        def fake_send_keys(pane_id: str, k: Sequence[str]) -> dict:
+            keys.append((pane_id, tuple(k)))
+            return {}
+
+        def fake_prompt(_pane_id: str, prompt: str, **_kw) -> dict:
+            self.assertGreaterEqual(len(reads), len(screens))
+            prompts.append(prompt)
+            return {}
+
+        caller = resolve_caller_context(base, CALLER_ENV)
+        tabs = parse_workspace_tabs(base, "w1", self_tab_id="w1:t1", self_pane_id="w1:p1")
+        plan = plan_tab_spawn(
+            caller=caller,
+            tabs=tabs,
+            label="container-limits",
+            cwd="/tmp/repo",
+            launcher_name="ay",
+            prompt=MULTILINE,
+            dir_exists=lambda _p: True,
+        )
+        res = execute_tab_spawn(
+            plan,
+            client=BootingAgyClient(),
+            create_tab=lambda wid, **_kw: {
+                "workspace_id": wid,
+                "tab_id": "w1:t5",
+                "pane_id": "w1:p5",
+            },
+            run_pane=lambda _pid, _cmd: None,
+            start_agent=lambda *_a, **_kw: {},
+            prompt_fn=fake_prompt,
+            env={},
+            read_pane=fake_read_pane,
+            send_keys=fake_send_keys,
+            ready_timeout=1.0,
+            verify_timeout=0.05,
+            poll_interval=0.01,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res.prompt_sent)
+        self.assertEqual(res.agent_status, "working")
+        self.assertEqual(prompts, [MULTILINE])
+        self.assertEqual(keys, [("w1:p5", ("esc",))])
+
+    def test_ensure_ay_waits_for_visible_prompt_readiness(self) -> None:
+        base = load_fixture()
+        shell_created = copy.deepcopy(base)
+        shell_created["workspaces"].append(
+            {
+                "active_tab_id": "w9:t1",
+                "agent_status": "unknown",
+                "focused": False,
+                "label": "repo-ay",
+                "number": 9,
+                "pane_count": 1,
+                "tab_count": 1,
+                "workspace_id": "w9",
+            }
+        )
+        shell_created["tabs"].append(
+            {
+                "agent_status": "unknown",
+                "focused": False,
+                "label": "1 [t1]",
+                "number": 1,
+                "pane_count": 1,
+                "tab_id": "w9:t1",
+                "workspace_id": "w9",
+            }
+        )
+        shell_created["panes"].append(
+            {
+                "agent": None,
+                "agent_status": "unknown",
+                "cwd": "/tmp/repo-ay",
+                "foreground_cwd": "/tmp/repo-ay",
+                "focused": False,
+                "pane_id": "w9:p1",
+                "revision": 1,
+                "tab_id": "w9:t1",
+                "workspace_id": "w9",
+            }
+        )
+
+        after_launch = copy.deepcopy(shell_created)
+        after_launch["workspaces"][-1]["agent_status"] = "idle"
+        after_launch["tabs"][-1]["agent_status"] = "idle"
+        after_launch["panes"][-1]["agent"] = "agy"
+        after_launch["panes"][-1]["agent_status"] = "idle"
+        after_launch["agents"].append(
+            {
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": "/tmp/repo-ay",
+                "interactive_ready": False,
+                "name": "repo-ay",
+                "pane_id": "w9:p1",
+                "revision": 1,
+                "tab_id": "w9:t1",
+                "workspace_id": "w9",
+            }
+        )
+
+        screens = ["~/repo-ay> ay", self._READY_SCREEN, self._READY_SCREEN]
+        reads: list[str] = []
+
+        class EnsureClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def snapshot(self) -> dict:
+                self.calls += 1
+                return shell_created if self.calls == 1 else after_launch
+
+        spaces = parse_snapshot(base, self_workspace_id="w4", path_exists=lambda _p: True)
+        plan = plan_ensure(
+            spaces,
+            label="repo-ay",
+            cwd="/tmp/repo-ay",
+            launcher_name="ay",
+            dir_exists=lambda _p: True,
+        )
+        res = execute_ensure(
+            plan,
+            client=EnsureClient(),
+            create_cwd=lambda label, cwd: {"workspace_id": "w9", "label": label, "cwd": cwd},
+            run_pane=lambda _pid, _cmd: None,
+            start_agent=lambda *_a, **_kw: {},
+            env={},
+            read_pane=lambda pid, **_kw: (
+                reads.append(screens[min(len(reads), len(screens) - 1)])
+                or {"pane_id": pid, "text": reads[-1]}
+            ),
+            send_keys=lambda _pid, _k: {},
+            self_workspace_id="w4",
+            ready_timeout=1.0,
+            poll_interval=0.01,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res.agent_kind, "agy")
+        self.assertEqual(len(reads), 3)
+
+    def test_tab_spawn_ay_nudges_enter_instead_of_repasting_draft_in_prompt_box(self) -> None:
+        base = load_fixture()
+        idle = _with_worker_pane(base, "idle", agent="agy")
+        pasted_idle = copy.deepcopy(idle)
+        for entry in (*pasted_idle["panes"], *pasted_idle["agents"]):
+            if entry.get("pane_id") == "w1:p5":
+                entry["revision"] = 11
+        working = copy.deepcopy(pasted_idle)
+        for entry in (*working["panes"], *working["agents"]):
+            if entry.get("pane_id") == "w1:p5":
+                entry["agent_status"] = "working"
+                entry["revision"] = 12
+
+        prompts: list[str] = []
+        keys: list[tuple[str, tuple[str, ...]]] = []
+
+        class DraftStuckClient:
+            def snapshot(self) -> dict:
+                if not prompts:
+                    return idle
+                if keys:
+                    return working
+                return pasted_idle
+
+        def fake_read_pane(pane_id: str, **_kw) -> dict:
+            if prompts and not keys:
+                return {
+                    "pane_id": pane_id,
+                    "text": (
+                        "────────────────────────────────────────\n"
+                        "> Objective: review the diff.\n"
+                        "────────────────────────────────────────\n"
+                    ),
+                }
+            return {"pane_id": pane_id, "text": self._READY_SCREEN}
+
+        caller = resolve_caller_context(base, CALLER_ENV)
+        tabs = parse_workspace_tabs(base, "w1", self_tab_id="w1:t1", self_pane_id="w1:p1")
+        plan = plan_tab_spawn(
+            caller=caller,
+            tabs=tabs,
+            label="review",
+            cwd="/tmp/repo",
+            launcher_name="ay",
+            prompt=MULTILINE,
+            dir_exists=lambda _p: True,
+        )
+        res = execute_tab_spawn(
+            plan,
+            client=DraftStuckClient(),
+            create_tab=lambda wid, **_kw: {
+                "workspace_id": wid,
+                "tab_id": "w1:t5",
+                "pane_id": "w1:p5",
+            },
+            run_pane=lambda _pid, _cmd: None,
+            start_agent=lambda *_a, **_kw: {},
+            prompt_fn=lambda _pid, p, **_kw: prompts.append(p) or {},
+            env={},
+            read_pane=fake_read_pane,
+            send_keys=lambda pid, k: keys.append((pid, tuple(k))) or {},
+            ready_timeout=1.0,
+            verify_timeout=0.03,
+            poll_interval=0.01,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(res.prompt_sent)
+        self.assertEqual(res.agent_status, "working")
+        self.assertEqual(prompts, [MULTILINE])
+        self.assertEqual(keys, [("w1:p5", ("enter",))])
+
+    def test_execute_send_agy_nudges_enter_when_draft_remains_in_prompt_box(self) -> None:
+        raw = load_fixture()
+        for entry in (*raw["panes"], *raw["agents"]):
+            if entry.get("pane_id") == "w3:p1":
+                entry["agent_status"] = "idle"
+        working = copy.deepcopy(raw)
+        for entry in (*working["panes"], *working["agents"]):
+            if entry.get("pane_id") == "w3:p1":
+                entry["agent_status"] = "working"
+
+        prompts: list[str] = []
+        keys: list[tuple[str, tuple[str, ...]]] = []
+
+        class AgySendClient:
+            def snapshot(self) -> dict:
+                return working if keys else raw
+
+        space = next(
+            s
+            for s in parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
+            if s.workspace_id == "w3"
+        )
+        res = execute_send(
+            space,
+            prompt=MULTILINE,
+            wait=False,
+            timeout=30.0,
+            force=False,
+            dry_run=False,
+            prompt_fn=lambda _pid, p, **_kw: prompts.append(p) or {},
+            client=AgySendClient(),
+            send_keys=lambda pid, k: keys.append((pid, tuple(k))) or {},
+            read_pane=lambda pid, **_kw: {
+                "pane_id": pid,
+                "text": "───\n> Objective: review the diff.\n───\n",
+            },
+            submit_window=0.03,
+            poll_interval=0.01,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res.dry_run)
+        self.assertEqual(prompts, [MULTILINE])
+        self.assertEqual(keys, [("w3:p1", ("enter",))])

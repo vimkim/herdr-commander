@@ -12,6 +12,7 @@ from herdr_commander.snapshot import (
     filter_spaces,
     find_matching_spaces,
     has_active_work,
+    is_agy_prompt_ready,
     parse_self_context_statusline,
     parse_snapshot,
     parse_token_threshold,
@@ -538,6 +539,26 @@ class SnapshotTests(unittest.TestCase):
         )
         self.assertTrue(promoted[0].sub_tabs.any_working)
         self.assertEqual(promoted[0].sub_tabs.status_counts["working"], 1)
+
+    def test_is_agy_prompt_ready_rejects_booting_and_accepts_prompt_ui(self) -> None:
+        self.assertFalse(is_agy_prompt_ready(""))
+        self.assertFalse(is_agy_prompt_ready("   \n\n"))
+        self.assertFalse(is_agy_prompt_ready("~/gh/cubrid-dev2-server> ay"))
+        self.assertFalse(is_agy_prompt_ready("vimkim@dev2:~/repo$ ay"))
+        self.assertFalse(is_agy_prompt_ready("⠋ Loading workspace...\nesc to cancel"))
+        self.assertFalse(is_agy_prompt_ready("Introducing Gemini 4 Neon\nesc to dismiss"))
+
+        box_ready = "\n".join(
+            [
+                "────────────────────────────────────────",
+                ">",
+                "────────────────────────────────────────",
+                "Orchestrator (Neon) │ ~/repo │ ? for shortcuts",
+            ]
+        )
+        self.assertTrue(is_agy_prompt_ready(box_ready))
+        self.assertTrue(is_agy_prompt_ready("? for shortcuts"))
+        self.assertTrue(is_agy_prompt_ready("  > "))
 
 
 if __name__ == "__main__":
