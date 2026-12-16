@@ -168,6 +168,9 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, `check_brief.py`, 
 | [`src/herdr_commander/check_brief.py`](./src/herdr_commander/check_brief.py) | Pure `hcmd check` logic: zero-token pre-filter, deep-peek plan, 1-shot LLM prompt/schema, and brief assembly |
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | Output mode detection and `human`, `plain`, and `json` renderers |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` and `hcmd-auto` CLI entry points |
+| [`src/herdr_commander/web_snapshot.py`](./src/herdr_commander/web_snapshot.py) | Read-only SQLite WAL (`mode=ro`) and config loader for the `hcmd auto` status site |
+| [`src/herdr_commander/web_openapi.py`](./src/herdr_commander/web_openapi.py) | OpenAPI 3.1.0 schema builder for `/openapi.json` |
+| [`src/herdr_commander/web_server.py`](./src/herdr_commander/web_server.py) | Read-only HTTP status server (`hcmd-web`, port `8776`) serving UI, JSON APIs, `/architecture`, and `/api-docs` |
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Explanation-only guide for Commander skills |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | Async workspace bootstrap, pre-launch dedup, and `--handoff` resume skill |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | On-demand check-in that shows the `hcmd check` brief and dispatches user decisions |
@@ -177,12 +180,33 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, `check_brief.py`, 
 | [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | Read-only status brief for `hcmd-auto` daemon, configured launcher, ticks, and open decisions |
 | [`skills/hcmd-auto-serve/SKILL.md`](./skills/hcmd-auto-serve/SKILL.md) | Foreground auto-monitoring companion (`hcmd auto serve`) keeping daemon ON, with 20% `hcmd rotate` |
 
+## Status website (`hcmd-web`)
+
+`hcmd-web` serves a read-only browser view of `~/.local/state/herdr-commander/auto.db` and `~/.config/herdr-commander/config.toml` on port `8776` (`http://192.168.4.2:8776/` on dev2). It shows daemon health, open and resolved sticky decisions, live and historical Space circuit breakers, PR sync counters, recent audit logs, and activity events.
+
+- Architecture explainer: `/architecture` (built from [`docs/architecture.archify.md`](./docs/architecture.archify.md))
+- API documentation: `/api-docs` (Scalar UI) and `/openapi.json` (OpenAPI 3.1.0)
+- JSON endpoints: `/healthz`, `/api/status`, `/api/decisions`, `/api/spaces`, `/api/audit`, `/api/events`
+
+Run on a new host:
+
+```bash
+just install
+just setup
+just doctor
+just up
+just status
+```
+
+`just sync` (aliased as `just install`) reinstalls the CLI tools and skills from `main` and restarts active `herdr-commander-web.service` and `herdr-commander-auto.service` units without starting stopped ones. `just serve` binds `0.0.0.0:8776` in the foreground, and `just serve-dev2` binds `192.168.4.2:8776`.
+
 ## Development
 
 ```bash
 just check
 just sync
+just docs
 just readme-diagrams
 ```
 
-`just check` runs `ruff check .`, `ruff format --check .`, `unittest discover -s tests -v`, and `uv build`. `just sync` reinstalls the package tools via `uv tool install --reinstall .` and links all skills under `skills/*` into `~/.agents/skills`, Claude, Codex, and Antigravity. `just readme-diagrams` regenerates the light and dark Archify SVGs via [`scripts/render-readme-diagrams.sh`](./scripts/render-readme-diagrams.sh).
+`just check` runs `ruff check .`, `ruff format --check .`, `unittest discover -s tests -v`, and `uv build`. `just sync` runs [`scripts/sync.sh`](./scripts/sync.sh) to reinstall tools, link all skills under `skills/*`, and restart running services. `just docs` rebuilds `docs/architecture.html`, and `just readme-diagrams` regenerates the light and dark Archify SVGs via [`scripts/render-readme-diagrams.sh`](./scripts/render-readme-diagrams.sh).

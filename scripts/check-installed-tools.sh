@@ -3,6 +3,6 @@
 # Usage: scripts/check-installed-tools.sh
 set -euo pipefail
 
-for tool in herdr-commander hcmd hcmd-auto hss; do
+for tool in herdr-commander hcmd hcmd-auto hcmd-web hss; do
     "$tool" --help >/dev/null
 done

@@ -10,6 +10,7 @@ dependencies = []
 herdr-commander = "herdr_commander.cli:main"
 hcmd = "herdr_commander.cli:main"
 hcmd-auto = "herdr_commander.cli:main_auto"
+hcmd-web = "herdr_commander.web_server:main"
 hss = "herdr_commander.cli:main"
 
 [dependency-groups]

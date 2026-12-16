@@ -1,0 +1,945 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hcmd auto 상태</title>
+<meta name="description" content="hcmd auto 감시 데몬 상태, 미해결 결정, Space별 서킷 브레이커, 최근 감사 로그">
+<link rel="icon" href="data:,">
+<script>
+  // Light is the default regardless of OS preference. Only explicit dark opt-in applies before paint.
+  try {
+    if (localStorage.getItem("hcmd-auto-web-theme") === "dark") {
+      document.documentElement.dataset.theme = "dark";
+    }
+  } catch (e) {}
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #fbfbf9;
+    --surface: #ffffff;
+    --tint: #f4f4f0;
+    --ink: #1b1e22;
+    --body: #334155;
+    --muted: #646b73;
+    --line: #e2e4df;
+    --ink-line: #1b1e22;
+    --accent: #0f766e;
+    --accent-soft: #f0fdfa;
+    --ok: #2c8a4b;
+    --warn: #b45309;
+    --danger: #b91c1c;
+    --idle: #8a9199;
+    --hover: #f3f4f1;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  :root[data-theme=dark] {
+    color-scheme: dark;
+    --bg: #15171a;
+    --surface: #1b1e22;
+    --tint: #202429;
+    --ink: #e6e6e3;
+    --body: #cbd5e1;
+    --muted: #9aa1a8;
+    --line: #2a2d31;
+    --ink-line: #64748b;
+    --accent: #2dd4bf;
+    --accent-soft: #132825;
+    --ok: #4fbf72;
+    --warn: #f59e0b;
+    --danger: #f87171;
+    --idle: #6b7280;
+    --hover: #1d2126;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "Noto Sans KR", sans-serif;
+  }
+  main {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 40px 16px 56px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px 20px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--ink-line);
+  }
+  h1 {
+    margin: 0;
+    font-size: 26px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .lede {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  input[type=search] {
+    width: 220px;
+    max-width: 100%;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-size: 13px;
+  }
+  input[type=search]:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: transparent;
+  }
+  button.btn {
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--muted);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  button.btn:hover { color: var(--ink); border-color: var(--muted); }
+  button.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  .summary-strip {
+    margin-top: 18px;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+  }
+  .summary-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 24px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+    align-items: baseline;
+  }
+  .summary-row:last-child { border-bottom: 0; }
+  .kv {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 13px;
+  }
+  .kv-label {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .kv-val {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .kv-val.mono, code {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .state-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--idle);
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+  .state-dot.ok { background: var(--ok); }
+  .state-dot.warn { background: var(--warn); }
+  .state-dot.danger { background: var(--danger); }
+
+  section { margin-top: 30px; }
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--ink-line);
+  }
+  h2 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--ink);
+  }
+  .sec-count {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    margin-left: 6px;
+  }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  button.tab {
+    padding: 3px 9px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button.tab:hover { color: var(--ink); }
+  button.tab[aria-pressed=true] {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .decision-item {
+    padding: 10px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .decision-item:hover { background: var(--hover); }
+  .decision-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 10px;
+    font-size: 13px;
+  }
+  .tag {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--body);
+    background: var(--tint);
+  }
+  .tag.blocked, .tag.danger { border-color: var(--danger); color: var(--danger); background: transparent; }
+  .tag.approval, .tag.warn { border-color: var(--warn); color: var(--warn); background: transparent; }
+  .tag.decision, .tag.accent { border-color: var(--accent); color: var(--accent); background: transparent; }
+  .tag.ok { border-color: var(--ok); color: var(--ok); background: transparent; }
+  .decision-summary {
+    margin: 4px 0 0;
+    color: var(--ink);
+    word-break: break-word;
+  }
+  .decision-rec {
+    margin: 3px 0 0;
+    color: var(--body);
+    font-size: 13px;
+    word-break: break-word;
+  }
+  .decision-detail {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .decision-detail summary {
+    cursor: pointer;
+    color: var(--accent);
+  }
+  .decision-detail pre {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    background: var(--tint);
+    color: var(--body);
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .muted { color: var(--muted); }
+  .time {
+    margin-left: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  table.hairline {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    table-layout: fixed;
+  }
+  table.hairline th {
+    text-align: left;
+    padding: 8px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--tint);
+    border-bottom: 1px solid var(--line);
+  }
+  table.hairline td {
+    padding: 8px 8px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+    word-break: break-word;
+    color: var(--body);
+  }
+  table.hairline tr:hover td { background: var(--hover); }
+  .col-space { width: 22%; }
+  .col-state { width: 16%; }
+  .col-auto { width: 18%; }
+  .col-cb { width: 12%; }
+  .col-action { width: 20%; }
+  .col-time { width: 12%; }
+  .col-pr { width: 14%; }
+  .col-sync { width: 16%; }
+  .col-ws { width: 18%; }
+  .col-updated { width: 20%; }
+  .col-ts { width: 16%; }
+  .col-ev-ws { width: 16%; }
+  .col-ev-act { width: 18%; }
+  .col-ev-out { width: 14%; }
+  .col-ev-msg { width: 36%; }
+
+  .empty {
+    padding: 14px 8px;
+    color: var(--muted);
+    border-bottom: 1px solid var(--line);
+    font-size: 13px;
+  }
+  .banner {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--warn);
+    background: var(--surface);
+    font-size: 13px;
+  }
+  footer {
+    margin-top: 40px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  footer p { margin: 4px 0; }
+  footer a { color: var(--accent); text-decoration: none; }
+  footer a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .footer-links { margin-top: 10px; }
+
+  @media (max-width: 680px) {
+    main { padding: 24px 12px 44px; }
+    .tools { width: 100%; }
+    input[type=search] { flex: 1; width: auto; }
+    .time { margin-left: 0; }
+    table.hairline, table.hairline thead, table.hairline tbody,
+    table.hairline th, table.hairline td, table.hairline tr {
+      display: block;
+      width: 100%;
+    }
+    table.hairline thead { display: none; }
+    table.hairline tr {
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--line);
+    }
+    table.hairline td {
+      padding: 2px 0;
+      border-bottom: 0;
+    }
+    table.hairline td::before {
+      content: attr(data-label) " ";
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-right: 6px;
+    }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>hcmd auto</h1>
+      <p class="lede" id="subtitle">auto.db 상태를 불러오는 중입니다.</p>
+    </div>
+    <div class="tools">
+      <input id="filter" type="search" placeholder="검색  /" aria-label="항목 검색" autocomplete="off">
+      <button id="refresh-btn" class="btn" type="button">새로고침</button>
+      <button id="theme" class="btn" type="button"></button>
+    </div>
+  </header>
+
+  <div class="banner" id="error-banner" hidden></div>
+
+  <div class="summary-strip" aria-label="요약">
+    <div class="summary-row" id="summary-daemon"></div>
+    <div class="summary-row" id="summary-counts"></div>
+    <div class="summary-row" id="summary-config"></div>
+  </div>
+
+  <section id="sec-decisions">
+    <div class="sec-head">
+      <h2>결정 대기 목록 <span class="sec-count" id="decisions-count">0</span></h2>
+      <div class="tabs">
+        <button class="tab" data-dec-status="open" aria-pressed="true" type="button">미해결</button>
+        <button class="tab" data-dec-status="resolved" aria-pressed="false" type="button">해결됨</button>
+        <button class="tab" data-dec-cat="all" aria-pressed="true" type="button">전체</button>
+        <button class="tab" data-dec-cat="blocked" aria-pressed="false" type="button">blocked</button>
+        <button class="tab" data-dec-cat="approval" aria-pressed="false" type="button">approval</button>
+        <button class="tab" data-dec-cat="decision" aria-pressed="false" type="button">decision</button>
+      </div>
+    </div>
+    <ul class="list" id="decisions-list"></ul>
+  </section>
+
+  <section id="sec-spaces">
+    <div class="sec-head">
+      <h2>Space 현황 <span class="sec-count" id="spaces-count">0</span></h2>
+      <div class="tabs">
+        <button class="tab" data-space-scope="live" aria-pressed="true" type="button">활성만</button>
+        <button class="tab" data-space-scope="all" aria-pressed="false" type="button">전체 기록</button>
+        <button class="tab" data-space-filter="all" aria-pressed="true" type="button">모두</button>
+        <button class="tab" data-space-filter="attention" aria-pressed="false" type="button">주의 필요</button>
+        <button class="tab" data-space-filter="paused" aria-pressed="false" type="button">일시정지·트립</button>
+      </div>
+    </div>
+    <table class="hairline">
+      <thead>
+        <tr>
+          <th class="col-space">Space</th>
+          <th class="col-state">상태</th>
+          <th class="col-auto">자동화</th>
+          <th class="col-cb">연속</th>
+          <th class="col-action">마지막 조치</th>
+          <th class="col-time">최근 확인</th>
+        </tr>
+      </thead>
+      <tbody id="spaces-body"></tbody>
+    </table>
+  </section>
+
+  <section id="sec-prs">
+    <div class="sec-head">
+      <h2>PR 동기화 한도 <span class="sec-count" id="prs-count">0</span></h2>
+    </div>
+    <table class="hairline">
+      <thead>
+        <tr>
+          <th class="col-pr">PR</th>
+          <th class="col-sync">동기화 횟수</th>
+          <th class="col-ws">상태</th>
+          <th class="col-ws">마지막 Space</th>
+          <th class="col-updated">갱신 시각</th>
+        </tr>
+      </thead>
+      <tbody id="prs-body"></tbody>
+    </table>
+  </section>
+
+  <section id="sec-logs">
+    <div class="sec-head">
+      <h2>최근 기록 <span class="sec-count" id="logs-count">0</span></h2>
+      <div class="tabs">
+        <button class="tab" data-log-tab="audit" aria-pressed="true" type="button">감사 로그</button>
+        <button class="tab" data-log-tab="events" aria-pressed="false" type="button">활동 이벤트</button>
+      </div>
+    </div>
+    <table class="hairline">
+      <thead>
+        <tr>
+          <th class="col-ts">시각</th>
+          <th class="col-ev-ws">Space</th>
+          <th class="col-ev-act">동작</th>
+          <th class="col-ev-out">결과</th>
+          <th class="col-ev-msg">내용</th>
+        </tr>
+      </thead>
+      <tbody id="logs-body"></tbody>
+    </table>
+  </section>
+
+  <footer>
+    <p id="footer-status">이 페이지는 읽기 전용으로 동작하며 15초마다 갱신합니다.</p>
+    <p>원본 데이터는 <code>~/.local/state/herdr-commander/auto.db</code> (SQLite WAL)과 <code>~/.config/herdr-commander/config.toml</code>에서 요청마다 읽습니다.</p>
+    <p class="footer-links"><a href="/architecture">Architecture</a> · <a href="/api-docs">API Docs</a></p>
+  </footer>
+</main>
+
+<script>
+(() => {
+  const REFRESH_MS = 15000;
+  const state = {
+    data: null,
+    decStatus: "open",
+    decCat: "all",
+    spaceScope: "live",
+    spaceFilter: "all",
+    logTab: "audit",
+    query: "",
+  };
+
+  const subtitle = document.getElementById("subtitle");
+  const errorBanner = document.getElementById("error-banner");
+  const filterInput = document.getElementById("filter");
+  const refreshBtn = document.getElementById("refresh-btn");
+  const themeBtn = document.getElementById("theme");
+  const summaryDaemon = document.getElementById("summary-daemon");
+  const summaryCounts = document.getElementById("summary-counts");
+  const summaryConfig = document.getElementById("summary-config");
+  const decisionsList = document.getElementById("decisions-list");
+  const decisionsCount = document.getElementById("decisions-count");
+  const spacesBody = document.getElementById("spaces-body");
+  const spacesCount = document.getElementById("spaces-count");
+  const prsBody = document.getElementById("prs-body");
+  const prsCount = document.getElementById("prs-count");
+  const logsBody = document.getElementById("logs-body");
+  const logsCount = document.getElementById("logs-count");
+  const footerStatus = document.getElementById("footer-status");
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined) continue;
+        if (k === "className") node.className = v;
+        else if (k === "textContent") node.textContent = v;
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (children) {
+      for (const child of children) {
+        if (child === null || child === undefined) continue;
+        node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+      }
+    }
+    return node;
+  }
+
+  function showTheme() {
+    const dark = document.documentElement.dataset.theme === "dark";
+    themeBtn.textContent = dark ? "라이트 모드" : "다크 모드";
+    themeBtn.setAttribute("aria-pressed", String(dark));
+  }
+  themeBtn.addEventListener("click", () => {
+    const dark = document.documentElement.dataset.theme !== "dark";
+    if (dark) document.documentElement.dataset.theme = "dark";
+    else delete document.documentElement.dataset.theme;
+    try { localStorage.setItem("hcmd-auto-web-theme", dark ? "dark" : "light"); } catch (e) {}
+    showTheme();
+  });
+  showTheme();
+
+  function fmtTime(epoch) {
+    if (!epoch) return "-";
+    const d = new Date(epoch * 1000);
+    return d.toLocaleTimeString("ko-KR", { hour12: false });
+  }
+
+  function fmtDateTime(epoch) {
+    if (!epoch) return "-";
+    const d = new Date(epoch * 1000);
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${mm}-${dd} ${d.toLocaleTimeString("ko-KR", { hour12: false })}`;
+  }
+
+  function modeText(mode) {
+    const labels = {
+      full: "전체 자동 (감시 + 결정)",
+      watch_only: "감시 전용",
+      configured_daemon_stopped: "설정 켜짐, 데몬 중지",
+      daemon_running_disabled: "데몬 실행 중, 설정 꺼짐",
+      off: "꺼짐",
+    };
+    return labels[mode] || mode;
+  }
+
+  function kv(label, value, { mono = false, dot = null } = {}) {
+    const valChildren = [];
+    if (dot) valChildren.push(el("span", { className: `state-dot ${dot}` }));
+    valChildren.push(String(value));
+    return el("span", { className: "kv" }, [
+      el("span", { className: "kv-label", textContent: label }),
+      el("span", { className: mono ? "kv-val mono" : "kv-val" }, valChildren),
+    ]);
+  }
+
+  function matchesQuery(parts) {
+    if (!state.query) return true;
+    const text = parts.filter(Boolean).join(" ").toLowerCase();
+    return text.includes(state.query);
+  }
+
+  function renderSummary(data) {
+    const d = data.daemon || {};
+    const cfg = data.config || {};
+    const s = data.summary || {};
+    const lim = data.limits || {};
+
+    const modeDot = data.effective_mode === "full"
+      ? "ok"
+      : (data.daemon_running ? "warn" : "danger");
+    subtitle.textContent = data.db_exists
+      ? `모드: ${modeText(data.effective_mode)} · 데몬 ${d.running ? `실행 중 (PID ${d.pid})` : "중지됨"}`
+      : `auto.db 파일이 없습니다 (${d.db_path || ""}).`;
+
+    summaryDaemon.replaceChildren(
+      kv("모드", data.effective_mode, { mono: true, dot: modeDot }),
+      kv("데몬", d.running ? `PID ${d.pid}` : "중지", { mono: true, dot: d.running ? "ok" : "danger" }),
+      kv("Herdr", d.herdr_connected === true ? "연결" : (d.herdr_connected === false ? "끊김" : "-"), {
+        dot: d.herdr_connected === true ? "ok" : (d.herdr_connected === false ? "danger" : null),
+      }),
+      kv("SQLite", d.journal_mode || "-", { mono: true }),
+      kv("하트비트", fmtTime(d.last_heartbeat_at), { mono: true }),
+      kv("최근 보고", fmtTime(d.last_report_at), { mono: true }),
+      kv("최근 결정", fmtTime(d.last_decide_at), { mono: true }),
+      d.last_decide_summary ? kv("결정 요약", d.last_decide_summary) : null
+    );
+
+    const byCat = s.open_by_category || {};
+    summaryCounts.replaceChildren(
+      kv("활성 Space", s.live_spaces ?? 0),
+      kv("working", s.working_spaces ?? 0),
+      kv("blocked", s.blocked_spaces ?? 0, { dot: (s.blocked_spaces || 0) > 0 ? "danger" : null }),
+      kv("done", s.done_spaces ?? 0),
+      kv("일시정지", s.paused_spaces ?? 0, { dot: (s.paused_spaces || 0) > 0 ? "warn" : null }),
+      kv("트립 Space", s.tripped_spaces ?? 0, { dot: (s.tripped_spaces || 0) > 0 ? "danger" : null }),
+      kv("미해결 결정", `${s.open_decisions ?? 0} (blocked ${byCat.blocked ?? 0} · approval ${byCat.approval ?? 0} · decision ${byCat.decision ?? 0})`),
+      kv("추적 PR", `${s.tracked_prs ?? 0} (트립 ${s.tripped_prs ?? 0})`)
+    );
+
+    const launcher = data.decider_launcher
+      ? `${data.decider_launcher} (${data.decider_launcher_source || "-"})`
+      : "-";
+    const model = data.effective_decide_model || cfg.decide_model || "default";
+    summaryConfig.replaceChildren(
+      kv("결정기", launcher, { mono: true }),
+      kv("모델", model, { mono: true }),
+      kv("결정 주기", `${cfg.decide_interval_seconds ?? 600}s`, { mono: true }),
+      kv("쿨다운", `${cfg.user_cooldown_seconds ?? 300}s`, { mono: true }),
+      kv("연속 한도", lim.max_consecutive ?? 3, { mono: true }),
+      kv("PR 동기화 한도", lim.max_pr_sync ?? 2, { mono: true }),
+      kv("알림", cfg.notify_enabled ? "켬" : "끔"),
+      kv("회전 런처", data.rotate_launcher || "-", { mono: true })
+    );
+  }
+
+  function renderDecisions(data) {
+    const items = (data.decisions || []).filter((item) => {
+      if (state.decCat !== "all" && item.category !== state.decCat) return false;
+      return matchesQuery([
+        `#${item.id}`, item.category, item.workspace_id, item.label,
+        item.pr_number, item.summary, item.recommendation, item.detail,
+      ]);
+    });
+    decisionsCount.textContent = String(items.length);
+    if (!items.length) {
+      decisionsList.replaceChildren(
+        el("li", { className: "empty", textContent: "조건에 맞는 결정 항목이 없습니다." })
+      );
+      return;
+    }
+    const nodes = items.map((item) => {
+      const catClass = item.category === "blocked" || item.category === "escalation"
+        ? "blocked"
+        : (item.category === "approval" ? "approval" : "decision");
+      const top = [
+        el("code", { textContent: `#${item.id}` }),
+        el("span", { className: `tag ${catClass}`, textContent: item.category }),
+        item.label ? el("strong", { textContent: item.label }) : null,
+        item.workspace_id ? el("code", { className: "muted", textContent: item.workspace_id }) : null,
+        item.pr_number ? el("code", { className: "muted", textContent: `PR #${item.pr_number}` }) : null,
+        el("span", { className: "time", textContent: fmtDateTime(item.updated_at) }),
+      ];
+      const body = [
+        el("div", { className: "decision-top" }, top),
+        el("p", { className: "decision-summary", textContent: item.summary }),
+      ];
+      if (item.recommendation) {
+        body.push(el("p", { className: "decision-rec", textContent: `권장: ${item.recommendation}` }));
+      }
+      if (item.resolution_note) {
+        body.push(el("p", { className: "decision-rec muted", textContent: `처리 메모: ${item.resolution_note}` }));
+      }
+      if (item.detail) {
+        body.push(
+          el("details", { className: "decision-detail" }, [
+            el("summary", { textContent: "세부 내용 보기" }),
+            el("pre", { textContent: item.detail }),
+          ])
+        );
+      }
+      return el("li", { className: "decision-item" }, body);
+    });
+    decisionsList.replaceChildren(...nodes);
+  }
+
+  function renderSpaces(data) {
+    const items = (data.spaces || []).filter((sp) => {
+      if (state.spaceFilter === "attention") {
+        if (sp.attention !== "blocked" && sp.attention !== "done" && sp.subtabs_blocked <= 0) {
+          return false;
+        }
+      } else if (state.spaceFilter === "paused") {
+        if (!sp.paused && !sp.tripped && !sp.excluded) return false;
+      }
+      return matchesQuery([
+        sp.label, sp.workspace_id, sp.binding_key, sp.pr_number,
+        sp.attention, sp.agent_kind, sp.pause_reason, sp.last_handled_action,
+      ]);
+    });
+    spacesCount.textContent = String(items.length);
+    if (!items.length) {
+      spacesBody.replaceChildren(
+        el("tr", null, [el("td", { colSpan: 6, className: "empty", textContent: "표시할 Space가 없습니다." })])
+      );
+      return;
+    }
+    const rows = items.map((sp) => {
+      const nameChildren = [
+        el("strong", { textContent: sp.label || sp.binding_key }),
+        " ",
+        sp.workspace_id ? el("code", { className: "muted", textContent: sp.workspace_id }) : el("span", { className: "muted", textContent: "(오프라인)" }),
+      ];
+      if (sp.pr_number) {
+        nameChildren.push(" ", el("code", { className: "muted", textContent: `#${sp.pr_number}` }));
+      }
+
+      const att = sp.attention || "-";
+      const attClass = att === "blocked" ? "danger" : (att === "done" ? "ok" : (att === "working" ? "accent" : ""));
+      const stateChildren = [el("span", { className: `tag ${attClass}`, textContent: att })];
+      if (sp.agent_kind) {
+        stateChildren.push(" ", el("code", { className: "muted", textContent: `${sp.agent_kind}:${sp.agent_status || "-"}` }));
+      }
+      if (sp.subtabs_working || sp.subtabs_blocked) {
+        stateChildren.push(el("div", { className: "muted", textContent: `subtabs w:${sp.subtabs_working} b:${sp.subtabs_blocked}` }));
+      }
+
+      let autoChildren;
+      if (sp.excluded) {
+        autoChildren = [el("span", { className: "tag", textContent: "제외" })];
+      } else if (sp.paused) {
+        autoChildren = [
+          el("span", { className: "tag warn", textContent: "일시정지" }),
+          sp.pause_reason ? el("div", { className: "muted", textContent: sp.pause_reason }) : null,
+        ];
+      } else {
+        autoChildren = [el("span", { className: "tag ok", textContent: "활성" })];
+      }
+
+      const cbChildren = [
+        el("code", { textContent: `${sp.consecutive}/${sp.max_consecutive}` }),
+      ];
+      if (sp.tripped) {
+        cbChildren.push(" ", el("span", { className: "tag danger", textContent: "트립" }));
+      }
+
+      const actionText = sp.last_handled_action || sp.cb_last_action || "-";
+      const outcomeText = sp.cb_last_outcome ? ` (${sp.cb_last_outcome})` : "";
+      return el("tr", null, [
+        el("td", { "data-label": "Space" }, nameChildren),
+        el("td", { "data-label": "상태" }, stateChildren),
+        el("td", { "data-label": "자동화" }, autoChildren),
+        el("td", { "data-label": "연속" }, cbChildren),
+        el("td", { "data-label": "마지막 조치" }, [el("code", { textContent: `${actionText}${outcomeText}` })]),
+        el("td", { "data-label": "최근 확인" }, [el("code", { textContent: fmtTime(sp.last_seen_at) })]),
+      ]);
+    });
+    spacesBody.replaceChildren(...rows);
+  }
+
+  function renderPrs(data) {
+    const items = (data.prs || []).filter((pr) =>
+      matchesQuery([`#${pr.pr_number}`, pr.last_workspace_id, pr.tripped ? "tripped" : "ok"])
+    );
+    prsCount.textContent = String(items.length);
+    if (!items.length) {
+      prsBody.replaceChildren(
+        el("tr", null, [el("td", { colSpan: 5, className: "empty", textContent: "기록된 PR 동기화가 없습니다." })])
+      );
+      return;
+    }
+    const rows = items.map((pr) =>
+      el("tr", null, [
+        el("td", { "data-label": "PR" }, [el("code", { textContent: `#${pr.pr_number}` })]),
+        el("td", { "data-label": "동기화" }, [el("code", { textContent: `${pr.sync_count}/${pr.max_pr_sync}` })]),
+        el("td", { "data-label": "상태" }, [
+          el("span", { className: `tag ${pr.tripped ? "danger" : "ok"}`, textContent: pr.tripped ? "한도 초과" : "정상" }),
+        ]),
+        el("td", { "data-label": "Space" }, [el("code", { textContent: pr.last_workspace_id || "-" })]),
+        el("td", { "data-label": "갱신" }, [el("code", { textContent: fmtDateTime(pr.updated_at) })]),
+      ])
+    );
+    prsBody.replaceChildren(...rows);
+  }
+
+  function renderLogs(data) {
+    if (state.logTab === "audit") {
+      const items = (data.recent_audit || []).filter((a) =>
+        matchesQuery([a.workspace_id, a.action, a.outcome, a.reason, a.policy, a.pr_number])
+      );
+      logsCount.textContent = String(items.length);
+      if (!items.length) {
+        logsBody.replaceChildren(
+          el("tr", null, [el("td", { colSpan: 5, className: "empty", textContent: "표시할 감사 로그가 없습니다." })])
+        );
+        return;
+      }
+      const rows = items.map((a) =>
+        el("tr", null, [
+          el("td", { "data-label": "시각" }, [el("code", { textContent: fmtDateTime(a.ts_epoch) })]),
+          el("td", { "data-label": "Space" }, [
+            el("code", { textContent: a.workspace_id || "-" }),
+            a.pr_number ? el("span", { className: "muted", textContent: ` #${a.pr_number}` }) : null,
+          ]),
+          el("td", { "data-label": "동작" }, [el("code", { textContent: a.action })]),
+          el("td", { "data-label": "결과" }, [el("code", { textContent: a.outcome })]),
+          el("td", { "data-label": "내용", textContent: a.reason }),
+        ])
+      );
+      logsBody.replaceChildren(...rows);
+      return;
+    }
+
+    const items = (data.recent_events || []).filter((ev) =>
+      matchesQuery([ev.workspace_id, ev.label, ev.event_type, ev.attention, ev.summary, ev.source])
+    );
+    logsCount.textContent = String(items.length);
+    if (!items.length) {
+      logsBody.replaceChildren(
+        el("tr", null, [el("td", { colSpan: 5, className: "empty", textContent: "표시할 활동 이벤트가 없습니다." })])
+      );
+      return;
+    }
+    const rows = items.map((ev) => {
+      const transition = ev.prev_attention || ev.attention
+        ? `${ev.prev_attention || "-"} -> ${ev.attention || "-"}`
+        : ev.source;
+      return el("tr", null, [
+        el("td", { "data-label": "시각" }, [el("code", { textContent: fmtDateTime(ev.ts) })]),
+        el("td", { "data-label": "Space" }, [
+          el("span", { textContent: ev.label || "-" }),
+          ev.workspace_id ? el("code", { className: "muted", textContent: ` ${ev.workspace_id}` }) : null,
+        ]),
+        el("td", { "data-label": "동작" }, [el("code", { textContent: ev.event_type })]),
+        el("td", { "data-label": "상태" }, [el("code", { textContent: transition })]),
+        el("td", { "data-label": "내용", textContent: ev.summary }),
+      ]);
+    });
+    logsBody.replaceChildren(...rows);
+  }
+
+  function renderAll() {
+    if (!state.data) return;
+    renderSummary(state.data);
+    renderDecisions(state.data);
+    renderSpaces(state.data);
+    renderPrs(state.data);
+    renderLogs(state.data);
+  }
+
+  async function loadStatus() {
+    const params = new URLSearchParams({
+      scope: state.spaceScope,
+      decision_status: state.decStatus,
+      audit_limit: "50",
+      events_limit: "50",
+    });
+    try {
+      const resp = await fetch(`/api/status?${params.toString()}`, { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      state.data = await resp.json();
+      errorBanner.hidden = true;
+      renderAll();
+      footerStatus.textContent = `마지막 확인 ${fmtTime(state.data.generated_at)} · 15초마다 자동 갱신합니다.`;
+    } catch (err) {
+      errorBanner.textContent = `상태를 불러오지 못했습니다 (${err.message}).`;
+      errorBanner.hidden = false;
+    }
+  }
+
+  document.addEventListener("click", (event) => {
+    const btn = event.target.closest("button.tab");
+    if (!btn) return;
+    if (btn.dataset.decStatus) {
+      state.decStatus = btn.dataset.decStatus;
+      for (const b of document.querySelectorAll("[data-dec-status]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      loadStatus();
+    } else if (btn.dataset.decCat) {
+      state.decCat = btn.dataset.decCat;
+      for (const b of document.querySelectorAll("[data-dec-cat]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      renderAll();
+    } else if (btn.dataset.spaceScope) {
+      state.spaceScope = btn.dataset.spaceScope;
+      for (const b of document.querySelectorAll("[data-space-scope]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      loadStatus();
+    } else if (btn.dataset.spaceFilter) {
+      state.spaceFilter = btn.dataset.spaceFilter;
+      for (const b of document.querySelectorAll("[data-space-filter]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      renderAll();
+    } else if (btn.dataset.logTab) {
+      state.logTab = btn.dataset.logTab;
+      for (const b of document.querySelectorAll("[data-log-tab]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      renderAll();
+    }
+  });
+
+  filterInput.addEventListener("input", () => {
+    state.query = filterInput.value.trim().toLowerCase();
+    renderAll();
+  });
+  filterInput.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      filterInput.value = "";
+      state.query = "";
+      renderAll();
+      filterInput.blur();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "/" && document.activeElement !== filterInput) {
+      event.preventDefault();
+      filterInput.focus();
+    }
+  });
+  refreshBtn.addEventListener("click", loadStatus);
+
+  loadStatus();
+  setInterval(loadStatus, REFRESH_MS);
+})();
+</script>
+</body>
+</html>

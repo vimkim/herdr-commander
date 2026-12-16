@@ -168,6 +168,9 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 | [`src/herdr_commander/check_brief.py`](./src/herdr_commander/check_brief.py) | `hcmd check` 순수 로직: 0-token 사전 필터, 심층 peek 계획, 1-shot LLM 프롬프트·스키마, 브리핑 조립 |
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | 출력 모드 판별 및 `human`, `plain`, `json` 포매터 |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` 및 `hcmd-auto` CLI 진입점 |
+| [`src/herdr_commander/web_snapshot.py`](./src/herdr_commander/web_snapshot.py) | 읽기 전용 SQLite WAL(`mode=ro`) 및 설정 스냅샷 로더 |
+| [`src/herdr_commander/web_openapi.py`](./src/herdr_commander/web_openapi.py) | `/openapi.json`용 OpenAPI 3.1.0 명세 생성기 |
+| [`src/herdr_commander/web_server.py`](./src/herdr_commander/web_server.py) | 상태 화면, JSON API, `/architecture`, `/api-docs`를 제공하는 `hcmd-web` HTTP 서버 (기본 포트 `8776`) |
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Commander 스킬 안내 전용 가이드 |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | 비동기 워크스페이스 초기화, 중복 검사, `--handoff` 인계 스킬 |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | `hcmd check` 브리핑을 보여 주고 사용자 결정을 전달하는 수동 점검 스킬 |
@@ -177,12 +180,33 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 | [`skills/hcmd-auto-status/SKILL.md`](./skills/hcmd-auto-status/SKILL.md) | `hcmd-auto` 데몬 상태, 설정된 런처, 최근 실행 시각, 미해결 결정을 읽는 전용 스킬 |
 | [`skills/hcmd-auto-serve/SKILL.md`](./skills/hcmd-auto-serve/SKILL.md) | 데몬을 유지한 채 ~10분마다 화면 브리핑을 출력하는 포그라운드 모니터링(`hcmd auto serve`) 및 20% `hcmd rotate` 스킬 |
 
+## 상태 웹사이트 (`hcmd-web`)
+
+`hcmd-web`은 `~/.local/state/herdr-commander/auto.db`와 `~/.config/herdr-commander/config.toml`을 읽기 전용으로 조회해 포트 `8776`(`http://192.168.4.2:8776/`)에서 상태 화면을 제공합니다. 데몬 상태, 미해결·해결 결정 목록, Space별 서킷 브레이커, PR 동기화 횟수, 최근 감사 로그, 활동 이벤트를 표시합니다.
+
+- 구조 설명 페이지: `/architecture` ([`docs/architecture.archify.md`](./docs/architecture.archify.md)에서 생성)
+- API 문서: `/api-docs` (Scalar UI) · `/openapi.json` (OpenAPI 3.1.0)
+- JSON 엔드포인트: `/healthz`, `/api/status`, `/api/decisions`, `/api/spaces`, `/api/audit`, `/api/events`
+
+새 호스트에서 설치하고 켜는 순서:
+
+```bash
+just install
+just setup
+just doctor
+just up
+just status
+```
+
+`just sync`(별칭 `just install`)는 `main` 체크아웃에서 CLI 도구와 스킬을 다시 설치한 뒤 실행 중인 `herdr-commander-web.service`와 `herdr-commander-auto.service`만 재시작하고 중지된 서비스는 그대로 둡니다. 포그라운드 실행은 `just serve`(`0.0.0.0:8776`) 또는 `just serve-dev2`(`192.168.4.2:8776`)를 씁니다.
+
 ## 개발
 
 ```bash
 just check
 just sync
+just docs
 just readme-diagrams
 ```
 
-`just check`는 `ruff check .`, `ruff format --check .`, `unittest discover -s tests -v`, `uv build`를 순서대로 검증합니다. `just sync`는 `uv tool install --reinstall .`로 CLI를 재설치하고 `skills/*` 하위 스킬을 `~/.agents/skills`, Claude, Codex, Antigravity 경로에 연결합니다. `just readme-diagrams`는 [`scripts/render-readme-diagrams.sh`](./scripts/render-readme-diagrams.sh)로 라이트·다크 Archify SVG를 다시 생성합니다.
+`just check`는 `ruff check .`, `ruff format --check .`, `unittest discover -s tests -v`, `uv build`를 순서대로 검증합니다. `just sync`는 [`scripts/sync.sh`](./scripts/sync.sh)로 도구를 재설치하고 `skills/*` 하위 스킬을 연결한 뒤 실행 중인 서비스를 재시작합니다. `just docs`는 `docs/architecture.html`을 다시 만들고, `just readme-diagrams`는 [`scripts/render-readme-diagrams.sh`](./scripts/render-readme-diagrams.sh)로 라이트·다크 Archify SVG를 다시 생성합니다.

@@ -12,4 +12,6 @@ htmlcov/
 .agent-evidence/
 assets/readme/source/*.finalize*.json
 assets/readme/source/*.delivery.json
+docs/*.finalize*.json
+docs/*.delivery.json
 .archify/
