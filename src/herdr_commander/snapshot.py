@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import (
+    AI_SLOT_LAUNCHERS,
     ATTENTION_ORDER,
     EXIT_CONFIG,
     EXIT_USAGE,
@@ -31,6 +32,10 @@ from .models import (
 
 _DECORATED_PREFIX = re.compile(r"^\d+\s+[▶!✓○?—]\s+")
 _DECORATED_SUFFIX = re.compile(r"\s+\[t[0-9A-Za-z]+\]$")
+_CLAUDE_PROC_TOKENS = frozenset(
+    {"claude", "claude-account", "ai-round", "ai-best", *AI_SLOT_LAUNCHERS}
+)
+_AGY_PROC_TOKENS = frozenset({"agy", "ay", "antigravity", "antigravity-cli"})
 
 # Ported from herdr-attention's detection-buffer classifier for Claude Code.
 _RULE = re.compile(r"^\s*─{3,}\s*$")
@@ -538,6 +543,69 @@ def is_agy_prompt_ready(text: str) -> bool:
         return True
     non_empty = [line for line in cleaned.splitlines() if line.strip()][-10:]
     return any(_AGY_PROMPT.match(line) or "? for shortcuts" in line.lower() for line in non_empty)
+
+
+def _process_token_basenames(proc: Mapping[str, Any]) -> list[str]:
+    tokens: list[str] = []
+    name = proc.get("name")
+    if isinstance(name, str) and name.strip():
+        tokens.append(Path(name.strip()).name.lower())
+    argv = proc.get("argv")
+    if isinstance(argv, Sequence) and not isinstance(argv, (str, bytes)):
+        for item in argv:
+            if isinstance(item, str) and item.strip():
+                tokens.append(Path(item.strip()).name.lower())
+    cmdline = proc.get("cmdline")
+    if isinstance(cmdline, str) and cmdline.strip():
+        for part in cmdline.split():
+            tokens.append(Path(part.strip()).name.lower())
+    return tokens
+
+
+def classify_pane_foreground_process(
+    process_info: Mapping[str, Any] | None,
+) -> tuple[str, tuple[str, ...], str | None]:
+    """Classify pane foreground processes as idle_shell, agent_starting, or busy_other."""
+    if not isinstance(process_info, Mapping) or not process_info:
+        return "idle_shell", (), None
+    shell_pid = process_info.get("shell_pid")
+    fg_pgid = process_info.get("foreground_process_group_id")
+    fg_raw = process_info.get("foreground_processes")
+    fg_procs = [
+        p
+        for p in (
+            fg_raw if isinstance(fg_raw, Sequence) and not isinstance(fg_raw, (str, bytes)) else ()
+        )
+        if isinstance(p, Mapping) and (shell_pid is None or p.get("pid") != shell_pid)
+    ]
+    if not fg_procs:
+        if fg_pgid is not None and shell_pid is not None and fg_pgid != shell_pid:
+            return "busy_other", (), f"pgid={fg_pgid}"
+        return "idle_shell", (), None
+
+    detected: list[str] = []
+    for proc in fg_procs:
+        for tok in _process_token_basenames(proc):
+            if tok == "ai-agent":
+                for kind in ("agy", "claude"):
+                    if kind not in detected:
+                        detected.append(kind)
+            elif tok in _CLAUDE_PROC_TOKENS:
+                if "claude" not in detected:
+                    detected.append("claude")
+            elif tok in _AGY_PROC_TOKENS:
+                if "agy" not in detected:
+                    detected.append("agy")
+            elif tok == "codex":
+                if "codex" not in detected:
+                    detected.append("codex")
+
+    first = fg_procs[0]
+    raw_summary = str(first.get("cmdline") or first.get("name") or "foreground process").strip()
+    summary = raw_summary[:80] if raw_summary else "foreground process"
+    if detected:
+        return "agent_starting", tuple(detected), summary
+    return "busy_other", (), summary
 
 
 def has_non_empty_prompt_buffer(

@@ -67,6 +67,7 @@ from .models import (
     WorkspaceTabInfo,
 )
 from .snapshot import (
+    classify_pane_foreground_process,
     collect_live_agent_names,
     compose_transcript_fallback_text,
     compute_find_recommendation,
@@ -231,6 +232,12 @@ class ReadPaneFn(Protocol):
         source: str = "recent-unwrapped",
         lines: int = 40,
     ) -> dict[str, Any]: ...
+
+
+class PaneProcessInfoFn(Protocol):
+    """Callback matching `HerdrSocketClient.pane_process_info`."""
+
+    def __call__(self, pane_id: str) -> dict[str, Any]: ...
 
 
 class ReadTranscriptLinesFn(Protocol):
@@ -771,6 +778,7 @@ def execute_ensure(
     trust_workspace: TrustWorkspaceFn | None = None,
     read_pane: ReadPaneFn | None = None,
     send_keys: SendKeysFn | None = None,
+    pane_process_info: PaneProcessInfoFn | None = None,
     self_workspace_id: str | None = None,
     dry_run: bool = False,
     ready_timeout: float = 45.0,
@@ -837,6 +845,58 @@ def execute_ensure(
             "Inspect the pane before launching another agent.",
             details={"workspace_id": target_space.workspace_id, "pane_id": pane.pane_id},
         )
+
+    if pane_process_info is not None and plan.workspace_action == "reuse":
+        try:
+            proc_info = pane_process_info(pane.pane_id)
+        except CliError:
+            proc_info = None
+        fg_state, fg_agents, fg_summary = classify_pane_foreground_process(proc_info)
+        if fg_state == "agent_starting":
+            if any(spec.accepts(kind) for kind in fg_agents):
+                settled = _wait_for_launched_agent(
+                    client=client,
+                    workspace_id=target_space.workspace_id,
+                    expected_agents=spec.expected_agents,
+                    self_workspace_id=self_workspace_id,
+                    timeout=ready_timeout,
+                    poll_interval=poll_interval,
+                    sleep_fn=sleep_fn,
+                    read_pane=read_pane,
+                    send_keys=send_keys,
+                )
+                return _build_ensure_result(plan, settled, agent_action="reuse")
+            raise CliError(
+                "OCCUPIED_BY_OTHER_AGENT",
+                (
+                    f"Primary pane {pane.pane_id} is already starting "
+                    f"{'/'.join(fg_agents)!r} ({fg_summary}), not {spec.expected_label}."
+                ),
+                f"Inspect the pane with `hcmd peek {target_space.workspace_id}` before retrying.",
+                details={
+                    "workspace_id": target_space.workspace_id,
+                    "pane_id": pane.pane_id,
+                    "starting_agents": list(fg_agents),
+                    "foreground_process": fg_summary,
+                },
+            )
+        if fg_state == "busy_other":
+            raise CliError(
+                "PANE_BUSY",
+                (
+                    f"Primary pane {pane.pane_id} is busy running {fg_summary!r}, "
+                    "not at an idle shell prompt."
+                ),
+                (
+                    f"Inspect it with `hcmd peek {target_space.workspace_id}` "
+                    "or create a new workspace with `--on-existing new`."
+                ),
+                details={
+                    "workspace_id": target_space.workspace_id,
+                    "pane_id": pane.pane_id,
+                    "foreground_process": fg_summary,
+                },
+            )
 
     launch_cwd = pane.cwd or str(created_meta.get("cwd") or plan.cwd or "")
     if trust_workspace is not None and launch_cwd:

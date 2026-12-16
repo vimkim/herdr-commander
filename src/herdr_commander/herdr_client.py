@@ -163,6 +163,12 @@ class HerdrSocketClient:
         """Focus a pane (and its enclosing tab and workspace) via Herdr socket RPC."""
         return self.request("pane.focus", {"pane_id": pane_id}, timeout=timeout)
 
+    def pane_process_info(self, pane_id: str, *, timeout: float = 3.0) -> dict[str, Any]:
+        """Return live foreground process info for a pane via `pane.process_info`."""
+        result = self.request("pane.process_info", {"pane_id": pane_id}, timeout=timeout)
+        info = result.get("process_info")
+        return info if isinstance(info, dict) else {}
+
     def scroll_pane_bottom(self, pane_id: str, *, timeout: float = 3.0) -> dict[str, Any]:
         """Reset Herdr host scrollback offset to the bottom for a pane."""
         return self.request(

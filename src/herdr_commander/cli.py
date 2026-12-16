@@ -823,6 +823,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Plan changes without creating workspaces or starting agents",
     )
+    p_ensure.add_argument(
+        "--no-focus",
+        dest="no_focus",
+        action="store_true",
+        default=True,
+        help="Do not shift Herdr UI focus (default; accepted for compatibility)",
+    )
 
     p_send = subparsers.add_parser(
         "send",
@@ -2585,6 +2592,7 @@ def _dispatch(
             trust_workspace=_make_trust_callback(bool(ns.auto_trust), mode),
             read_pane=getattr(client, "read_pane", None),
             send_keys=agent_send_keys,
+            pane_process_info=getattr(client, "pane_process_info", None),
             self_workspace_id=self_workspace_id,
             dry_run=bool(ns.dry_run),
             ready_timeout=float(ns.ready_timeout),

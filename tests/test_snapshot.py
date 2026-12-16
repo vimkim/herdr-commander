@@ -7,6 +7,7 @@ from pathlib import Path
 from herdr_commander.models import CliError, WorkspaceTabInfo
 from herdr_commander.snapshot import (
     classify_claude_detection,
+    classify_pane_foreground_process,
     collect_workspace_panes,
     evaluate_should_rotate,
     filter_spaces,
@@ -630,6 +631,88 @@ class SnapshotTests(unittest.TestCase):
             raw, spaces, "w1", tab_selector="double-limits"
         )
         self.assertEqual((peek_tab_id, peek_pane.pane_id), ("w1:t1D", "w1:p2G"))
+
+    def test_classify_pane_foreground_process(self) -> None:
+        self.assertEqual(classify_pane_foreground_process(None), ("idle_shell", (), None))
+        self.assertEqual(
+            classify_pane_foreground_process(
+                {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 100,
+                    "foreground_processes": [{"pid": 100, "name": "bash", "cmdline": "-bash"}],
+                }
+            ),
+            ("idle_shell", (), None),
+        )
+        self.assertEqual(
+            classify_pane_foreground_process(
+                {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 200,
+                    "foreground_processes": [
+                        {
+                            "pid": 200,
+                            "name": "python3",
+                            "argv": ["python-modern", "/home/vimkim/.config/my-scripts/bin/ai3"],
+                            "cmdline": "python-modern /home/vimkim/.config/my-scripts/bin/ai3",
+                        }
+                    ],
+                }
+            ),
+            (
+                "agent_starting",
+                ("claude",),
+                "python-modern /home/vimkim/.config/my-scripts/bin/ai3",
+            ),
+        )
+        self.assertEqual(
+            classify_pane_foreground_process(
+                {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 201,
+                    "foreground_processes": [
+                        {"pid": 201, "name": "agy", "cmdline": "agy --dangerously-skip-permissions"}
+                    ],
+                }
+            )[0:2],
+            ("agent_starting", ("agy",)),
+        )
+        self.assertEqual(
+            classify_pane_foreground_process(
+                {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 202,
+                    "foreground_processes": [
+                        {"pid": 202, "name": "ai-agent", "cmdline": "python3 /usr/bin/ai-agent"}
+                    ],
+                }
+            )[0:2],
+            ("agent_starting", ("agy", "claude")),
+        )
+        self.assertEqual(
+            classify_pane_foreground_process(
+                {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 203,
+                    "foreground_processes": [
+                        {"pid": 203, "name": "codex", "cmdline": "codex --profile local"}
+                    ],
+                }
+            )[0:2],
+            ("agent_starting", ("codex",)),
+        )
+        self.assertEqual(
+            classify_pane_foreground_process(
+                {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 204,
+                    "foreground_processes": [
+                        {"pid": 204, "name": "ssh", "cmdline": "/usr/bin/ssh 100.90.75.34"}
+                    ],
+                }
+            ),
+            ("busy_other", (), "/usr/bin/ssh 100.90.75.34"),
+        )
 
 
 if __name__ == "__main__":

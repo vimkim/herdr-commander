@@ -3069,6 +3069,119 @@ class DeltaDigestWaitAndRotateTests(unittest.TestCase):
             )
         self.assertEqual(no_back.exception.code, "NO_PREVIOUS_PANE")
 
+    def test_ensure_reuse_guards_starting_agents_and_busy_panes_and_accepts_no_focus(self) -> None:
+        raw_shell = copy.deepcopy(load_fixture())
+        raw_claude_ready = copy.deepcopy(raw_shell)
+        for p in raw_claude_ready["panes"]:
+            if p["pane_id"] == "w5:p1":
+                p["agent"] = "claude"
+                p["agent_status"] = "idle"
+        raw_claude_ready["agents"].append(
+            {
+                "agent": "claude",
+                "agent_status": "idle",
+                "cwd": "/home/user/gh/cli-tools",
+                "interactive_ready": True,
+                "name": "cli-tools",
+                "pane_id": "w5:p1",
+                "revision": 505,
+                "tab_id": "w5:t1",
+                "workspace_id": "w5",
+            }
+        )
+
+        spaces = parse_snapshot(raw_shell, self_workspace_id="w4", path_exists=lambda _p: True)
+        plan = plan_ensure(
+            spaces,
+            label=None,
+            cwd=None,
+            launcher_name="ai-round",
+            reuse_target="w5",
+        )
+
+        # 1. Compatible agent starting (`ai3` -> claude): waits without calling run_pane.
+        class StartingClaudeClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def snapshot(self) -> dict:
+                self.calls += 1
+                return raw_shell if self.calls == 1 else raw_claude_ready
+
+        ran_cmds: list[str] = []
+        res = execute_ensure(
+            plan,
+            client=StartingClaudeClient(),
+            create_cwd=lambda *_a: {},
+            run_pane=lambda _pid, cmd: ran_cmds.append(cmd),
+            start_agent=lambda *_a, **_kw: {},
+            env={},
+            pane_process_info=lambda _pid: {
+                "shell_pid": 100,
+                "foreground_process_group_id": 200,
+                "foreground_processes": [
+                    {
+                        "pid": 200,
+                        "name": "python3",
+                        "cmdline": "python-modern /home/vimkim/.config/my-scripts/bin/ai3",
+                    }
+                ],
+            },
+            self_workspace_id="w4",
+            ready_timeout=1.0,
+            poll_interval=0.01,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(ran_cmds, [])
+        self.assertEqual(res.agent_action, "reuse")
+        self.assertEqual(res.agent_kind, "claude")
+
+        # 2. Incompatible agent starting (`codex`) raises OCCUPIED_BY_OTHER_AGENT without run_pane.
+        with self.assertRaises(CliError) as other_err:
+            execute_ensure(
+                plan,
+                client=FakeClient([raw_shell]),
+                create_cwd=lambda *_a: {},
+                run_pane=lambda _pid, cmd: ran_cmds.append(cmd),
+                start_agent=lambda *_a, **_kw: {},
+                env={},
+                pane_process_info=lambda _pid: {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 201,
+                    "foreground_processes": [
+                        {"pid": 201, "name": "codex", "cmdline": "codex --profile local"}
+                    ],
+                },
+                self_workspace_id="w4",
+            )
+        self.assertEqual(other_err.exception.code, "OCCUPIED_BY_OTHER_AGENT")
+        self.assertEqual(ran_cmds, [])
+
+        # 3. Non-agent foreground process (`ssh`) raises PANE_BUSY without run_pane.
+        with self.assertRaises(CliError) as busy_err:
+            execute_ensure(
+                plan,
+                client=FakeClient([raw_shell]),
+                create_cwd=lambda *_a: {},
+                run_pane=lambda _pid, cmd: ran_cmds.append(cmd),
+                start_agent=lambda *_a, **_kw: {},
+                env={},
+                pane_process_info=lambda _pid: {
+                    "shell_pid": 100,
+                    "foreground_process_group_id": 202,
+                    "foreground_processes": [
+                        {"pid": 202, "name": "ssh", "cmdline": "/usr/bin/ssh 100.90.75.34"}
+                    ],
+                },
+                self_workspace_id="w4",
+            )
+        self.assertEqual(busy_err.exception.code, "PANE_BUSY")
+        self.assertEqual(ran_cmds, [])
+
+        # 4. Parser accepts `--no-focus` on `ensure`.
+        ns = build_parser().parse_args(["ensure", "--reuse", "w5", "--no-focus", "--json"])
+        self.assertEqual(ns.reuse, "w5")
+
 
 if __name__ == "__main__":
     unittest.main()
