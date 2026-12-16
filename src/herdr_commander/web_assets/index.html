@@ -717,7 +717,7 @@
       ? `모드: ${modeText(data.effective_mode)} · 데몬 ${d.running ? `실행 중 (PID ${d.pid})` : "중지됨"}`
       : `auto.db 파일이 없습니다 (${d.db_path || ""}).`;
 
-    summaryDaemon.replaceChildren(
+    summaryDaemon.replaceChildren(...[
       kv("모드", data.effective_mode, { mono: true, dot: modeDot }),
       kv("데몬", d.running ? `PID ${d.pid}` : "중지", { mono: true, dot: d.running ? "ok" : "danger" }),
       kv("Herdr", d.herdr_connected === true ? "연결" : (d.herdr_connected === false ? "끊김" : "-"), {
@@ -727,8 +727,8 @@
       kv("하트비트", fmtTime(d.last_heartbeat_at), { mono: true }),
       kv("최근 보고", fmtTime(d.last_report_at), { mono: true }),
       kv("최근 결정", fmtTime(d.last_decide_at), { mono: true }),
-      d.last_decide_summary ? kv("결정 요약", d.last_decide_summary) : null
-    );
+      d.last_decide_summary ? kv("결정 요약", d.last_decide_summary) : null,
+    ].filter(Boolean));
 
     const liveCat = s.open_live_by_category || {};
     const staleOpen = s.open_decisions_stale || 0;
@@ -738,7 +738,7 @@
       `활성 ${s.open_decisions_live ?? 0} (blocked ${liveCat.blocked ?? 0} · approval ${liveCat.approval ?? 0} · decision ${liveCat.decision ?? 0})` +
       (staleOpen > 0 ? ` · 작업 변경 ${staleOpen}` : "") +
       (offlineOpen > 0 ? ` · 종료됨 ${offlineOpen}` : "");
-    summaryCounts.replaceChildren(
+    summaryCounts.replaceChildren(...[
       kv("활성 Space", s.live_spaces ?? 0),
       kv("working", s.working_spaces ?? 0),
       kv("blocked", s.blocked_spaces ?? 0, { dot: (s.blocked_spaces || 0) > 0 ? "danger" : null }),
@@ -747,8 +747,8 @@
       kv("트립 Space", s.tripped_spaces ?? 0, { dot: (s.tripped_spaces || 0) > 0 ? "danger" : null }),
       kv("미해결 결정", decSummaryText),
       pendingCmds > 0 ? kv("대기 명령", pendingCmds, { dot: "warn" }) : null,
-      kv("추적 PR", `${s.tracked_prs ?? 0} (트립 ${s.tripped_prs ?? 0})`)
-    );
+      kv("추적 PR", `${s.tracked_prs ?? 0} (트립 ${s.tripped_prs ?? 0})`),
+    ].filter(Boolean));
 
     const launcher = data.decider_launcher
       ? `${data.decider_launcher} (${data.decider_launcher_source || "-"})`
