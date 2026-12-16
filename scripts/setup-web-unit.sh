@@ -25,4 +25,5 @@ else
     echo "setup: wrote $unit"
 fi
 systemctl --user daemon-reload
+(cd "$repo" && uv run --locked --quiet hcmd-web --init-token)
 echo "setup: registered herdr-commander-web.service. Run 'just up' to start it and enable it at boot."

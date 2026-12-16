@@ -13,8 +13,9 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 - `src/herdr_commander/formatters.py`: Output mode detection and `human`, `plain`, and `json` renderers.
 - `src/herdr_commander/cli.py`: CLI entry point; only module permitted to write to stdout/stderr or exit.
 - `src/herdr_commander/web_snapshot.py`: Pure read-only SQLite WAL (`mode=ro`) and config snapshot loader for the `hcmd auto` status site.
+- `src/herdr_commander/web_auth.py`: Write-token storage (`~/.config/herdr-commander/web-token`, `0o600`), HMAC cookie signing, and constant-time request authorization.
 - `src/herdr_commander/web_openapi.py`: OpenAPI 3.1.0 specification builder for the status HTTP API.
-- `src/herdr_commander/web_server.py`: Read-only HTTP server (`hcmd-web`, default port `8776`) serving UI, JSON APIs, `/architecture`, and Scalar `/api-docs`.
+- `src/herdr_commander/web_server.py`: HTTP server (`hcmd-web`, default port `8776`) serving UI, JSON APIs, `/architecture`, Scalar `/api-docs`, and token-authenticated `operator_commands` queueing.
 - `src/herdr_commander/web_assets/`: Static HTML templates (`index.html`, `api-docs.html`) for the status site.
 - `skills/`: Commander skills (`hcmd-init`, `hcmd-check`, `hcmd-role`, `hcmd-auto-on`, `hcmd-auto-off`, `hcmd-auto-status`, `hcmd-auto-serve`, and user-only guide skill `herdr-commander`) installed by `just install-skills`.
 - `scripts/`: Shell helpers behind the thin `justfile`, `hcmd.just`, and `daemon.just` recipes (skill install, systemd unit rendering, web service lifecycle, README/architecture doc rendering). Keep recipe bodies at three lines or fewer and move longer logic here.

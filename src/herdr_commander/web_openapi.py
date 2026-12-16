@@ -11,6 +11,12 @@ PUBLIC_API_ROUTES: tuple[str, ...] = (
     "/api/spaces",
     "/api/audit",
     "/api/events",
+    "/api/commands",
+    "/api/auth/status",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/decisions/{id}/act",
+    "/api/commands/{id}/cancel",
 )
 
 
@@ -51,9 +57,9 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
             "title": "hcmd auto Status API",
             "version": "1.0.0",
             "description": (
-                "Read-only HTTP API exposing `hcmd auto` daemon health, configuration, "
-                "open sticky decisions, Space circuit breakers, PR sync counters, "
-                "audit log entries, and activity events from SQLite WAL (`auto.db`)."
+                "HTTP API exposing `hcmd auto` daemon health, configuration, sticky decisions, "
+                "Space circuit breakers, PR sync counters, audit log, activity events, and "
+                "token-authenticated operator command queue endpoints."
             ),
         },
         "servers": servers,
@@ -254,8 +260,154 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                     },
                 }
             },
+            "/api/commands": {
+                "get": {
+                    "summary": "Queued and processed web operator commands",
+                    "operationId": "getOperatorCommands",
+                    "parameters": [
+                        {
+                            "name": "status",
+                            "in": "query",
+                            "required": False,
+                            "schema": {
+                                "type": "string",
+                                "enum": ["all", "pending", "dispatched", "failed", "cancelled"],
+                                "default": "all",
+                            },
+                        },
+                        _limit_param(50),
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Operator command rows ordered newest first.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/CommandsResponse"}
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            "/api/auth/status": {
+                "get": {
+                    "summary": "Inspect write authentication state for this browser or client",
+                    "operationId": "getAuthStatus",
+                    "responses": {
+                        "200": {
+                            "description": "Authentication status.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/AuthStatusResponse"}
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            "/api/auth/login": {
+                "post": {
+                    "summary": "Exchange personal write token for an HttpOnly session cookie",
+                    "operationId": "postAuthLogin",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["token"],
+                                    "properties": {"token": {"type": "string"}},
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {"description": "Authenticated; sets HttpOnly cookie."},
+                        "401": {"description": "Invalid write token."},
+                    },
+                }
+            },
+            "/api/auth/logout": {
+                "post": {
+                    "summary": "Clear write-auth session cookie",
+                    "operationId": "postAuthLogout",
+                    "responses": {"200": {"description": "Session cookie cleared."}},
+                }
+            },
+            "/api/decisions/{id}/act": {
+                "post": {
+                    "summary": "Queue a recommendation accept, custom reply, or resolve action",
+                    "operationId": "postDecisionAction",
+                    "security": [{"bearerAuth": []}, {"cookieAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "integer", "minimum": 1},
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["action"],
+                                    "properties": {
+                                        "action": {
+                                            "type": "string",
+                                            "enum": [
+                                                "accept_recommended",
+                                                "custom_reply",
+                                                "resolve_only",
+                                            ],
+                                        },
+                                        "message": {"type": "string"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "202": {"description": "Command queued for daemon execution."},
+                        "401": {"description": "Authentication required."},
+                        "404": {"description": "Decision not found."},
+                        "409": {"description": "Decision closed, stale label, or pending."},
+                    },
+                }
+            },
+            "/api/commands/{id}/cancel": {
+                "post": {
+                    "summary": "Cancel a still-pending operator command",
+                    "operationId": "postCancelCommand",
+                    "security": [{"bearerAuth": []}, {"cookieAuth": []}],
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "integer", "minimum": 1},
+                        }
+                    ],
+                    "responses": {
+                        "200": {"description": "Pending command cancelled."},
+                        "401": {"description": "Authentication required."},
+                        "404": {"description": "Command not found."},
+                        "409": {"description": "Command is no longer pending."},
+                    },
+                }
+            },
         },
         "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http", "scheme": "bearer"},
+                "cookieAuth": {
+                    "type": "apiKey",
+                    "in": "cookie",
+                    "name": "hcmd_web_auth",
+                },
+            },
             "schemas": {
                 "AutoStatusSnapshot": {
                     "type": "object",
@@ -345,6 +497,22 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                         "events": {"type": "array", "items": {"type": "object"}},
                     },
                 },
-            }
+                "CommandsResponse": {
+                    "type": "object",
+                    "required": ["db_exists", "commands"],
+                    "properties": {
+                        "db_exists": {"type": "boolean"},
+                        "commands": {"type": "array", "items": {"type": "object"}},
+                    },
+                },
+                "AuthStatusResponse": {
+                    "type": "object",
+                    "required": ["authenticated", "token_configured"],
+                    "properties": {
+                        "authenticated": {"type": "boolean"},
+                        "token_configured": {"type": "boolean"},
+                    },
+                },
+            },
         },
     }

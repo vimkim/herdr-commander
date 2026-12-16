@@ -36,6 +36,10 @@ serve-dev2:
 setup:
     scripts/setup-web-unit.sh {{port}}
 
+# Ensure the 0o600 web write-auth token file exists without printing the secret.
+init-token:
+    uv run --locked hcmd-web --init-token
+
 # Check prerequisites, bind address, port, docs, and systemd unit for the status website.
 doctor:
     scripts/doctor-web.sh {{dev2_host}} {{port}}

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import http.cookiejar
 import json
+import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -9,12 +12,20 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from herdr_commander.auto_daemon import process_pending_operator_commands
 from herdr_commander.auto_store import AutoStore
-from herdr_commander.models import SpaceSnapshot, SubTabRollup
+from herdr_commander.models import CliError, SpaceSnapshot, SubTabRollup
+from herdr_commander.web_auth import (
+    ensure_web_token,
+    is_request_authorized,
+    sign_auth_cookie,
+    verify_token,
+)
 from herdr_commander.web_openapi import PUBLIC_API_ROUTES, build_openapi_spec
 from herdr_commander.web_server import ARCHIFY_THEME_DEFAULT, ARCHIFY_THEME_LIGHT, make_handler
 from herdr_commander.web_snapshot import (
     load_web_audit,
+    load_web_commands,
     load_web_decisions,
     load_web_events,
     load_web_spaces,
@@ -200,6 +211,8 @@ class WebServerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "auto.db"
             lock_path = Path(tmp) / "auto-daemon.lock"
+            token_path = Path(tmp) / "web-token"
+            token, _ = ensure_web_token(token_path)
             _seed_store(db_path)
 
             handler = make_handler(
@@ -208,6 +221,7 @@ class WebServerTests(unittest.TestCase):
                 architecture_path=DOCS_HTML,
                 index_html=(WEB_ASSETS / "index.html").read_text(encoding="utf-8"),
                 api_docs_html=(WEB_ASSETS / "api-docs.html").read_text(encoding="utf-8"),
+                token_path=token_path,
             )
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -267,6 +281,12 @@ class WebServerTests(unittest.TestCase):
                 with urllib.request.urlopen(base + "/api/decisions?scope=all") as resp:
                     dec_all = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(len(dec_all["decisions"]), 5)
+                dec_with_rec_id = next(
+                    d["id"] for d in dec_all["decisions"] if d["summary"] == "Decision item"
+                )
+                dec_offline_id = next(
+                    d["id"] for d in dec_all["decisions"] if d["summary"] == "Offline decision item"
+                )
 
                 with self.assertRaises(urllib.error.HTTPError) as ctx_400:
                     urllib.request.urlopen(base + "/api/status?decision_scope=invalid")
@@ -283,10 +303,425 @@ class WebServerTests(unittest.TestCase):
                     urllib.request.urlopen(req_post)
                 self.assertEqual(ctx_405.exception.code, 405)
                 ctx_405.exception.close()
+
+                # Auth status & unauthenticated POST -> 401
+                with urllib.request.urlopen(base + "/api/auth/status") as resp:
+                    auth_st = json.loads(resp.read().decode("utf-8"))
+                self.assertFalse(auth_st["authenticated"])
+                self.assertTrue(auth_st["token_configured"])
+
+                unauth_req = urllib.request.Request(
+                    base + "/api/decisions/1/act",
+                    data=json.dumps({"action": "accept_recommended"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_401:
+                    urllib.request.urlopen(unauth_req)
+                self.assertEqual(ctx_401.exception.code, 401)
+                ctx_401.exception.close()
+
+                # Login cookie flow + queue + cancel + logout
+                jar = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+                bad_login = urllib.request.Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"token": "wrong-token"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad_login:
+                    opener.open(bad_login)
+                self.assertEqual(ctx_bad_login.exception.code, 401)
+                ctx_bad_login.exception.close()
+
+                good_login = urllib.request.Request(
+                    base + "/api/auth/login",
+                    data=json.dumps({"token": token}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(good_login) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["authenticated"])
+
+                with opener.open(base + "/api/auth/status") as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["authenticated"])
+
+                # Enqueue accept_recommended on Decision with recommendation (w10, live)
+                act_req = urllib.request.Request(
+                    base + f"/api/decisions/{dec_with_rec_id}/act",
+                    data=json.dumps({"action": "accept_recommended"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(act_req) as resp:
+                    self.assertEqual(resp.status, 202)
+                    act_payload = json.loads(resp.read().decode("utf-8"))
+                cmd_id = act_payload["command"]["id"]
+                self.assertEqual(act_payload["command"]["status"], "pending")
+
+                # Duplicate pending command -> 409
+                dup_req = urllib.request.Request(
+                    base + f"/api/decisions/{dec_with_rec_id}/act",
+                    data=json.dumps({"action": "accept_recommended"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_dup:
+                    opener.open(dup_req)
+                self.assertEqual(ctx_dup.exception.code, 409)
+                ctx_dup.exception.close()
+
+                with urllib.request.urlopen(base + "/api/commands?status=pending") as resp:
+                    cmds_res = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(cmds_res["commands"]), 1)
+
+                # Cancel via Bearer token
+                cancel_req = urllib.request.Request(
+                    base + f"/api/commands/{cmd_id}/cancel",
+                    data=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {token}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(cancel_req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    cancelled = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(cancelled["command"]["status"], "cancelled")
+
+                # Second cancel -> 409
+                with self.assertRaises(urllib.error.HTTPError) as ctx_cancel2:
+                    urllib.request.urlopen(cancel_req)
+                self.assertEqual(ctx_cancel2.exception.code, 409)
+                ctx_cancel2.exception.close()
+
+                # Offline decision (w99): custom_reply -> 409, resolve_only -> 202
+                offline_send = urllib.request.Request(
+                    base + f"/api/decisions/{dec_offline_id}/act",
+                    data=json.dumps({"action": "custom_reply", "message": "hi"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_off:
+                    opener.open(offline_send)
+                self.assertEqual(ctx_off.exception.code, 409)
+                ctx_off.exception.close()
+
+                offline_resolve = urllib.request.Request(
+                    base + f"/api/decisions/{dec_offline_id}/act",
+                    data=json.dumps({"action": "resolve_only"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(offline_resolve) as resp:
+                    self.assertEqual(resp.status, 202)
+
+                # Logout clears cookie
+                logout_req = urllib.request.Request(
+                    base + "/api/auth/logout", data=b"{}", method="POST"
+                )
+                with opener.open(logout_req) as resp:
+                    self.assertEqual(resp.status, 200)
+                with opener.open(base + "/api/auth/status") as resp:
+                    self.assertFalse(json.loads(resp.read().decode("utf-8"))["authenticated"])
             finally:
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2)
+
+
+class _FakeQueueClient:
+    def __init__(self, snap_payload: dict[str, object], detections: dict[str, str] | None = None):
+        self._snap = snap_payload
+        self._detections = detections or {}
+
+    def snapshot(self) -> dict[str, object]:
+        return self._snap
+
+    def read_detection(self, pane_id: str) -> str:
+        return self._detections.get(pane_id, "")
+
+
+class WebAuthAndQueueTests(unittest.TestCase):
+    def test_token_auth_permissions_and_signing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "cfg" / "web-token"
+            token, created = ensure_web_token(tpath)
+            self.assertTrue(created)
+            mode = stat.S_IMODE(os.stat(tpath).st_mode)
+            self.assertEqual(mode, 0o600)
+            token2, created2 = ensure_web_token(tpath)
+            self.assertFalse(created2)
+            self.assertEqual(token, token2)
+            self.assertTrue(verify_token(token, token2))
+            self.assertFalse(verify_token("nope", token))
+            self.assertTrue(is_request_authorized({"Authorization": f"Bearer {token}"}, token))
+            sig = sign_auth_cookie(token)
+            self.assertTrue(is_request_authorized({"Cookie": f"hcmd_web_auth={sig}"}, token))
+            self.assertFalse(is_request_authorized({"Cookie": "hcmd_web_auth=bad"}, token))
+
+    def test_snapshot_excludes_commander_and_marks_label_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "auto.db"
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            store.set_commander_identity("w_cmd", "/tmp/cmd")
+            empty_rollup = SubTabRollup(
+                extra_tab_count=0,
+                extra_pane_count=0,
+                status_counts={},
+                any_blocked=False,
+                any_working=False,
+            )
+            store.sync_live_spaces(
+                [
+                    SpaceSnapshot(
+                        workspace_id="w_cmd",
+                        label="herdr-commander",
+                        number=1,
+                        focused=True,
+                        is_self=True,
+                        deleted_hint=False,
+                        primary_tab_id="t1",
+                        primary_tab_label="main",
+                        primary_pane=None,
+                        sub_tabs=empty_rollup,
+                        attention="idle",
+                        tabs=(),
+                    ),
+                    SpaceSnapshot(
+                        workspace_id="w10",
+                        label="new-task",
+                        number=2,
+                        focused=False,
+                        is_self=False,
+                        deleted_hint=False,
+                        primary_tab_id="t2",
+                        primary_tab_label="main",
+                        primary_pane=None,
+                        sub_tabs=empty_rollup,
+                        attention="idle",
+                        tabs=(),
+                    ),
+                ],
+                now=100.0,
+            )
+            store.add_decision(
+                summary="Commander decision should be hidden from live worker view",
+                workspace_id="w_cmd",
+                label="herdr-commander",
+                now=101.0,
+            )
+            store.add_decision(
+                summary="Old task decision on w10",
+                workspace_id="w10",
+                label="old-task",
+                recommendation="Run old option",
+                now=102.0,
+            )
+
+            snap = load_web_status(db_path, env={})
+            self.assertEqual([s["workspace_id"] for s in snap["spaces"]], ["w10"])
+            self.assertEqual(snap["summary"]["live_spaces"], 1)
+            self.assertEqual(len(snap["decisions"]), 1)
+            dec = snap["decisions"][0]
+            self.assertTrue(dec["label_mismatch"])
+            self.assertEqual(dec["current_label"], "new-task")
+            self.assertFalse(dec["can_dispatch"])
+            self.assertEqual(snap["summary"]["open_decisions_stale"], 1)
+            self.assertEqual(snap["summary"]["open_decisions_actionable"], 0)
+
+    def test_daemon_processes_accept_custom_resolve_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "auto.db"
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            store.set_commander_identity("w_cmd", "/tmp/cmd")
+            empty_rollup = SubTabRollup(
+                extra_tab_count=0,
+                extra_pane_count=0,
+                status_counts={},
+                any_blocked=False,
+                any_working=False,
+            )
+            store.sync_live_spaces(
+                [
+                    SpaceSnapshot(
+                        workspace_id="w10",
+                        label="task-one",
+                        number=2,
+                        focused=False,
+                        is_self=False,
+                        deleted_hint=False,
+                        primary_tab_id="t2",
+                        primary_tab_label="main",
+                        primary_pane=None,
+                        sub_tabs=empty_rollup,
+                        attention="idle",
+                        tabs=(),
+                    ),
+                    SpaceSnapshot(
+                        workspace_id="w20",
+                        label="task-two-renamed",
+                        number=3,
+                        focused=False,
+                        is_self=False,
+                        deleted_hint=False,
+                        primary_tab_id="t3",
+                        primary_tab_label="main",
+                        primary_pane=None,
+                        sub_tabs=empty_rollup,
+                        attention="idle",
+                        tabs=(),
+                    ),
+                ],
+                now=100.0,
+            )
+            store.set_space_paused(
+                "w10", paused=True, reason="auto_escalate:escalate_human", now=105.0
+            )
+            dec_ok = store.add_decision(
+                summary="Proceed with option A?",
+                workspace_id="w10",
+                label="task-one",
+                recommendation="Run option A",
+                now=110.0,
+            )
+            dec_stale = store.add_decision(
+                summary="Old prompt",
+                workspace_id="w20",
+                label="task-two-old",
+                recommendation="Do old thing",
+                now=111.0,
+            )
+            dec_resolve = store.add_decision(
+                summary="Already handled",
+                workspace_id="w99",
+                label="gone",
+                now=112.0,
+            )
+
+            # Missing recommendation rejects accept_recommended before enqueueing resolve_only
+            with self.assertRaises(CliError) as ctx_empty:
+                store.enqueue_operator_command(
+                    decision_id=dec_resolve.id, action="accept_recommended", now=121.5
+                )
+            self.assertEqual(ctx_empty.exception.code, "NO_RECOMMENDATION")
+
+            cmd_ok = store.enqueue_operator_command(
+                decision_id=dec_ok.id, action="accept_recommended", now=120.0
+            )
+            cmd_stale = store.enqueue_operator_command(
+                decision_id=dec_stale.id, action="accept_recommended", now=121.0
+            )
+            cmd_res = store.enqueue_operator_command(
+                decision_id=dec_resolve.id, action="resolve_only", now=122.0
+            )
+
+            raw_snap = {
+                "workspaces": [
+                    {
+                        "workspace_id": "w_cmd",
+                        "number": 1,
+                        "label": "herdr-commander",
+                        "focused": True,
+                    },
+                    {
+                        "workspace_id": "w10",
+                        "number": 2,
+                        "label": "task-one",
+                        "focused": False,
+                    },
+                    {
+                        "workspace_id": "w20",
+                        "number": 3,
+                        "label": "task-two-renamed",
+                        "focused": False,
+                    },
+                ],
+                "tabs": [
+                    {"tab_id": "t1", "workspace_id": "w_cmd", "label": "main", "number": 1},
+                    {"tab_id": "t2", "workspace_id": "w10", "label": "main", "number": 1},
+                    {"tab_id": "t3", "workspace_id": "w20", "label": "main", "number": 1},
+                ],
+                "panes": [
+                    {"pane_id": "w_cmd:p1", "tab_id": "t1", "cwd": tmp},
+                    {"pane_id": "w10:p1", "tab_id": "t2", "cwd": tmp},
+                    {"pane_id": "w20:p1", "tab_id": "t3", "cwd": tmp},
+                ],
+                "agents": [
+                    {"pane_id": "w_cmd:p1", "agent": "agy", "agent_status": "idle"},
+                    {"pane_id": "w10:p1", "agent": "claude", "agent_status": "idle"},
+                    {"pane_id": "w20:p1", "agent": "claude", "agent_status": "idle"},
+                ],
+                "layouts": [],
+            }
+            sent_prompts: list[tuple[str, str]] = []
+
+            def _fake_prompt(pid: str, prompt: str, **_kw: object) -> dict[str, object]:
+                sent_prompts.append((pid, prompt))
+                return {"status": "working"}
+
+            client = _FakeQueueClient(raw_snap)
+            outcomes = process_pending_operator_commands(
+                store,
+                client,  # type: ignore[arg-type]
+                prompt_fn=_fake_prompt,
+                now=130.0,
+            )
+            by_id = {o["id"]: o for o in outcomes}
+            self.assertEqual(by_id[cmd_res["id"]]["status"], "dispatched")
+            self.assertEqual(by_id[cmd_ok["id"]]["status"], "dispatched")
+            self.assertEqual(by_id[cmd_stale["id"]]["status"], "failed")
+            self.assertIn("label_mismatch", by_id[cmd_stale["id"]]["error"])
+            self.assertEqual(len(sent_prompts), 1)
+            self.assertEqual(sent_prompts[0][0], "w10:p1")
+            self.assertIn("Run option A", sent_prompts[0][1])
+
+            # Test custom_reply deferral while agent is busy, then dispatch when idle
+            dec_custom = store.add_decision(
+                summary="Need custom instruction",
+                workspace_id="w10",
+                label="task-one",
+                now=135.0,
+            )
+            cmd_custom = store.enqueue_operator_command(
+                decision_id=dec_custom.id,
+                action="custom_reply",
+                message="Please run just check",
+                now=136.0,
+            )
+            raw_snap["agents"][1]["agent_status"] = "working"
+            defer_out = process_pending_operator_commands(
+                store,
+                _FakeQueueClient(raw_snap),  # type: ignore[arg-type]
+                prompt_fn=_fake_prompt,
+                now=140.0,
+            )
+            self.assertEqual(defer_out[0]["status"], "pending")
+            self.assertIn("waiting:", defer_out[0]["error"])
+
+            raw_snap["agents"][1]["agent_status"] = "idle"
+            done_out = process_pending_operator_commands(
+                store,
+                _FakeQueueClient(raw_snap),  # type: ignore[arg-type]
+                prompt_fn=_fake_prompt,
+                now=145.0,
+            )
+            self.assertEqual(done_out[0]["id"], cmd_custom["id"])
+            self.assertEqual(done_out[0]["status"], "dispatched")
+            self.assertEqual(sent_prompts[1], ("w10:p1", "Please run just check"))
+
+            binding_w10 = store.get_space_binding("w10") or store.resolve_space_binding("w10")
+            self.assertFalse(binding_w10.paused)
+            open_left = store.list_decisions(status="open")
+            self.assertEqual([d.id for d in open_left], [dec_stale.id])
+            cmds = load_web_commands(db_path)["commands"]
+            self.assertEqual(len(cmds), 4)
 
 
 if __name__ == "__main__":

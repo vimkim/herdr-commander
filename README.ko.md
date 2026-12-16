@@ -169,8 +169,9 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | 출력 모드 판별 및 `human`, `plain`, `json` 포매터 |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` 및 `hcmd-auto` CLI 진입점 |
 | [`src/herdr_commander/web_snapshot.py`](./src/herdr_commander/web_snapshot.py) | 읽기 전용 SQLite WAL(`mode=ro`) 및 설정 스냅샷 로더 |
+| [`src/herdr_commander/web_auth.py`](./src/herdr_commander/web_auth.py) | 쓰기 토큰(`~/.config/herdr-commander/web-token`), HMAC 쿠키 서명, 요청 인증 검증 |
 | [`src/herdr_commander/web_openapi.py`](./src/herdr_commander/web_openapi.py) | `/openapi.json`용 OpenAPI 3.1.0 명세 생성기 |
-| [`src/herdr_commander/web_server.py`](./src/herdr_commander/web_server.py) | 상태 화면, JSON API, `/architecture`, `/api-docs`를 제공하는 `hcmd-web` HTTP 서버 (기본 포트 `8776`) |
+| [`src/herdr_commander/web_server.py`](./src/herdr_commander/web_server.py) | 상태 화면, JSON API, `/architecture`, `/api-docs`, 토큰 인증 기반 명령 큐를 제공하는 `hcmd-web` HTTP 서버 (기본 포트 `8776`) |
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Commander 스킬 안내 전용 가이드 |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | 비동기 워크스페이스 초기화, 중복 검사, `--handoff` 인계 스킬 |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | `hcmd check` 브리핑을 보여 주고 사용자 결정을 전달하는 수동 점검 스킬 |
@@ -182,11 +183,13 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 
 ## 상태 웹사이트 (`hcmd-web`)
 
-`hcmd-web`은 `~/.local/state/herdr-commander/auto.db`와 `~/.config/herdr-commander/config.toml`을 읽기 전용으로 조회해 포트 `8776`(`http://192.168.4.2:8776/`)에서 상태 화면을 제공합니다. 데몬 상태, 미해결·해결 결정 목록, Space별 서킷 브레이커, PR 동기화 횟수, 최근 감사 로그, 활동 이벤트를 표시합니다.
+`hcmd-web`은 `~/.local/state/herdr-commander/auto.db`와 `~/.config/herdr-commander/config.toml`을 조회해 포트 `8776`(`http://192.168.4.2:8776/`)에서 상태 화면을 제공합니다. 데몬 상태, 미해결·해결 결정 목록(기본 활성 Space 표시, 과거 포함 토글), Space별 서킷 브레이커, PR 동기화 횟수, 최근 감사 로그, 활동 이벤트, 웹 명령 큐를 표시합니다.
 
+- 쓰기 동작(권장안대로 진행, 직접 지시 전송, 해결 처리, 대기 취소)은 `~/.config/herdr-commander/web-token`(`0600`) 토큰 인증이 필요합니다.
+- 웹 서버는 `operator_commands` 큐 테이블에만 기록하며, `herdr-commander-auto.service`가 5초 내 현재 Space 라벨 일치·`busy_bg`·입력창 초안을 검증한 뒤 실제 전송하고 결정을 닫습니다.
 - 구조 설명 페이지: `/architecture` ([`docs/architecture.archify.md`](./docs/architecture.archify.md)에서 생성)
 - API 문서: `/api-docs` (Scalar UI) · `/openapi.json` (OpenAPI 3.1.0)
-- JSON 엔드포인트: `/healthz`, `/api/status`, `/api/decisions`, `/api/spaces`, `/api/audit`, `/api/events`
+- 엔드포인트: `/healthz`, `/api/status`, `/api/decisions`, `/api/spaces`, `/api/audit`, `/api/events`, `/api/commands`, `/api/auth/*`, `POST /api/decisions/{id}/act`, `POST /api/commands/{id}/cancel`
 
 새 호스트에서 설치하고 켜는 순서:
 

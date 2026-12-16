@@ -248,6 +248,52 @@ def _decision_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _query_commands(
+    conn: sqlite3.Connection,
+    *,
+    status: str | None = None,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    if not _table_exists(conn, "operator_commands"):
+        return []
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status and status != "all":
+        clauses.append("status = ?")
+        params.append(status)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"SELECT * FROM operator_commands {where} ORDER BY id DESC LIMIT ?"
+    rows = conn.execute(sql, (*params, max(1, min(limit, 500)))).fetchall()
+    return [
+        {
+            "id": int(row["id"]),
+            "decision_id": (int(row["decision_id"]) if row["decision_id"] is not None else None),
+            "workspace_id": row["workspace_id"],
+            "binding_key": row["binding_key"],
+            "expected_label": row["expected_label"],
+            "action": str(row["action"]),
+            "message": row["message"],
+            "status": str(row["status"]),
+            "error": row["error"],
+            "source": str(row["source"]),
+            "created_at": round(float(row["created_at"]), 3),
+            "updated_at": round(float(row["updated_at"]), 3),
+            "processed_at": (
+                round(float(row["processed_at"]), 3) if row["processed_at"] is not None else None
+            ),
+        }
+        for row in rows
+    ]
+
+
 def _query_decisions(
     conn: sqlite3.Connection,
     *,
@@ -255,13 +301,29 @@ def _query_decisions(
     category: str | None = None,
     workspace_id: str | None = None,
     scope: str = "live",
+    exclude_workspace_id: str | None = None,
     limit: int = 100,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     live_rows = conn.execute(
-        "SELECT binding_key, workspace_id FROM space_bindings WHERE workspace_id IS NOT NULL"
+        "SELECT binding_key, workspace_id, label FROM space_bindings "
+        "WHERE workspace_id IS NOT NULL AND (? IS NULL OR workspace_id != ?)",
+        (exclude_workspace_id, exclude_workspace_id),
     ).fetchall()
-    live_ws = {str(r["workspace_id"]) for r in live_rows if r["workspace_id"]}
-    live_bk = {str(r["binding_key"]) for r in live_rows if r["binding_key"]}
+    live_by_ws: dict[str, str | None] = {}
+    live_by_bk: dict[str, tuple[str | None, str | None]] = {}
+    for r in live_rows:
+        ws_val = str(r["workspace_id"])
+        lbl_val = str(r["label"]) if r["label"] else None
+        bk_val = str(r["binding_key"]) if r["binding_key"] else None
+        live_by_ws[ws_val] = lbl_val
+        if bk_val:
+            live_by_bk[bk_val] = (ws_val, lbl_val)
+
+    pending_by_dec: dict[int, dict[str, Any]] = {}
+    for cmd in _query_commands(conn, status="pending", limit=200):
+        did = cmd.get("decision_id")
+        if did is not None and did not in pending_by_dec:
+            pending_by_dec[int(did)] = cmd
 
     clauses: list[str] = []
     params: list[Any] = []
@@ -276,10 +338,13 @@ def _query_decisions(
         params.append(workspace_id)
     if scope == "live":
         clauses.append(
-            "EXISTS (SELECT 1 FROM space_bindings sb WHERE sb.workspace_id IS NOT NULL "
+            "EXISTS (SELECT 1 FROM space_bindings sb "
+            "WHERE sb.workspace_id IS NOT NULL "
+            "AND (? IS NULL OR sb.workspace_id != ?) "
             "AND (sb.workspace_id = decisions.workspace_id "
             "OR sb.binding_key = decisions.binding_key))"
         )
+        params.extend([exclude_workspace_id, exclude_workspace_id])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = f"SELECT * FROM decisions {where} ORDER BY updated_at DESC, id DESC LIMIT ?"
     rows = conn.execute(sql, (*params, max(1, min(limit, 500)))).fetchall()
@@ -288,32 +353,37 @@ def _query_decisions(
         item = _decision_to_dict(row)
         ws = item["workspace_id"]
         bk = item["binding_key"]
-        item["live"] = bool((ws and ws in live_ws) or (bk and bk in live_bk))
+        is_live = False
+        current_label: str | None = None
+        if ws and ws in live_by_ws:
+            is_live = True
+            current_label = live_by_ws[ws]
+        elif bk and bk in live_by_bk:
+            is_live = True
+            current_label = live_by_bk[bk][1]
+        exp_label = (item["label"] or "").strip()
+        cur_label_clean = (current_label or "").strip()
+        label_mismatch = bool(
+            is_live and exp_label and cur_label_clean and exp_label != cur_label_clean
+        )
+        item["live"] = is_live
+        item["current_label"] = current_label
+        item["label_mismatch"] = label_mismatch
+        item["can_dispatch"] = bool(item["status"] == "open" and is_live and not label_mismatch)
+        item["pending_command"] = pending_by_dec.get(int(item["id"]))
         items.append(item)
     items.sort(
         key=lambda d: (
             0 if d["status"] == "open" else 1,
+            0 if d["can_dispatch"] else 1,
             _DECISION_CATEGORY_ORDER.get(d["category"], 9),
             -d["updated_at"],
             -d["id"],
         )
     )
 
-    counts_rows = conn.execute(
-        """
-        SELECT
-            status,
-            category,
-            EXISTS (
-                SELECT 1 FROM space_bindings sb
-                WHERE sb.workspace_id IS NOT NULL
-                  AND (sb.workspace_id = decisions.workspace_id
-                       OR sb.binding_key = decisions.binding_key)
-            ) AS is_live,
-            COUNT(*) AS cnt
-        FROM decisions
-        GROUP BY status, category, is_live
-        """
+    all_dec_rows = conn.execute(
+        "SELECT status, category, workspace_id, binding_key, label FROM decisions"
     ).fetchall()
     by_category: dict[str, int] = {"blocked": 0, "approval": 0, "decision": 0, "escalation": 0}
     live_by_category: dict[str, int] = {
@@ -324,21 +394,40 @@ def _query_decisions(
     }
     open_total = 0
     open_live_total = 0
+    open_actionable_total = 0
+    open_stale_total = 0
     resolved_total = 0
-    for r in counts_rows:
-        cnt = int(r["cnt"])
-        if r["status"] == "open":
-            open_total += cnt
-            cat = str(r["category"])
-            by_category[cat] = by_category.get(cat, 0) + cnt
-            if bool(r["is_live"]):
-                open_live_total += cnt
-                live_by_category[cat] = live_by_category.get(cat, 0) + cnt
-        else:
-            resolved_total += cnt
+    for r in all_dec_rows:
+        if r["status"] != "open":
+            resolved_total += 1
+            continue
+        open_total += 1
+        cat = str(r["category"])
+        by_category[cat] = by_category.get(cat, 0) + 1
+        ws = r["workspace_id"]
+        bk = r["binding_key"]
+        is_live = False
+        cur_lbl: str | None = None
+        if ws and str(ws) in live_by_ws:
+            is_live = True
+            cur_lbl = live_by_ws[str(ws)]
+        elif bk and str(bk) in live_by_bk:
+            is_live = True
+            cur_lbl = live_by_bk[str(bk)][1]
+        if is_live:
+            open_live_total += 1
+            live_by_category[cat] = live_by_category.get(cat, 0) + 1
+            exp_lbl = str(r["label"] or "").strip()
+            cur_lbl_clean = str(cur_lbl or "").strip()
+            if exp_lbl and cur_lbl_clean and exp_lbl != cur_lbl_clean:
+                open_stale_total += 1
+            else:
+                open_actionable_total += 1
     return items, {
         "open_total": open_total,
         "open_live_total": open_live_total,
+        "open_actionable_total": open_actionable_total,
+        "open_stale_total": open_stale_total,
         "open_offline_total": open_total - open_live_total,
         "resolved_total": resolved_total,
         "open_by_category": by_category,
@@ -351,15 +440,23 @@ def _query_spaces(
     meta: Mapping[str, str],
     *,
     scope: str = "live",
+    exclude_workspace_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     max_consecutive = _safe_int(meta.get("cb_max_consecutive"), DEFAULT_AUTO_MAX_CONSECUTIVE)
     cb_rows = conn.execute("SELECT * FROM circuit_breaker_spaces").fetchall()
     cb_by_ws: dict[str, sqlite3.Row] = {str(r["workspace_id"]): r for r in cb_rows}
 
-    where = "WHERE workspace_id IS NOT NULL" if scope == "live" else ""
-    binding_rows = conn.execute(
-        f"SELECT * FROM space_bindings {where} ORDER BY last_seen_at DESC"
-    ).fetchall()
+    if scope == "live":
+        binding_rows = conn.execute(
+            "SELECT * FROM space_bindings "
+            "WHERE workspace_id IS NOT NULL AND (? IS NULL OR workspace_id != ?) "
+            "ORDER BY last_seen_at DESC",
+            (exclude_workspace_id, exclude_workspace_id),
+        ).fetchall()
+    else:
+        binding_rows = conn.execute(
+            "SELECT * FROM space_bindings ORDER BY last_seen_at DESC"
+        ).fetchall()
 
     spaces: list[dict[str, Any]] = []
     seen_ws: set[str] = set()
@@ -460,7 +557,8 @@ def _query_spaces(
 
     live_rows = conn.execute(
         "SELECT attention, paused, excluded, workspace_id FROM space_bindings "
-        "WHERE workspace_id IS NOT NULL"
+        "WHERE workspace_id IS NOT NULL AND (? IS NULL OR workspace_id != ?)",
+        (exclude_workspace_id, exclude_workspace_id),
     ).fetchall()
     live_total = len(live_rows)
     working_count = sum(1 for r in live_rows if r["attention"] == "working")
@@ -643,7 +741,10 @@ def _empty_status(
             "tripped_prs": 0,
             "open_decisions": 0,
             "open_decisions_live": 0,
+            "open_decisions_actionable": 0,
+            "open_decisions_stale": 0,
             "open_decisions_offline": 0,
+            "pending_commands": 0,
             "resolved_decisions": 0,
             "open_by_category": {
                 "blocked": 0,
@@ -663,6 +764,7 @@ def _empty_status(
         "prs": [],
         "recent_audit": [],
         "recent_events": [],
+        "recent_commands": [],
     }
 
 
@@ -685,15 +787,24 @@ def load_web_status(
 
     with _connect_readonly(db_path) as conn:
         meta = _read_meta(conn)
+        cmd_ws = meta.get("commander_workspace_id") or None
         cfg = _read_config(conn)
         daemon = _read_daemon_health(conn, meta, db_path, lock_path)
         decisions, dec_summary = _query_decisions(
-            conn, status=decision_status, scope=decision_scope, limit=100
+            conn,
+            status=decision_status,
+            scope=decision_scope,
+            exclude_workspace_id=cmd_ws,
+            limit=100,
         )
-        spaces, space_summary = _query_spaces(conn, meta, scope=spaces_scope)
+        spaces, space_summary = _query_spaces(
+            conn, meta, scope=spaces_scope, exclude_workspace_id=cmd_ws
+        )
         prs = _query_prs(conn, meta)
         recent_audit = _query_audit(conn, limit=audit_limit)
         recent_events = _query_events(conn, limit=events_limit)
+        recent_commands = _query_commands(conn, status="all", limit=40)
+        pending_count = sum(1 for c in _query_commands(conn, status="pending", limit=200))
 
     launcher_info = _resolve_launcher_info(cfg, env)
     effective_mode = _compute_effective_mode(cfg, bool(daemon["running"]))
@@ -719,7 +830,10 @@ def load_web_status(
             "tripped_prs": tripped_prs,
             "open_decisions": dec_summary["open_total"],
             "open_decisions_live": dec_summary["open_live_total"],
+            "open_decisions_actionable": dec_summary["open_actionable_total"],
+            "open_decisions_stale": dec_summary["open_stale_total"],
             "open_decisions_offline": dec_summary["open_offline_total"],
+            "pending_commands": pending_count,
             "resolved_decisions": dec_summary["resolved_total"],
             "open_by_category": dec_summary["open_by_category"],
             "open_live_by_category": dec_summary["open_live_by_category"],
@@ -729,6 +843,7 @@ def load_web_status(
         "prs": prs,
         "recent_audit": recent_audit,
         "recent_events": recent_events,
+        "recent_commands": recent_commands,
     }
 
 
@@ -749,18 +864,23 @@ def load_web_decisions(
             "decisions": [],
             "open_total": 0,
             "open_live_total": 0,
+            "open_actionable_total": 0,
+            "open_stale_total": 0,
             "open_offline_total": 0,
             "resolved_total": 0,
             "open_by_category": dict(empty_cats),
             "open_live_by_category": dict(empty_cats),
         }
     with _connect_readonly(db_path) as conn:
+        meta = _read_meta(conn)
+        cmd_ws = meta.get("commander_workspace_id") or None
         items, summary = _query_decisions(
             conn,
             status=status,
             category=category,
             workspace_id=workspace_id,
             scope=scope,
+            exclude_workspace_id=cmd_ws,
             limit=limit,
         )
     return {"db_exists": True, "decisions": items, **summary}
@@ -772,9 +892,24 @@ def load_web_spaces(db_path: Path, *, scope: str = "live") -> dict[str, Any]:
         return {"db_exists": False, "spaces": [], "prs": [], "summary": {}}
     with _connect_readonly(db_path) as conn:
         meta = _read_meta(conn)
-        spaces, space_summary = _query_spaces(conn, meta, scope=scope)
+        cmd_ws = meta.get("commander_workspace_id") or None
+        spaces, space_summary = _query_spaces(conn, meta, scope=scope, exclude_workspace_id=cmd_ws)
         prs = _query_prs(conn, meta)
     return {"db_exists": True, "spaces": spaces, "prs": prs, "summary": space_summary}
+
+
+def load_web_commands(
+    db_path: Path,
+    *,
+    status: str = "all",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Return recent queued/processed operator commands."""
+    if not db_path.is_file():
+        return {"db_exists": False, "commands": []}
+    with _connect_readonly(db_path) as conn:
+        items = _query_commands(conn, status=status, limit=limit)
+    return {"db_exists": True, "commands": items}
 
 
 def load_web_audit(

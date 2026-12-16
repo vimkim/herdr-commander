@@ -6,6 +6,7 @@ import argparse
 import errno
 import json
 import os
+import re
 import signal
 import sqlite3
 import sys
@@ -16,15 +17,31 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
 
+from .auto_store import AutoStore
+from .models import CliError
+from .web_auth import (
+    AUTH_COOKIE_NAME,
+    ensure_web_token,
+    is_request_authorized,
+    load_web_token,
+    resolve_web_token_path,
+    sign_auth_cookie,
+    verify_token,
+)
 from .web_openapi import build_openapi_spec
 from .web_snapshot import (
     default_web_paths,
     load_web_audit,
+    load_web_commands,
     load_web_decisions,
     load_web_events,
     load_web_spaces,
     load_web_status,
 )
+
+_DECISION_ACT_RE = re.compile(r"^/api/decisions/(\d+)/act$")
+_COMMAND_CANCEL_RE = re.compile(r"^/api/commands/(\d+)/cancel$")
+_MAX_POST_BYTES = 65536
 
 # Archify explainers start in 'auto' (system) theme. Serve them in light theme by default.
 ARCHIFY_THEME_DEFAULT = "let theme = 'auto';"
@@ -84,8 +101,10 @@ def make_handler(
     architecture_path: Path | None,
     index_html: str,
     api_docs_html: str,
+    token_path: Path | None = None,
 ):
-    """Build an HTTP request handler serving the read-only `hcmd auto` status UI and API."""
+    """Build an HTTP request handler serving the `hcmd auto` status UI and API."""
+    resolved_token_path = token_path or resolve_web_token_path()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "hcmd-web"
@@ -155,6 +174,23 @@ def make_handler(
                     workspace = query.get("workspace") or None
                     limit = _parse_int_param(query, "limit", 50)
                     self._send_json(load_web_events(db_path, workspace_id=workspace, limit=limit))
+                elif path == "/api/commands":
+                    status = _parse_enum_param(
+                        query,
+                        "status",
+                        "all",
+                        ("all", "pending", "dispatched", "failed", "cancelled"),
+                    )
+                    limit = _parse_int_param(query, "limit", 50)
+                    self._send_json(load_web_commands(db_path, status=status, limit=limit))
+                elif path == "/api/auth/status":
+                    expected = load_web_token(resolved_token_path)
+                    self._send_json(
+                        {
+                            "authenticated": is_request_authorized(self.headers, expected),
+                            "token_configured": expected is not None,
+                        }
+                    )
                 elif path == "/openapi.json":
                     host_hdr = self.headers.get("Host")
                     server_url = f"http://{host_hdr}" if host_hdr else None
@@ -185,6 +221,8 @@ def make_handler(
                 "/api/spaces",
                 "/api/audit",
                 "/api/events",
+                "/api/commands",
+                "/api/auth/status",
                 "/openapi.json",
                 "/api-docs",
                 "/api-docs.html",
@@ -209,7 +247,179 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _read_json_body(self) -> dict[str, object]:
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise ValueError("invalid Content-Length") from exc
+            if length < 0 or length > _MAX_POST_BYTES:
+                raise ValueError("request body too large")
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("invalid JSON body") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            return parsed
+
+        def _require_auth(self) -> bool:
+            expected = load_web_token(resolved_token_path)
+            if expected is None:
+                self._send_json(
+                    {"error": "write token not configured"},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+                return False
+            if not is_request_authorized(self.headers, expected):
+                self._send_json(
+                    {"error": "authentication required"},
+                    status=HTTPStatus.UNAUTHORIZED,
+                )
+                return False
+            return True
+
         def do_POST(self) -> None:  # noqa: N802
+            path, _query = self._split()
+            if path == "/api/auth/login":
+                try:
+                    body = self._read_json_body()
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                expected = load_web_token(resolved_token_path)
+                if expected is None:
+                    self._send_json(
+                        {"error": "write token not configured"},
+                        status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                    return
+                token_raw = body.get("token")
+                candidate = str(token_raw) if isinstance(token_raw, str) else None
+                if not verify_token(candidate, expected):
+                    self._send_json({"error": "invalid token"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                sig = sign_auth_cookie(expected)
+                cookie = (
+                    f"{AUTH_COOKIE_NAME}={sig}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
+                )
+                self._send_json(
+                    {"ok": True, "authenticated": True},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                return
+
+            if path == "/api/auth/logout":
+                cookie = f"{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                self._send_json(
+                    {"ok": True, "authenticated": False},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                return
+
+            act_match = _DECISION_ACT_RE.match(path)
+            if act_match:
+                if not self._require_auth():
+                    return
+                dec_id = int(act_match.group(1))
+                try:
+                    body = self._read_json_body()
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                action = body.get("action")
+                message = body.get("message")
+                if not isinstance(action, str):
+                    self._send_json(
+                        {"error": "'action' must be a string"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if message is not None and not isinstance(message, str):
+                    self._send_json(
+                        {"error": "'message' must be a string"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                if action in ("accept_recommended", "custom_reply") and db_path.is_file():
+                    snap = load_web_decisions(db_path, status="all", scope="all", limit=500)
+                    match_dec = next(
+                        (d for d in snap["decisions"] if int(d["id"]) == dec_id),
+                        None,
+                    )
+                    if match_dec is not None and match_dec["status"] == "open":
+                        if not match_dec["live"]:
+                            self._send_json(
+                                {"error": "target Space is offline; use resolve_only"},
+                                status=HTTPStatus.CONFLICT,
+                            )
+                            return
+                        if match_dec["label_mismatch"]:
+                            self._send_json(
+                                {
+                                    "error": (
+                                        "Space label changed since decision was recorded; "
+                                        "use resolve_only"
+                                    )
+                                },
+                                status=HTTPStatus.CONFLICT,
+                            )
+                            return
+
+                try:
+                    store = AutoStore(db_path)
+                    store.ensure_schema()
+                    cmd = store.enqueue_operator_command(
+                        decision_id=dec_id,
+                        action=action,
+                        message=message,
+                        source="web",
+                    )
+                except CliError as exc:
+                    status_code = HTTPStatus.BAD_REQUEST
+                    if exc.code == "DECISION_NOT_FOUND":
+                        status_code = HTTPStatus.NOT_FOUND
+                    elif exc.code in ("DECISION_NOT_OPEN", "COMMAND_ALREADY_PENDING"):
+                        status_code = HTTPStatus.CONFLICT
+                    self._send_json(
+                        {"error": exc.message, "code": exc.code},
+                        status=status_code,
+                    )
+                    return
+                except (sqlite3.Error, OSError) as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self._send_json({"ok": True, "command": cmd}, status=HTTPStatus.ACCEPTED)
+                return
+
+            cancel_match = _COMMAND_CANCEL_RE.match(path)
+            if cancel_match:
+                if not self._require_auth():
+                    return
+                cmd_id = int(cancel_match.group(1))
+                try:
+                    store = AutoStore(db_path)
+                    store.ensure_schema()
+                    cmd = store.cancel_operator_command(cmd_id)
+                except CliError as exc:
+                    status_code = (
+                        HTTPStatus.NOT_FOUND
+                        if exc.code == "COMMAND_NOT_FOUND"
+                        else HTTPStatus.CONFLICT
+                    )
+                    self._send_json({"error": exc.message, "code": exc.code}, status=status_code)
+                    return
+                except (sqlite3.Error, OSError) as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self._send_json({"ok": True, "command": cmd})
+                return
+
+            if path.startswith("/api/"):
+                self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", "not found\n")
+                return
             self._method_not_allowed()
 
         def do_PUT(self) -> None:  # noqa: N802
@@ -230,16 +440,32 @@ def make_handler(
             payload: object,
             *,
             status: HTTPStatus = HTTPStatus.OK,
+            extra_headers: dict[str, str] | None = None,
         ) -> None:
             body = json.dumps(payload, ensure_ascii=False)
-            self._send(status, "application/json; charset=utf-8", body)
+            self._send(
+                status,
+                "application/json; charset=utf-8",
+                body,
+                extra_headers=extra_headers,
+            )
 
-        def _send(self, status: HTTPStatus, content_type: str, body: str) -> None:
+        def _send(
+            self,
+            status: HTTPStatus,
+            content_type: str,
+            body: str,
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             data = body.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
@@ -272,12 +498,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="archify explainer HTML served at /architecture (default: ./docs/architecture.html)",
     )
+    parser.add_argument(
+        "--token-file",
+        type=Path,
+        default=None,
+        help="path to write-auth token file (default: ~/.config/herdr-commander/web-token)",
+    )
+    parser.add_argument(
+        "--init-token",
+        action="store_true",
+        help="ensure the 0o600 write-auth token file exists, print its path, and exit",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Start the `hcmd auto` read-only status HTTP server."""
+    """Start the `hcmd auto` status HTTP server."""
     args = parse_args(argv)
+    token_path = (
+        args.token_file.expanduser().resolve()
+        if args.token_file is not None
+        else resolve_web_token_path()
+    )
+    _, created = ensure_web_token(token_path)
+    if args.init_token:
+        state_word = "created" if created else "ready"
+        print(f"hcmd-web: write token {state_word} at {token_path} (mode 0600)")
+        return 0
+
     default_db, default_lock = default_web_paths()
     db_path = args.db.expanduser().resolve() if args.db is not None else default_db
     if args.lock is not None:
@@ -300,6 +548,7 @@ def main(argv: list[str] | None = None) -> int:
         architecture_path=arch_path,
         index_html=index_html,
         api_docs_html=api_docs_html,
+        token_path=token_path,
     )
     try:
         server = ThreadingHTTPServer((args.host, args.port), handler_cls)

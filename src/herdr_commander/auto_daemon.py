@@ -16,6 +16,7 @@ from .auto_decider import run_auto_decide_cycle
 from .auto_store import (
     AutoStore,
     acquire_daemon_lock,
+    binding_key_for_space,
     format_epoch_hm,
     install_stop_signal_handlers,
     is_commander_self_space,
@@ -28,6 +29,7 @@ from .config import load_commander_config, resolve_config_path, resolve_decider_
 from .formatters import OutputMode, format_auto_report
 from .herdr_client import (
     HerdrSocketClient,
+    agent_prompt,
     list_handoff_files,
     load_handoff_state,
     notify_hermes,
@@ -51,8 +53,17 @@ from .models import (
     RebindResult,
     SpaceSnapshot,
 )
-from .orchestrate import compact_peek_text, read_pane_with_fallback
+from .orchestrate import (
+    PromptAgentFn,
+    SendKeysFn,
+    compact_peek_text,
+    execute_send,
+    read_pane_with_fallback,
+)
 from .snapshot import (
+    classify_agy_detection,
+    classify_claude_detection,
+    has_non_empty_prompt_buffer,
     parse_snapshot,
     parse_workspace_tabs,
     verify_agent_busy,
@@ -61,6 +72,8 @@ from .snapshot import (
 
 _BACKOFF_SCHEDULE = (2.0, 5.0, 10.0, 30.0)
 _SYSTEMD_UNIT_NAME = "herdr-commander-auto.service"
+_OPERATOR_QUEUE_POLL_SECONDS = 5.0
+_IDLE_SYNC_INTERVAL_SECONDS = 30.0
 
 
 def resolve_daemon_socket_path(explicit_socket: str | None, env: Mapping[str, str]) -> str:
@@ -303,6 +316,259 @@ def run_auto_daemon_cycle(
     return rebind, raw_snap, spaces
 
 
+def _reset_space_circuit_breaker(store: AutoStore, workspace_id: str, now: float) -> None:
+    def _mut(state: Any) -> tuple[Any, list[dict[str, Any]], None]:
+        spaces = dict(state.spaces_map())
+        if workspace_id in spaces:
+            sp = spaces[workspace_id]
+            spaces[workspace_id] = type(sp)(
+                workspace_id=sp.workspace_id,
+                consecutive=0,
+                tripped=False,
+                last_action="operator_web_reset",
+                last_reason="operator_command",
+                last_outcome="reset",
+                updated_at=now,
+            )
+            state = type(state)(
+                schema_version=state.schema_version,
+                max_consecutive=state.max_consecutive,
+                max_pr_sync=state.max_pr_sync,
+                updated_at=now,
+                spaces=spaces,
+                prs=state.prs_map(),
+            )
+        return state, None, None
+
+    store.mutate_auto_state(_mut)
+
+
+def process_pending_operator_commands(
+    store: AutoStore,
+    client: HerdrSocketClient,
+    *,
+    self_workspace_id: str | None = None,
+    prompt_fn: PromptAgentFn = agent_prompt,
+    send_keys: SendKeysFn | None = None,
+    now: float | None = None,
+    busy_timeout_seconds: float = 300.0,
+) -> list[dict[str, Any]]:
+    """Process queued web/operator commands with live Herdr and stale-label validation."""
+    pending = store.list_operator_commands(status="pending", limit=20)
+    if not pending:
+        return []
+    ts = time.time() if now is None else now
+    outcomes: list[dict[str, Any]] = []
+
+    send_queue: list[dict[str, Any]] = []
+    for cmd in pending:
+        if cmd["action"] == "resolve_only":
+            dec_id = cmd.get("decision_id")
+            if dec_id is not None:
+                try:
+                    store.resolve_decisions(
+                        decision_id=int(dec_id),
+                        note=cmd.get("message") or "resolved via web UI",
+                        now=ts,
+                    )
+                except CliError as exc:
+                    store.complete_operator_command(
+                        cmd["id"], status="failed", error=exc.message, now=ts
+                    )
+                    outcomes.append({"id": cmd["id"], "status": "failed", "error": exc.message})
+                    continue
+            store.complete_operator_command(cmd["id"], status="dispatched", now=ts)
+            store.record_audit_entry(
+                {
+                    "workspace_id": cmd.get("workspace_id"),
+                    "action": "operator_resolve_only",
+                    "reason": cmd.get("message") or "resolved via web UI",
+                    "outcome": "resolved",
+                    "policy": "operator-web",
+                    "decision_id": dec_id,
+                },
+                source="operator-web",
+                binding_key=cmd.get("binding_key"),
+                label=cmd.get("expected_label"),
+                now=ts,
+            )
+            outcomes.append({"id": cmd["id"], "status": "dispatched"})
+        else:
+            send_queue.append(cmd)
+
+    if not send_queue:
+        return outcomes
+
+    cmd_ws, cmd_cwd = (
+        (self_workspace_id, None) if self_workspace_id else store.get_commander_identity()
+    )
+    raw_snap = client.snapshot()
+    spaces = parse_snapshot(raw_snap, self_workspace_id=cmd_ws)
+    spaces = verify_agent_busy(spaces, client.read_detection)
+    spaces = verify_subtabs_agent_busy(raw_snap, spaces, client.read_detection)
+    by_ws = {sp.workspace_id: sp for sp in spaces}
+
+    for cmd in send_queue:
+        cmd_id = int(cmd["id"])
+        dec_id = cmd.get("decision_id")
+        ws_id = cmd.get("workspace_id")
+        bkey = cmd.get("binding_key")
+        if not ws_id and bkey:
+            binding = store.get_space_binding(str(bkey))
+            if binding is not None:
+                ws_id = binding.workspace_id
+        live_space = by_ws.get(str(ws_id)) if ws_id else None
+        if live_space is None:
+            err = "workspace_vanished"
+            store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+            outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+        if is_commander_self_space(
+            live_space, commander_workspace_id=cmd_ws, commander_cwd=cmd_cwd
+        ):
+            err = "self_workspace"
+            store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+            outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+        if live_space.deleted_hint:
+            err = "deleted_hint"
+            store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+            outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+        expected_label = (cmd.get("expected_label") or "").strip()
+        current_label = (live_space.label or "").strip()
+        if expected_label and current_label and expected_label != current_label:
+            err = f"label_mismatch: expected {expected_label!r}, current {current_label!r}"
+            store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+            store.record_audit_entry(
+                {
+                    "workspace_id": live_space.workspace_id,
+                    "action": f"operator_{cmd['action']}",
+                    "reason": err,
+                    "outcome": "aborted_stale",
+                    "policy": "operator-web",
+                    "decision_id": dec_id,
+                },
+                source="operator-web",
+                binding_key=bkey,
+                label=current_label,
+                now=ts,
+            )
+            outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+
+        pane = live_space.primary_pane
+        if pane is None or pane.agent_kind is None:
+            err = "no_agent"
+            store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+            outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+        if live_space.attention == "blocked" or pane.effective_status == "blocked":
+            err = "agent_blocked_use_pane"
+            store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+            outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+
+        transient_reason: str | None = None
+        if live_space.attention == "working" or pane.effective_status in {"working", "busy_bg"}:
+            transient_reason = f"waiting: agent_{pane.effective_status}"
+        elif live_space.sub_tabs.any_working:
+            transient_reason = "waiting: subtabs_working"
+        else:
+            try:
+                det_text = client.read_detection(pane.pane_id)
+            except (CliError, OSError):
+                det_text = ""
+            if pane.agent_kind == "claude" and classify_claude_detection(det_text) == "claude_busy":
+                transient_reason = "waiting: claude_busy"
+            elif pane.agent_kind == "agy" and classify_agy_detection(det_text) == "agy_busy":
+                transient_reason = "waiting: agy_busy"
+            else:
+                has_draft, _ = has_non_empty_prompt_buffer(det_text, pane.agent_kind)
+                if has_draft:
+                    transient_reason = "waiting: non_empty_prompt_buffer"
+
+        if transient_reason is not None:
+            if (ts - float(cmd["created_at"])) < busy_timeout_seconds:
+                store.update_operator_command_note(cmd_id, error=transient_reason, now=ts)
+                outcomes.append({"id": cmd_id, "status": "pending", "error": transient_reason})
+            else:
+                err = f"timeout:{transient_reason}"
+                store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+                outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+
+        try:
+            execute_send(
+                live_space,
+                prompt=str(cmd["message"]),
+                wait=False,
+                timeout=30.0,
+                force=False,
+                dry_run=False,
+                prompt_fn=prompt_fn,
+                client=client,
+                send_keys=send_keys,
+            )
+        except CliError as exc:
+            err = exc.message[:200]
+            store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+            store.record_audit_entry(
+                {
+                    "workspace_id": live_space.workspace_id,
+                    "action": f"operator_{cmd['action']}",
+                    "reason": err,
+                    "outcome": "send_error",
+                    "policy": "operator-web",
+                    "decision_id": dec_id,
+                },
+                source="operator-web",
+                binding_key=bkey,
+                label=current_label or expected_label,
+                now=ts,
+            )
+            outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+            continue
+
+        store.complete_operator_command(cmd_id, status="dispatched", now=ts)
+        if dec_id is not None:
+            try:
+                store.resolve_decisions(
+                    decision_id=int(dec_id),
+                    note=f"operator_web:{cmd['action']}",
+                    now=ts,
+                )
+            except CliError:
+                pass
+        resolved_bkey = bkey or binding_key_for_space(live_space)
+        try:
+            store.set_space_paused(resolved_bkey, paused=False, reason=None, now=ts)
+        except CliError:
+            pass
+        _reset_space_circuit_breaker(store, live_space.workspace_id, ts)
+        try:
+            store.mark_space_auto_sent(resolved_bkey, ts)
+        except Exception:
+            pass
+        store.record_audit_entry(
+            {
+                "workspace_id": live_space.workspace_id,
+                "action": f"operator_{cmd['action']}",
+                "reason": str(cmd["message"])[:160],
+                "outcome": "sent",
+                "policy": "operator-web",
+                "decision_id": dec_id,
+            },
+            source="operator-web",
+            binding_key=resolved_bkey,
+            label=current_label or expected_label,
+            now=ts,
+        )
+        outcomes.append({"id": cmd_id, "status": "dispatched"})
+
+    return outcomes
+
+
 def check_stuck_rotation_handoffs(
     store: AutoStore,
     state_dir: Path,
@@ -514,6 +780,17 @@ def run_auto_daemon(
         except Exception:
             pass
 
+    def _process_operator_commands_safe() -> bool:
+        try:
+            res = process_pending_operator_commands(
+                store,
+                client,
+                self_workspace_id=self_ws,
+            )
+            return bool(res)
+        except (CliError, OSError):
+            return False
+
     stop = stop_event or threading.Event()
     restore_signals = install_stop_signal_handlers(stop.set) if install_signals else (lambda: None)
 
@@ -541,6 +818,7 @@ def run_auto_daemon(
                 except (CliError, OSError):
                     store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
                 if live_ok:
+                    _process_operator_commands_safe()
                     _maybe_run_decider()
                 _check_stuck_handoffs_safe()
                 emit_periodic_report(
@@ -570,6 +848,9 @@ def run_auto_daemon(
             next_report_mono = time.monotonic() + current_interval()
             next_decide_mono = time.monotonic() + current_decide_interval()
             last_prune_mono = time.monotonic()
+            last_full_sync_mono = 0.0
+            last_raw_snap: dict[str, Any] = {}
+            last_spaces: Sequence[SpaceSnapshot] = ()
             backoff_idx = 0
 
             while not stop.is_set():
@@ -580,35 +861,55 @@ def run_auto_daemon(
                     store.prune_old_events()
                     last_prune_mono = now_mono
 
-                try:
-                    _, raw_snap, spaces = run_auto_daemon_cycle(
-                        store,
-                        client,
-                        self_workspace_id=self_ws,
-                        verify_busy=verify_busy,
-                    )
-                    store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
-                    backoff_idx = 0
-                except (CliError, OSError):
-                    store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
-                    if time.monotonic() >= next_decide_mono:
-                        next_decide_mono = time.monotonic() + current_decide_interval()
-                    if time.monotonic() >= next_report_mono:
-                        emit_periodic_report(
+                processed_cmd = _process_operator_commands_safe()
+                need_full_sync = (
+                    processed_cmd
+                    or not last_spaces
+                    or (now_mono - last_full_sync_mono) >= _IDLE_SYNC_INTERVAL_SECONDS
+                    or now_mono >= next_decide_mono
+                    or now_mono >= next_report_mono
+                )
+                if need_full_sync:
+                    try:
+                        _, raw_snap, spaces = run_auto_daemon_cycle(
                             store,
-                            report_path=target_report_path,
-                            log_path=log_path,
-                            stream=output_stream,
-                            lock_path=lock_path,
-                            mark_reported=True,
-                            live_refreshed=False,
+                            client,
+                            self_workspace_id=self_ws,
+                            verify_busy=verify_busy,
                         )
-                        next_report_mono = time.monotonic() + current_interval()
-                    delay = _BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)]
-                    backoff_idx += 1
-                    wait_sec = min(delay, max(0.5, next_report_mono - time.monotonic()))
-                    _sleep_interruptible(wait_sec, stop)
-                    continue
+                        last_raw_snap = raw_snap
+                        last_spaces = spaces
+                        last_full_sync_mono = time.monotonic()
+                        store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
+                        backoff_idx = 0
+                    except (CliError, OSError):
+                        store.set_daemon_heartbeat(pid=pid, herdr_connected=False)
+                        if time.monotonic() >= next_decide_mono:
+                            next_decide_mono = time.monotonic() + current_decide_interval()
+                        if time.monotonic() >= next_report_mono:
+                            emit_periodic_report(
+                                store,
+                                report_path=target_report_path,
+                                log_path=log_path,
+                                stream=output_stream,
+                                lock_path=lock_path,
+                                mark_reported=True,
+                                live_refreshed=False,
+                            )
+                            next_report_mono = time.monotonic() + current_interval()
+                        delay = _BACKOFF_SCHEDULE[min(backoff_idx, len(_BACKOFF_SCHEDULE) - 1)]
+                        backoff_idx += 1
+                        wait_sec = min(
+                            delay,
+                            _OPERATOR_QUEUE_POLL_SECONDS,
+                            max(0.5, next_report_mono - time.monotonic()),
+                        )
+                        _sleep_interruptible(wait_sec, stop)
+                        continue
+                else:
+                    raw_snap = last_raw_snap
+                    spaces = last_spaces
+                    store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
 
                 if time.monotonic() >= next_decide_mono:
                     _maybe_run_decider()
@@ -636,7 +937,11 @@ def run_auto_daemon(
                     commander_cwd=cmd_cwd,
                 )
                 known_panes = set(pane_ids)
-                deadline = min(next_report_mono, next_decide_mono)
+                deadline = min(
+                    next_report_mono,
+                    next_decide_mono,
+                    time.monotonic() + _OPERATOR_QUEUE_POLL_SECONDS,
+                )
                 try:
                     last_sync_mono = 0.0
                     for _ev in client.subscribe_events(
@@ -657,8 +962,12 @@ def run_auto_daemon(
                             self_workspace_id=self_ws,
                             verify_busy=verify_busy,
                         )
+                        last_raw_snap = ev_snap
+                        last_spaces = ev_spaces
+                        last_full_sync_mono = time.monotonic()
                         last_sync_mono = time.monotonic()
                         store.set_daemon_heartbeat(pid=pid, herdr_connected=True)
+                        _process_operator_commands_safe()
                         cmd_ws_ev, cmd_cwd_ev = (
                             (self_ws, None) if self_ws else store.get_commander_identity()
                         )

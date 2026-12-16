@@ -367,6 +367,23 @@ class AutoStore:
                     policy TEXT,
                     raw_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS operator_commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    decision_id INTEGER,
+                    workspace_id TEXT,
+                    binding_key TEXT,
+                    expected_label TEXT,
+                    action TEXT NOT NULL,
+                    message TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    error TEXT,
+                    source TEXT NOT NULL DEFAULT 'web',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    processed_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_operator_commands_status
+                    ON operator_commands(status, created_at);
                 """
         )
         with self._write_tx(conn):
@@ -2376,6 +2393,265 @@ class AutoStore:
         q_msg = str(q_row[0]).lower() if q_row else "unknown"
         ok = j_mode == "wal" and q_msg == "ok"
         return ok, j_mode, q_msg
+
+    @staticmethod
+    def _row_to_operator_command(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "decision_id": (int(row["decision_id"]) if row["decision_id"] is not None else None),
+            "workspace_id": row["workspace_id"],
+            "binding_key": row["binding_key"],
+            "expected_label": row["expected_label"],
+            "action": str(row["action"]),
+            "message": row["message"],
+            "status": str(row["status"]),
+            "error": row["error"],
+            "source": str(row["source"]),
+            "created_at": round(float(row["created_at"]), 3),
+            "updated_at": round(float(row["updated_at"]), 3),
+            "processed_at": (
+                round(float(row["processed_at"]), 3) if row["processed_at"] is not None else None
+            ),
+        }
+
+    def enqueue_operator_command(
+        self,
+        *,
+        decision_id: int | None = None,
+        action: str,
+        message: str | None = None,
+        workspace_id: str | None = None,
+        binding_key: str | None = None,
+        expected_label: str | None = None,
+        source: str = "web",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Queue an operator command from the web UI for the daemon to execute."""
+        valid_actions = ("accept_recommended", "custom_reply", "resolve_only")
+        if action not in valid_actions:
+            raise CliError(
+                "INVALID_OPERATOR_ACTION",
+                f"Operator action must be one of {valid_actions}, got {action!r}.",
+                "Use accept_recommended, custom_reply, or resolve_only.",
+                exit_code=EXIT_USAGE,
+            )
+        ts = time.time() if now is None else now
+        clean_msg = message.strip() if isinstance(message, str) and message.strip() else None
+
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                ws_id = workspace_id.strip() if workspace_id and workspace_id.strip() else None
+                bkey = binding_key.strip() if binding_key and binding_key.strip() else None
+                exp_label = (
+                    expected_label.strip() if expected_label and expected_label.strip() else None
+                )
+                if decision_id is not None:
+                    dec_row = conn.execute(
+                        "SELECT * FROM decisions WHERE id = ?",
+                        (decision_id,),
+                    ).fetchone()
+                    if dec_row is None:
+                        raise CliError(
+                            "DECISION_NOT_FOUND",
+                            f"Decision #{decision_id} was not found.",
+                            "Refresh the status page.",
+                            exit_code=EXIT_DOMAIN,
+                        )
+                    if dec_row["status"] != "open":
+                        raise CliError(
+                            "DECISION_NOT_OPEN",
+                            f"Decision #{decision_id} is already {dec_row['status']}.",
+                            "Refresh the status page.",
+                            exit_code=EXIT_DOMAIN,
+                        )
+                    existing = conn.execute(
+                        "SELECT id FROM operator_commands "
+                        "WHERE decision_id = ? AND status = 'pending' LIMIT 1",
+                        (decision_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        raise CliError(
+                            "COMMAND_ALREADY_PENDING",
+                            f"Command #{existing['id']} is already pending "
+                            f"for decision #{decision_id}.",
+                            "Wait for the daemon or cancel the pending command first.",
+                            exit_code=EXIT_DOMAIN,
+                        )
+                    ws_id = ws_id or dec_row["workspace_id"]
+                    bkey = bkey or dec_row["binding_key"]
+                    exp_label = exp_label or dec_row["label"]
+                    if action == "accept_recommended" and clean_msg is None:
+                        rec = (dec_row["recommendation"] or "").strip()
+                        if not rec:
+                            raise CliError(
+                                "NO_RECOMMENDATION",
+                                f"Decision #{decision_id} has no recommendation text.",
+                                "Use custom_reply with an explicit message instead.",
+                                exit_code=EXIT_USAGE,
+                            )
+                        clean_msg = f"권장안대로 진행해 주세요: {rec}"
+
+                if action == "custom_reply" and clean_msg is None:
+                    raise CliError(
+                        "EMPTY_MESSAGE",
+                        "custom_reply requires a non-empty message.",
+                        "Enter a prompt message to send.",
+                        exit_code=EXIT_USAGE,
+                    )
+                if action == "accept_recommended" and clean_msg is None:
+                    raise CliError(
+                        "NO_RECOMMENDATION",
+                        "accept_recommended requires a decision recommendation or message.",
+                        "Pass a decision_id with a recommendation or an explicit message.",
+                        exit_code=EXIT_USAGE,
+                    )
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO operator_commands (
+                        decision_id, workspace_id, binding_key, expected_label,
+                        action, message, status, error, source,
+                        created_at, updated_at, processed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?, NULL)
+                    """,
+                    (
+                        decision_id,
+                        ws_id,
+                        bkey,
+                        exp_label,
+                        action,
+                        clean_msg,
+                        source,
+                        ts,
+                        ts,
+                    ),
+                )
+                cmd_id = int(cur.lastrowid)
+                self._insert_event_locked(
+                    conn,
+                    ts=ts,
+                    binding_key=bkey,
+                    workspace_id=ws_id,
+                    label=exp_label,
+                    event_type="operator_command_queued",
+                    attention=None,
+                    prev_attention=None,
+                    summary=f"Queued #{cmd_id} ({action}) for decision #{decision_id}",
+                    detail=clean_msg,
+                    source=source,
+                )
+                row = conn.execute(
+                    "SELECT * FROM operator_commands WHERE id = ?",
+                    (cmd_id,),
+                ).fetchone()
+                assert row is not None
+                return self._row_to_operator_command(row)
+
+    def list_operator_commands(
+        self,
+        *,
+        status: str | None = None,
+        decision_id: int | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return queued/processed operator commands."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if decision_id is not None:
+            clauses.append("decision_id = ?")
+            params.append(decision_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "ASC" if status == "pending" else "DESC"
+        sql = f"SELECT * FROM operator_commands {where} ORDER BY id {order} LIMIT ?"
+        with self._connect() as conn:
+            rows = conn.execute(sql, (*params, max(1, min(limit, 500)))).fetchall()
+        return [self._row_to_operator_command(r) for r in rows]
+
+    def cancel_operator_command(
+        self,
+        command_id: int,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Cancel a pending operator command atomically."""
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                cur = conn.execute(
+                    """
+                    UPDATE operator_commands SET
+                        status = 'cancelled',
+                        updated_at = ?,
+                        processed_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (ts, ts, command_id),
+                )
+                row = conn.execute(
+                    "SELECT * FROM operator_commands WHERE id = ?",
+                    (command_id,),
+                ).fetchone()
+                if row is None:
+                    raise CliError(
+                        "COMMAND_NOT_FOUND",
+                        f"Operator command #{command_id} was not found.",
+                        "Refresh the status page.",
+                        exit_code=EXIT_DOMAIN,
+                    )
+                if int(cur.rowcount or 0) == 0:
+                    raise CliError(
+                        "COMMAND_NOT_PENDING",
+                        f"Command #{command_id} is already {row['status']}.",
+                        "Only pending commands can be cancelled.",
+                        exit_code=EXIT_DOMAIN,
+                    )
+                return self._row_to_operator_command(row)
+
+    def update_operator_command_note(
+        self,
+        command_id: int,
+        *,
+        error: str | None,
+        now: float | None = None,
+    ) -> None:
+        """Update waiting/retry note on a still-pending operator command."""
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    "UPDATE operator_commands SET error = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (error, ts, command_id),
+                )
+
+    def complete_operator_command(
+        self,
+        command_id: int,
+        *,
+        status: str,
+        error: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Mark an operator command as `dispatched` or `failed`."""
+        if status not in ("dispatched", "failed"):
+            raise ValueError(f"invalid completion status: {status!r}")
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    """
+                    UPDATE operator_commands SET
+                        status = ?,
+                        error = ?,
+                        updated_at = ?,
+                        processed_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (status, error, ts, ts, command_id),
+                )
 
 
 @contextmanager

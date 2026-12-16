@@ -169,8 +169,9 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, `check_brief.py`, 
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | Output mode detection and `human`, `plain`, and `json` renderers |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` and `hcmd-auto` CLI entry points |
 | [`src/herdr_commander/web_snapshot.py`](./src/herdr_commander/web_snapshot.py) | Read-only SQLite WAL (`mode=ro`) and config loader for the `hcmd auto` status site |
+| [`src/herdr_commander/web_auth.py`](./src/herdr_commander/web_auth.py) | Token storage (`~/.config/herdr-commander/web-token`), HMAC cookie signing, and write-endpoint authorization |
 | [`src/herdr_commander/web_openapi.py`](./src/herdr_commander/web_openapi.py) | OpenAPI 3.1.0 schema builder for `/openapi.json` |
-| [`src/herdr_commander/web_server.py`](./src/herdr_commander/web_server.py) | Read-only HTTP status server (`hcmd-web`, port `8776`) serving UI, JSON APIs, `/architecture`, and `/api-docs` |
+| [`src/herdr_commander/web_server.py`](./src/herdr_commander/web_server.py) | Status HTTP server (`hcmd-web`, port `8776`) serving UI, JSON APIs, `/architecture`, `/api-docs`, and queued operator actions |
 | [`skills/herdr-commander/SKILL.md`](./skills/herdr-commander/SKILL.md) | Explanation-only guide for Commander skills |
 | [`skills/hcmd-init/SKILL.md`](./skills/hcmd-init/SKILL.md) | Async workspace bootstrap, pre-launch dedup, and `--handoff` resume skill |
 | [`skills/hcmd-check/SKILL.md`](./skills/hcmd-check/SKILL.md) | On-demand check-in that shows the `hcmd check` brief and dispatches user decisions |
@@ -182,11 +183,13 @@ Business logic stays pure in `snapshot.py`, `orchestrate.py`, `check_brief.py`, 
 
 ## Status website (`hcmd-web`)
 
-`hcmd-web` serves a read-only browser view of `~/.local/state/herdr-commander/auto.db` and `~/.config/herdr-commander/config.toml` on port `8776` (`http://192.168.4.2:8776/` on dev2). It shows daemon health, open and resolved sticky decisions, live and historical Space circuit breakers, PR sync counters, recent audit logs, and activity events.
+`hcmd-web` serves a browser view of `~/.local/state/herdr-commander/auto.db` and `~/.config/herdr-commander/config.toml` on port `8776` (`http://192.168.4.2:8776/` on dev2). It shows daemon health, open and resolved sticky decisions (defaulting to active non-Commander Spaces with an all-history toggle), Space circuit breakers, PR sync counters, recent audit logs, activity events, and queued operator commands.
 
+- Write actions (`accept_recommended`, `custom_reply`, `resolve_only`, and command cancel) require the personal `0600` token from `~/.config/herdr-commander/web-token` (via Bearer header or `HttpOnly` cookie from `/api/auth/login`).
+- `hcmd-web` only writes to the `operator_commands` queue table; `herdr-commander-auto.service` wakes within 5 seconds, verifies live Space label match, `busy_bg` state, and empty prompt buffer, then dispatches and resolves the decision.
 - Architecture explainer: `/architecture` (built from [`docs/architecture.archify.md`](./docs/architecture.archify.md))
 - API documentation: `/api-docs` (Scalar UI) and `/openapi.json` (OpenAPI 3.1.0)
-- JSON endpoints: `/healthz`, `/api/status`, `/api/decisions`, `/api/spaces`, `/api/audit`, `/api/events`
+- Endpoints: `/healthz`, `/api/status`, `/api/decisions`, `/api/spaces`, `/api/audit`, `/api/events`, `/api/commands`, `/api/auth/*`, `POST /api/decisions/{id}/act`, `POST /api/commands/{id}/cancel`
 
 Run on a new host:
 

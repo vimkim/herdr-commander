@@ -327,6 +327,80 @@
   .list-more {
     margin-top: 8px;
   }
+  .auth-panel {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    background: var(--surface);
+    font-size: 13px;
+  }
+  .auth-panel[hidden] { display: none; }
+  .auth-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-top: 8px;
+  }
+  .auth-input, .reply-input {
+    padding: 5px 9px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-size: 13px;
+  }
+  .auth-input {
+    width: 260px;
+    max-width: 100%;
+    font-family: var(--mono);
+  }
+  .reply-input {
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+  .auth-input:focus, .reply-input:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: transparent;
+  }
+  .decision-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    align-items: center;
+    margin-top: 8px;
+  }
+  .btn.small {
+    padding: 4px 9px;
+    font-size: 12px;
+  }
+  .btn.primary {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+  .btn.primary:hover {
+    color: var(--ink);
+  }
+  .btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .pending-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-top: 8px;
+    padding: 6px 9px;
+    border: 1px solid var(--line);
+    background: var(--tint);
+    font-size: 12px;
+  }
   .empty {
     padding: 14px 8px;
     color: var(--muted);
@@ -391,10 +465,26 @@
     </div>
     <div class="tools">
       <input id="filter" type="search" placeholder="검색  /" aria-label="항목 검색" autocomplete="off">
+      <button id="auth-toggle-btn" class="btn" type="button">쓰기 인증</button>
       <button id="refresh-btn" class="btn" type="button">새로고침</button>
       <button id="theme" class="btn" type="button"></button>
     </div>
   </header>
+
+  <div class="auth-panel" id="auth-panel" hidden>
+    <div>
+      <strong>쓰기 인증</strong> · 권장안 수락, 직접 지시 전송, 해결 처리를 위해 서버 토큰이 필요합니다.
+    </div>
+    <div class="muted" style="margin-top: 4px;">
+      dev2 터미널에서 <code>cat ~/.config/herdr-commander/web-token</code>으로 토큰을 확인하세요.
+    </div>
+    <form class="auth-form" id="auth-form">
+      <input id="auth-token-input" class="auth-input" type="password" placeholder="web-token 입력" autocomplete="off">
+      <button class="btn primary" type="submit">인증</button>
+      <button id="auth-close-btn" class="btn" type="button">닫기</button>
+      <span id="auth-error" class="muted"></span>
+    </form>
+  </div>
 
   <div class="banner" id="error-banner" hidden></div>
 
@@ -472,6 +562,7 @@
       <div class="tabs">
         <button class="tab" data-log-tab="audit" aria-pressed="true" type="button">감사 로그</button>
         <button class="tab" data-log-tab="events" aria-pressed="false" type="button">활동 이벤트</button>
+        <button class="tab" data-log-tab="commands" aria-pressed="false" type="button">웹 명령</button>
       </div>
     </div>
     <table class="hairline">
@@ -489,17 +580,20 @@
   </section>
 
   <footer>
-    <p id="footer-status">이 페이지는 읽기 전용으로 동작하며 15초마다 갱신합니다.</p>
-    <p>원본 데이터는 <code>~/.local/state/herdr-commander/auto.db</code> (SQLite WAL)과 <code>~/.config/herdr-commander/config.toml</code>에서 요청마다 읽습니다.</p>
+    <p id="footer-status">15초마다 상태를 확인합니다.</p>
+    <p>조회는 <code>auto.db</code>(SQLite WAL <code>mode=ro</code>)와 <code>config.toml</code>에서 읽고, 웹 명령은 <code>operator_commands</code> 큐를 통해 <code>herdr-commander-auto.service</code>가 5초 내 검증·전송합니다.</p>
     <p class="footer-links"><a href="/architecture">Architecture</a> · <a href="/api-docs">API Docs</a></p>
   </footer>
 </main>
 
 <script>
 (() => {
-  const REFRESH_MS = 15000;
+  const IDLE_REFRESH_MS = 15000;
+  const BUSY_REFRESH_MS = 2000;
   const state = {
     data: null,
+    authenticated: false,
+    tokenConfigured: false,
     decScope: "live",
     decStatus: "open",
     decCat: "all",
@@ -508,11 +602,18 @@
     spaceFilter: "all",
     logTab: "audit",
     query: "",
+    pollTimer: null,
   };
 
   const subtitle = document.getElementById("subtitle");
   const errorBanner = document.getElementById("error-banner");
   const filterInput = document.getElementById("filter");
+  const authToggleBtn = document.getElementById("auth-toggle-btn");
+  const authPanel = document.getElementById("auth-panel");
+  const authForm = document.getElementById("auth-form");
+  const authTokenInput = document.getElementById("auth-token-input");
+  const authCloseBtn = document.getElementById("auth-close-btn");
+  const authError = document.getElementById("auth-error");
   const refreshBtn = document.getElementById("refresh-btn");
   const themeBtn = document.getElementById("theme");
   const summaryDaemon = document.getElementById("summary-daemon");
@@ -630,9 +731,12 @@
     );
 
     const liveCat = s.open_live_by_category || {};
+    const staleOpen = s.open_decisions_stale || 0;
     const offlineOpen = s.open_decisions_offline || 0;
+    const pendingCmds = s.pending_commands || 0;
     const decSummaryText =
       `활성 ${s.open_decisions_live ?? 0} (blocked ${liveCat.blocked ?? 0} · approval ${liveCat.approval ?? 0} · decision ${liveCat.decision ?? 0})` +
+      (staleOpen > 0 ? ` · 작업 변경 ${staleOpen}` : "") +
       (offlineOpen > 0 ? ` · 종료됨 ${offlineOpen}` : "");
     summaryCounts.replaceChildren(
       kv("활성 Space", s.live_spaces ?? 0),
@@ -642,6 +746,7 @@
       kv("일시정지", s.paused_spaces ?? 0, { dot: (s.paused_spaces || 0) > 0 ? "warn" : null }),
       kv("트립 Space", s.tripped_spaces ?? 0, { dot: (s.tripped_spaces || 0) > 0 ? "danger" : null }),
       kv("미해결 결정", decSummaryText),
+      pendingCmds > 0 ? kv("대기 명령", pendingCmds, { dot: "warn" }) : null,
       kv("추적 PR", `${s.tracked_prs ?? 0} (트립 ${s.tripped_prs ?? 0})`)
     );
 
@@ -688,6 +793,9 @@
       const top = [
         el("code", { textContent: `#${item.id}` }),
         el("span", { className: `tag ${catClass}`, textContent: item.category }),
+        item.label_mismatch
+          ? el("span", { className: "tag warn", textContent: `작업 변경됨 (현재: ${item.current_label})` })
+          : null,
         item.live === false ? el("span", { className: "tag", textContent: "종료됨" }) : null,
         item.label ? el("strong", { textContent: item.label }) : null,
         item.workspace_id ? el("code", { className: "muted", textContent: item.workspace_id }) : null,
@@ -711,6 +819,85 @@
             el("pre", { textContent: item.detail }),
           ])
         );
+      }
+      if (item.status === "open") {
+        if (item.pending_command) {
+          const p = item.pending_command;
+          const waitMsg = p.error
+            ? `대기 중 (${p.error})`
+            : "전송 대기 중 (약 5초 내 데몬이 실행합니다)";
+          const cancelBtn = el("button", {
+            className: "btn small",
+            type: "button",
+            textContent: "대기 취소",
+          });
+          cancelBtn.addEventListener("click", () => cancelCommand(p.id, cancelBtn));
+          body.push(
+            el("div", { className: "pending-bar" }, [
+              el("span", { className: "tag warn", textContent: p.action }),
+              el("span", { textContent: waitMsg }),
+              p.message ? el("code", { className: "muted", textContent: p.message }) : null,
+              cancelBtn,
+            ])
+          );
+        } else {
+          const actionRow = [];
+          if (item.can_dispatch) {
+            if (item.recommendation) {
+              const recBtn = el("button", {
+                className: "btn small primary",
+                type: "button",
+                textContent: "권장안대로 진행",
+              });
+              recBtn.addEventListener("click", () =>
+                submitDecisionAction(item, "accept_recommended", null, recBtn)
+              );
+              actionRow.push(recBtn);
+            }
+            const replyInput = el("input", {
+              className: "reply-input",
+              type: "text",
+              placeholder: "직접 보낼 지시 입력...",
+              "aria-label": `결정 #${item.id} 직접 답글`,
+            });
+            const sendBtn = el("button", {
+              className: "btn small",
+              type: "button",
+              textContent: "전송",
+            });
+            const doReply = () => {
+              const txt = replyInput.value.trim();
+              if (!txt) {
+                replyInput.focus();
+                return;
+              }
+              submitDecisionAction(item, "custom_reply", txt, sendBtn);
+            };
+            sendBtn.addEventListener("click", doReply);
+            replyInput.addEventListener("keydown", (ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                doReply();
+              }
+            });
+            actionRow.push(replyInput, sendBtn);
+          } else {
+            const reasonText = item.label_mismatch
+              ? "현재 Space 작업이 바뀌어 전송할 수 없습니다."
+              : "종료된 Space입니다.";
+            actionRow.push(el("span", { className: "muted", textContent: reasonText }));
+          }
+          const resolveBtn = el("button", {
+            className: "btn small",
+            type: "button",
+            textContent: "해결 처리",
+          });
+          resolveBtn.addEventListener("click", () =>
+            submitDecisionAction(item, "resolve_only", null, resolveBtn)
+          );
+          actionRow.push(resolveBtn);
+          body.push(el("div", { className: "decision-actions" }, actionRow));
+        }
       }
       return el("li", { className: "decision-item" }, body);
     });
@@ -860,6 +1047,34 @@
       return;
     }
 
+    if (state.logTab === "commands") {
+      const items = (data.recent_commands || []).filter((c) =>
+        matchesQuery([c.workspace_id, c.expected_label, c.action, c.status, c.message, c.error])
+      );
+      logsCount.textContent = String(items.length);
+      if (!items.length) {
+        logsBody.replaceChildren(
+          el("tr", null, [el("td", { colSpan: 5, className: "empty", textContent: "실행된 웹 명령이 없습니다." })])
+        );
+        return;
+      }
+      const rows = items.map((c) => {
+        const msgText = [c.message, c.error ? `[${c.error}]` : null].filter(Boolean).join(" ");
+        return el("tr", null, [
+          el("td", { "data-label": "시각" }, [el("code", { textContent: fmtDateTime(c.updated_at) })]),
+          el("td", { "data-label": "Space" }, [
+            el("span", { textContent: c.expected_label || "-" }),
+            c.workspace_id ? el("code", { className: "muted", textContent: ` ${c.workspace_id}` }) : null,
+          ]),
+          el("td", { "data-label": "동작" }, [el("code", { textContent: c.action })]),
+          el("td", { "data-label": "상태" }, [el("code", { textContent: c.status })]),
+          el("td", { "data-label": "내용", textContent: msgText || "-" }),
+        ]);
+      });
+      logsBody.replaceChildren(...rows);
+      return;
+    }
+
     const items = (data.recent_events || []).filter((ev) =>
       matchesQuery([ev.workspace_id, ev.label, ev.event_type, ev.attention, ev.summary, ev.source])
     );
@@ -897,6 +1112,113 @@
     renderLogs(state.data);
   }
 
+  function showAuthState() {
+    authToggleBtn.textContent = state.authenticated ? "인증됨 · 로그아웃" : "쓰기 인증";
+    if (state.authenticated) {
+      authToggleBtn.classList.add("primary");
+      authPanel.hidden = true;
+    } else {
+      authToggleBtn.classList.remove("primary");
+    }
+  }
+
+  async function refreshAuthStatus() {
+    try {
+      const resp = await fetch("/api/auth/status", { cache: "no-store" });
+      if (!resp.ok) return;
+      const d = await resp.json();
+      state.authenticated = Boolean(d.authenticated);
+      state.tokenConfigured = Boolean(d.token_configured);
+      showAuthState();
+    } catch (e) {}
+  }
+
+  function promptForAuth() {
+    authPanel.hidden = false;
+    authError.textContent = "";
+    authTokenInput.focus();
+  }
+
+  async function submitDecisionAction(item, action, message, triggerBtn) {
+    if (!state.authenticated) {
+      promptForAuth();
+      return;
+    }
+    if (
+      item.category === "approval" &&
+      (action === "accept_recommended" || action === "custom_reply")
+    ) {
+      const preview = action === "accept_recommended" ? item.recommendation : message;
+      const ok = window.confirm(
+        `[approval] #${item.id} (${item.label || item.workspace_id})에 지시를 보낼까요?\n\n${preview || ""}`
+      );
+      if (!ok) return;
+    }
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const resp = await fetch(`/api/decisions/${encodeURIComponent(item.id)}/act`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, message }),
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (resp.status === 401) {
+        state.authenticated = false;
+        showAuthState();
+        promptForAuth();
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(payload.error || `HTTP ${resp.status}`);
+      }
+      errorBanner.hidden = true;
+      await loadStatus();
+    } catch (err) {
+      errorBanner.textContent = `명령 요청 실패: ${err.message}`;
+      errorBanner.hidden = false;
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function cancelCommand(cmdId, triggerBtn) {
+    if (!state.authenticated) {
+      promptForAuth();
+      return;
+    }
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const resp = await fetch(`/api/commands/${encodeURIComponent(cmdId)}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (resp.status === 401) {
+        state.authenticated = false;
+        showAuthState();
+        promptForAuth();
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(payload.error || `HTTP ${resp.status}`);
+      }
+      errorBanner.hidden = true;
+      await loadStatus();
+    } catch (err) {
+      errorBanner.textContent = `취소 실패: ${err.message}`;
+      errorBanner.hidden = false;
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  function scheduleNextPoll(pendingCount) {
+    if (state.pollTimer) clearTimeout(state.pollTimer);
+    const delay = pendingCount > 0 ? BUSY_REFRESH_MS : IDLE_REFRESH_MS;
+    state.pollTimer = setTimeout(loadStatus, delay);
+  }
+
   async function loadStatus() {
     const params = new URLSearchParams({
       scope: state.spaceScope,
@@ -911,12 +1233,60 @@
       state.data = await resp.json();
       errorBanner.hidden = true;
       renderAll();
-      footerStatus.textContent = `마지막 확인 ${fmtTime(state.data.generated_at)} · 15초마다 자동 갱신합니다.`;
+      const pendingCount = (state.data.summary && state.data.summary.pending_commands) || 0;
+      const periodSec = pendingCount > 0 ? 2 : 15;
+      footerStatus.textContent = `마지막 확인 ${fmtTime(state.data.generated_at)} · ${periodSec}초마다 자동 갱신합니다.`;
+      scheduleNextPoll(pendingCount);
     } catch (err) {
       errorBanner.textContent = `상태를 불러오지 못했습니다 (${err.message}).`;
       errorBanner.hidden = false;
+      scheduleNextPoll(0);
     }
   }
+
+  authToggleBtn.addEventListener("click", async () => {
+    if (state.authenticated) {
+      await fetch("/api/auth/logout", { method: "POST" });
+      state.authenticated = false;
+      showAuthState();
+      return;
+    }
+    if (authPanel.hidden) {
+      promptForAuth();
+    } else {
+      authPanel.hidden = true;
+    }
+  });
+  authCloseBtn.addEventListener("click", () => {
+    authPanel.hidden = true;
+    authError.textContent = "";
+  });
+  authForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const token = authTokenInput.value.trim();
+    if (!token) {
+      authError.textContent = "토큰을 입력하세요.";
+      return;
+    }
+    try {
+      const resp = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        authError.textContent = payload.error || `인증 실패 (HTTP ${resp.status})`;
+        return;
+      }
+      authTokenInput.value = "";
+      authError.textContent = "";
+      state.authenticated = true;
+      showAuthState();
+    } catch (err) {
+      authError.textContent = `요청 실패 (${err.message})`;
+    }
+  });
 
   document.addEventListener("click", (event) => {
     const btn = event.target.closest("button.tab");
@@ -982,8 +1352,8 @@
   });
   refreshBtn.addEventListener("click", loadStatus);
 
+  refreshAuthStatus();
   loadStatus();
-  setInterval(loadStatus, REFRESH_MS);
 })();
 </script>
 </body>

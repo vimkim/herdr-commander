@@ -8,6 +8,7 @@ port="${2:-8776}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/herdr-commander-web.service"
 db_path="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-commander/auto.db"
+token_path="${HCMD_WEB_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-commander/web-token}"
 failed=0
 
 ok()   { printf 'ok    %s\n' "$1"; }
@@ -48,6 +49,12 @@ if [[ -r "$db_path" ]]; then
     ok "auto.db readable ($db_path)"
 else
     warn "auto.db not found yet at $db_path (website will show uninitialized state)"
+fi
+
+if [[ -s "$token_path" ]]; then
+    ok "write token configured ($token_path)"
+else
+    warn "write token missing at $token_path. Run 'just setup' or 'just init-token'"
 fi
 
 if [[ -f "$unit" ]]; then
