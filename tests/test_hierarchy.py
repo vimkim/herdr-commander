@@ -24,6 +24,7 @@ from herdr_commander.orchestrate import (
     execute_tab_close,
     execute_tab_send,
     execute_tab_spawn,
+    execute_tab_wait,
     plan_pane_spawn,
     plan_tab_spawn,
 )
@@ -901,6 +902,90 @@ class HierarchyOrchestrateTests(unittest.TestCase):
         self.assertTrue(spawn_out["ok"])
         self.assertEqual(spawn_out["data"]["workspace_id"], "w1")
         self.assertEqual(spawn_out["data"]["tab_id"], "w1:t5")
+
+    def test_tab_wait_send_close_resolve_alphanumeric_t_suffix_label(self) -> None:
+        raw = copy.deepcopy(load_fixture())
+        raw["tabs"].append(
+            {
+                "tab_id": "w1:t1D",
+                "workspace_id": "w1",
+                "label": "double-limits [t1D]",
+                "number": 5,
+                "pane_count": 1,
+                "agent_status": "idle",
+            }
+        )
+        raw["panes"].append(
+            {
+                "pane_id": "w1:p2G",
+                "tab_id": "w1:t1D",
+                "workspace_id": "w1",
+                "agent": "claude",
+                "cwd": "/tmp",
+                "foreground_cwd": "/tmp",
+                "focused": False,
+                "agent_status": "idle",
+            }
+        )
+        raw["agents"].append(
+            {
+                "pane_id": "w1:p2G",
+                "agent": "claude",
+                "agent_status": "idle",
+                "interactive_ready": True,
+                "name": "double-limits",
+                "revision": 100,
+                "tab_id": "w1:t1D",
+                "workspace_id": "w1",
+            }
+        )
+        caller = resolve_caller_context(
+            raw, {"HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1"}
+        )
+
+        class WaitClient:
+            def snapshot(self) -> dict:
+                return raw
+
+            def read_detection(self, _pid: str) -> str:
+                return ""
+
+            def subscribe_events(self, _pids, *, deadline: float):
+                return iter(())
+
+        wait_res = execute_tab_wait(
+            client=WaitClient(),
+            caller=caller,
+            until=("idle",),
+            target="double-limits",
+            timeout=5.0,
+            verify_busy=False,
+        )
+        self.assertEqual([t.tab_id for t in wait_res.matched], ["w1:t1D"])
+
+        tabs = parse_workspace_tabs(raw, "w1", self_tab_id="w1:t1", self_pane_id="w1:p1")
+        tab = resolve_tab_target(tabs, "double-limits")
+        sent: list[tuple[str, str]] = []
+        execute_tab_send(
+            caller=caller,
+            tab=tab,
+            prompt="check",
+            wait=False,
+            timeout=10.0,
+            force=False,
+            dry_run=False,
+            prompt_fn=lambda pid, txt, **_kw: sent.append((pid, txt)) or {},
+        )
+        self.assertEqual(sent, [("w1:p2G", "check")])
+
+        closed: list[str] = []
+        execute_tab_close(
+            caller=caller,
+            tab=tab,
+            dry_run=False,
+            close_tab=closed.append,
+        )
+        self.assertEqual(closed, ["w1:t1D"])
 
 
 if __name__ == "__main__":

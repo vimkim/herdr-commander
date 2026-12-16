@@ -30,7 +30,7 @@ from .models import (
 )
 
 _DECORATED_PREFIX = re.compile(r"^\d+\s+[▶!✓○?—]\s+")
-_DECORATED_SUFFIX = re.compile(r"\s+\[t\d+\]$")
+_DECORATED_SUFFIX = re.compile(r"\s+\[t[0-9A-Za-z]+\]$")
 
 # Ported from herdr-attention's detection-buffer classifier for Claude Code.
 _RULE = re.compile(r"^\s*─{3,}\s*$")
@@ -700,7 +700,7 @@ def collect_live_agent_names(raw: dict[str, Any]) -> set[str]:
 
 
 def strip_tab_decorations(label: str) -> str:
-    """Strip herdr-tab-status position/marker prefix and `[tN]` suffix from a tab label."""
+    """Strip herdr-tab-status position/marker prefix and `[tXX]` suffix from a tab label."""
     cleaned = _DECORATED_SUFFIX.sub("", label)
     cleaned = _DECORATED_PREFIX.sub("", cleaned)
     return cleaned.strip() or label
@@ -1184,16 +1184,29 @@ def resolve_tab_target(tabs: Sequence[WorkspaceTabInfo], selector: str) -> Works
         (
             lambda t: (
                 selector.startswith("t")
-                and selector[1:].isdigit()
+                and len(selector) >= 2
+                and selector[1:].isalnum()
                 and t.tab_id.endswith(f":{selector}")
             ),
             "short tab ID",
         ),
         (lambda t: any(p.pane_id == selector for p in t.panes), "pane ID"),
-        (lambda t: t.label == selector or t.base_label == selector, "label"),
         (
             lambda t: (
-                t.label.lower() == selector.lower() or t.base_label.lower() == selector.lower()
+                t.label == selector
+                or t.base_label == selector
+                or strip_tab_decorations(t.base_label) == selector
+            ),
+            "label",
+        ),
+        (
+            lambda t: (
+                selector.lower()
+                in {
+                    t.label.lower(),
+                    t.base_label.lower(),
+                    strip_tab_decorations(t.base_label).lower(),
+                }
             ),
             "label",
         ),
@@ -1231,7 +1244,8 @@ def resolve_pane_target(panes: Sequence[PaneInfo], selector: str) -> PaneInfo:
         (
             lambda p: (
                 selector.startswith("p")
-                and selector[1:].isdigit()
+                and len(selector) >= 2
+                and selector[1:].isalnum()
                 and p.pane_id.endswith(f":{selector}")
             ),
             "short pane ID",

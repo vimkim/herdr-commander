@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from herdr_commander.models import CliError
+from herdr_commander.models import CliError, WorkspaceTabInfo
 from herdr_commander.snapshot import (
     classify_claude_detection,
     collect_workspace_panes,
@@ -16,8 +16,12 @@ from herdr_commander.snapshot import (
     parse_self_context_statusline,
     parse_snapshot,
     parse_token_threshold,
+    parse_workspace_tabs,
+    resolve_pane_target,
     resolve_peek_target,
+    resolve_tab_target,
     resolve_target,
+    strip_tab_decorations,
     verify_claude_busy,
     verify_subtabs_claude_busy,
 )
@@ -559,6 +563,73 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(is_agy_prompt_ready(box_ready))
         self.assertTrue(is_agy_prompt_ready("? for shortcuts"))
         self.assertTrue(is_agy_prompt_ready("  > "))
+
+    def test_strip_tab_decorations_and_alphanumeric_short_ids(self) -> None:
+        self.assertEqual(strip_tab_decorations("double-limits [t1D]"), "double-limits")
+        self.assertEqual(strip_tab_decorations("2 ✓ double-limits [t1D]"), "double-limits")
+        self.assertEqual(strip_tab_decorations("build [tA]"), "build")
+        self.assertEqual(strip_tab_decorations("test [t12]"), "test")
+
+        raw = load_fixture()
+        raw["tabs"].append(
+            {
+                "agent_status": "idle",
+                "focused": False,
+                "label": "double-limits [t1D]",
+                "number": 5,
+                "pane_count": 1,
+                "tab_id": "w1:t1D",
+                "workspace_id": "w1",
+            }
+        )
+        raw["panes"].append(
+            {
+                "agent": "agy",
+                "agent_status": "idle",
+                "cwd": "/home/user/gh/api-server",
+                "foreground_cwd": "/home/user/gh/api-server",
+                "focused": False,
+                "pane_id": "w1:p2G",
+                "revision": 105,
+                "tab_id": "w1:t1D",
+                "workspace_id": "w1",
+            }
+        )
+        tabs = parse_workspace_tabs(raw, "w1")
+        self.assertEqual(resolve_tab_target(tabs, "double-limits").tab_id, "w1:t1D")
+        self.assertEqual(resolve_tab_target(tabs, "DOUBLE-LIMITS").tab_id, "w1:t1D")
+        self.assertEqual(resolve_tab_target(tabs, "t1D").tab_id, "w1:t1D")
+        self.assertEqual(resolve_tab_target(tabs, "w1:t1D").tab_id, "w1:t1D")
+        self.assertEqual(resolve_tab_target(tabs, "w1:p2G").tab_id, "w1:t1D")
+
+        all_panes = [p for tab in tabs for p in tab.panes]
+        self.assertEqual(resolve_pane_target(all_panes, "p2G").pane_id, "w1:p2G")
+
+        # Manually constructed WorkspaceTabInfo with `[tXX]` still in base_label also matches.
+        manual_tabs = [
+            WorkspaceTabInfo(
+                tab_id="w2P2:t1D",
+                workspace_id="w2P2",
+                label="double-limits [t1D]",
+                base_label="double-limits [t1D]",
+                index=1,
+                number=2,
+                is_primary=False,
+                is_self=False,
+                pane_count=1,
+                agent_status="idle",
+                primary_pane=None,
+                panes=(),
+            )
+        ]
+        self.assertEqual(resolve_tab_target(manual_tabs, "double-limits").tab_id, "w2P2:t1D")
+        self.assertEqual(resolve_tab_target(manual_tabs, "t1D").tab_id, "w2P2:t1D")
+
+        spaces = parse_snapshot(raw, self_workspace_id="w4", path_exists=lambda _p: True)
+        _sp, peek_tab_id, peek_pane = resolve_peek_target(
+            raw, spaces, "w1", tab_selector="double-limits"
+        )
+        self.assertEqual((peek_tab_id, peek_pane.pane_id), ("w1:t1D", "w1:p2G"))
 
 
 if __name__ == "__main__":
