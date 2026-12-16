@@ -64,6 +64,7 @@ from .models import (
     TabSpawnResult,
     TabWaitResult,
     WaitResult,
+    WhoamiResult,
     WorkspaceTabInfo,
 )
 from .snapshot import (
@@ -1185,19 +1186,139 @@ def validate_send(space: SpaceSnapshot, *, prompt: str, force: bool) -> None:
         )
 
 
+_COMMANDER_IDENTITY_PREFIX_RE = re.compile(
+    r"^\s*\[(?:herdr\s+)?commander(?:\b|\s*[→>-])",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def prompt_claims_commander_identity(prompt: str) -> bool:
+    """Return True when a prompt carries a `[Commander ...]` or `[Herdr Commander ...]` header."""
+    return bool(_COMMANDER_IDENTITY_PREFIX_RE.search(prompt))
+
+
+def validate_send_provenance(
+    *,
+    prompt: str,
+    kickoff: bool,
+    force: bool,
+    require_commander: bool,
+    sender_whoami: WhoamiResult,
+) -> None:
+    """Guard against impersonated Commander prompts or unauthorized Commander relays."""
+    if require_commander and not sender_whoami.is_commander_pane:
+        cmd = sender_whoami.active_commander
+        active_desc = (
+            f"active Commander is {cmd.label or cmd.workspace_id} "
+            f"({cmd.workspace_id}, pane {cmd.pane_id})"
+            if sender_whoami.commander_live and cmd is not None
+            else "no live Commander is registered"
+        )
+        raise CliError(
+            "NOT_ACTIVE_COMMANDER",
+            (
+                f"Refusing --require-commander send from {sender_whoami.role} "
+                f"({sender_whoami.pane_id or 'external'}); {active_desc}."
+            ),
+            "Run from the active registered Commander pane (check `hcmd commander status`).",
+            details={
+                "sender_role": sender_whoami.role,
+                "sender_workspace_id": sender_whoami.workspace_id,
+                "sender_pane_id": sender_whoami.pane_id,
+                "active_commander_pane_id": cmd.pane_id if cmd else None,
+            },
+        )
+    if (
+        sender_whoami.commander_live
+        and sender_whoami.active_commander is not None
+        and not sender_whoami.is_commander_pane
+        and not force
+        and (kickoff or prompt_claims_commander_identity(prompt))
+    ):
+        cmd = sender_whoami.active_commander
+        raise CliError(
+            "COMMANDER_IMPERSONATION_BLOCKED",
+            (
+                f"Refusing Commander-labeled/kickoff prompt from non-Commander "
+                f"{sender_whoami.role} ({sender_whoami.pane_id or 'external'}); active Commander "
+                f"is {cmd.label or cmd.workspace_id} ({cmd.workspace_id}, pane {cmd.pane_id})."
+            ),
+            (
+                "Send from the active Commander pane, omit the `[Commander ...]` / `--kickoff` "
+                "header for ordinary cross-Space sends, or pass `--force` if intentional."
+            ),
+            details={
+                "sender_role": sender_whoami.role,
+                "sender_workspace_id": sender_whoami.workspace_id,
+                "sender_pane_id": sender_whoami.pane_id,
+                "active_commander_workspace_id": cmd.workspace_id,
+                "active_commander_pane_id": cmd.pane_id,
+                "kickoff": kickoff,
+            },
+        )
+
+
+def build_send_audit_entry(
+    *,
+    space: SpaceSnapshot,
+    prompt: str,
+    sender_whoami: WhoamiResult,
+    kickoff: bool,
+    force: bool,
+    auto_action: str | None,
+    outcome: str,
+    error_code: str | None = None,
+    sender_pid: int | None = None,
+    sender_ppid: int | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Build a compact provenance audit entry for `send-audit.jsonl`."""
+    pane = space.primary_pane
+    cmd = sender_whoami.active_commander
+    preview = " ".join(prompt.split())[:160]
+    entry: dict[str, Any] = {
+        "ts": _iso_now(now),
+        "target_workspace_id": space.workspace_id,
+        "target_label": space.label,
+        "target_pane_id": pane.pane_id if pane else None,
+        "target_agent_kind": pane.agent_kind if pane else None,
+        "sender_workspace_id": sender_whoami.workspace_id,
+        "sender_tab_id": sender_whoami.tab_id,
+        "sender_pane_id": sender_whoami.pane_id,
+        "sender_role": sender_whoami.role,
+        "sender_pid": sender_pid if sender_pid is not None else os.getpid(),
+        "sender_ppid": sender_ppid if sender_ppid is not None else os.getppid(),
+        "active_commander_workspace_id": cmd.workspace_id if cmd else None,
+        "active_commander_pane_id": cmd.pane_id if cmd else None,
+        "sender_is_active_commander": sender_whoami.is_commander_pane,
+        "kickoff": kickoff,
+        "force": force,
+        "auto_action": auto_action,
+        "prompt_chars": len(prompt),
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
+        "prompt_preview": preview,
+        "outcome": outcome,
+    }
+    if error_code is not None:
+        entry["error_code"] = error_code
+    return entry
+
+
 def build_commander_kickoff_envelope(
     *,
     space: SpaceSnapshot,
     commander_workspace_id: str | None = None,
+    commander_pane_id: str | None = None,
     context_notes: Sequence[str] = (),
 ) -> str:
     """Build the minimal 6-10 line kickoff envelope prepended by `hcmd send --kickoff`."""
     commander_ref = commander_workspace_id or "unknown"
+    pane_suffix = f" [pane {commander_pane_id}]" if commander_pane_id else ""
     lines = [
         "[Herdr Commander Kickoff]",
         (
             f"Role: You are the Herdr Space Lead (tabs[0]) of {space.workspace_id} "
-            f"({space.label}), delegated by Herdr Commander ({commander_ref})."
+            f"({space.label}), delegated by Herdr Commander ({commander_ref}){pane_suffix}."
         ),
         (
             "Human-in-the-loop: The user may inspect or reply directly in Tab 1; keep Tab 1 "
@@ -1231,6 +1352,7 @@ def compose_send_prompt(
     space: SpaceSnapshot,
     kickoff: bool = False,
     commander_workspace_id: str | None = None,
+    commander_pane_id: str | None = None,
     context_notes: Sequence[str] = (),
 ) -> str:
     """Return raw `prompt` unchanged unless `kickoff=True`, which prepends the envelope."""
@@ -1246,6 +1368,7 @@ def compose_send_prompt(
     envelope = build_commander_kickoff_envelope(
         space=space,
         commander_workspace_id=commander_workspace_id,
+        commander_pane_id=commander_pane_id,
         context_notes=context_notes,
     )
     return f"{envelope}\n\n{prompt}"

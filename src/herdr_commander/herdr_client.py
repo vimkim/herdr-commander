@@ -1696,6 +1696,11 @@ def resolve_auto_audit_path(state_dir: Path) -> Path:
     return state_dir / "auto-audit.jsonl"
 
 
+def resolve_send_audit_path(state_dir: Path) -> Path:
+    """Return path to persistent `hcmd send` provenance JSONL audit log."""
+    return state_dir / "send-audit.jsonl"
+
+
 def _load_auto_state_unlocked(state_path: Path) -> tuple[AutoState, str | None]:
     if not state_path.exists():
         return AutoState(), None
@@ -1738,6 +1743,11 @@ def append_auto_audit(audit_path: Path, entry: Mapping[str, Any]) -> None:
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(line)
             handle.flush()
+
+
+def append_send_audit(audit_path: Path, entry: Mapping[str, Any]) -> None:
+    """Append one compact provenance JSONL line to `send-audit.jsonl` under lock."""
+    append_auto_audit(audit_path, entry)
 
 
 def mutate_auto_state(

@@ -717,6 +717,10 @@ class SendResult:
     kickoff: bool = False
     auto_consecutive: int | None = None
     auto_pr_sync_count: int | None = None
+    sender_workspace_id: str | None = None
+    sender_pane_id: str | None = None
+    sender_role: str | None = None
+    sender_is_active_commander: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -736,6 +740,14 @@ class SendResult:
             data["auto_consecutive"] = self.auto_consecutive
         if self.auto_pr_sync_count is not None:
             data["auto_pr_sync_count"] = self.auto_pr_sync_count
+        if self.sender_workspace_id is not None:
+            data["sender_workspace_id"] = self.sender_workspace_id
+        if self.sender_pane_id is not None:
+            data["sender_pane_id"] = self.sender_pane_id
+        if self.sender_role is not None:
+            data["sender_role"] = self.sender_role
+        if self.sender_is_active_commander is not None:
+            data["sender_is_active_commander"] = self.sender_is_active_commander
         return data
 
 

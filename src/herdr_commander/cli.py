@@ -106,6 +106,7 @@ from .herdr_client import (
     agent_send_keys,
     agent_start,
     ai_agent_select_backend,
+    append_send_audit,
     commit_pending_cursor,
     create_workspace_cwd,
     delete_commander_record,
@@ -134,6 +135,7 @@ from .herdr_client import (
     resolve_jump_state_path,
     resolve_pending_cursor_path,
     resolve_self_context_health_path,
+    resolve_send_audit_path,
     resolve_socket_path,
     resolve_state_dir,
     save_check_input,
@@ -202,6 +204,7 @@ from .orchestrate import (
     attach_space_web_urls,
     build_jump_targets_from_digest,
     build_jump_targets_from_spaces,
+    build_send_audit_entry,
     compose_send_prompt,
     evaluate_auto_budget,
     execute_digest_with_cursor,
@@ -227,6 +230,7 @@ from .orchestrate import (
     resolve_back_target,
     resolve_focus_target,
     scroll_pane_to_bottom,
+    validate_send_provenance,
     verify_tabs_claude_busy,
 )
 from .snapshot import (
@@ -879,6 +883,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Validate target and readiness without sending input",
+    )
+    p_send.add_argument(
+        "--require-commander",
+        action="store_true",
+        help="Refuse sending unless caller is the active registered Herdr Commander pane",
     )
     p_send.add_argument(
         "--auto-action",
@@ -2032,10 +2041,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Claim, inspect, or release the active Herdr Commander registration",
     )
     commander_sub = p_commander.add_subparsers(dest="commander_command", metavar="SUBCOMMAND")
-    commander_sub.add_parser(
+    p_commander_claim = commander_sub.add_parser(
         "claim",
         parents=[common],
         help="Register the calling primary pane (tabs[0], panes[0]) as the active Herdr Commander",
+    )
+    p_commander_claim.add_argument(
+        "--force",
+        action="store_true",
+        help="Force claiming Commander even when another live pane holds the registration",
     )
     commander_sub.add_parser(
         "status",
@@ -2652,6 +2666,56 @@ def _dispatch(
             verified = verify_agent_busy([space], client.read_detection)
             space = verified[0]
 
+        client_socket = getattr(client, "socket_path", None)
+        isolated_state = bool(env.get("XDG_STATE_HOME")) or client_socket is not None
+        send_state_dir = resolve_state_dir(env) if isolated_state else None
+        cmd_record = (
+            load_commander_record(resolve_commander_path(send_state_dir))
+            if send_state_dir is not None
+            else None
+        )
+        sender_whoami = resolve_whoami(
+            raw_snap,
+            env,
+            commander_record=cmd_record,
+            socket_path=client_socket,
+        )
+        send_audit_path = (
+            resolve_send_audit_path(send_state_dir) if send_state_dir is not None else None
+        )
+
+        def _write_send_audit(outcome: str, error_code: str | None = None) -> None:
+            if send_audit_path is None or ns.dry_run:
+                return
+            try:
+                append_send_audit(
+                    send_audit_path,
+                    build_send_audit_entry(
+                        space=space,
+                        prompt=raw_prompt,
+                        sender_whoami=sender_whoami,
+                        kickoff=bool(ns.kickoff),
+                        force=bool(ns.force),
+                        auto_action=ns.auto_action,
+                        outcome=outcome,
+                        error_code=error_code,
+                    ),
+                )
+            except OSError:
+                pass
+
+        try:
+            validate_send_provenance(
+                prompt=raw_prompt,
+                kickoff=bool(ns.kickoff),
+                force=bool(ns.force),
+                require_commander=bool(ns.require_commander),
+                sender_whoami=sender_whoami,
+            )
+        except CliError as exc:
+            _write_send_audit("blocked", exc.code)
+            raise
+
         auto_store = None
         auto_state_path = None
         auto_audit_path = None
@@ -2710,21 +2774,34 @@ def _dispatch(
             space=space,
             kickoff=bool(ns.kickoff),
             commander_workspace_id=self_workspace_id,
+            commander_pane_id=sender_whoami.pane_id,
             context_notes=ns.context,
         )
-        result = execute_send(
-            space,
-            prompt=final_prompt,
-            wait=bool(ns.wait),
-            timeout=float(ns.timeout),
-            force=bool(ns.force),
-            dry_run=bool(ns.dry_run),
-            prompt_fn=agent_prompt,
-            kickoff=bool(ns.kickoff),
-            client=client,
-            send_keys=agent_send_keys,
-            read_pane=getattr(client, "read_pane", None),
+        try:
+            result = execute_send(
+                space,
+                prompt=final_prompt,
+                wait=bool(ns.wait),
+                timeout=float(ns.timeout),
+                force=bool(ns.force),
+                dry_run=bool(ns.dry_run),
+                prompt_fn=agent_prompt,
+                kickoff=bool(ns.kickoff),
+                client=client,
+                send_keys=agent_send_keys,
+                read_pane=getattr(client, "read_pane", None),
+            )
+        except CliError as exc:
+            _write_send_audit("error", exc.code)
+            raise
+        result = replace(
+            result,
+            sender_workspace_id=sender_whoami.workspace_id,
+            sender_pane_id=sender_whoami.pane_id,
+            sender_role=sender_whoami.role,
+            sender_is_active_commander=sender_whoami.is_commander_pane,
         )
+        _write_send_audit("sent")
         if ns.auto_action is not None and not ns.dry_run:
             assert auto_store is not None
             assert auto_state_path is not None and auto_audit_path is not None
@@ -4804,6 +4881,26 @@ def _dispatch_commander(
             caller.pane_id,
         )
         previous = load_commander_record(commander_path)
+        prev_live = is_commander_record_live(raw_snap, previous, socket_path=socket_path)
+        if (
+            previous is not None
+            and prev_live
+            and previous.pane_id != caller.pane_id
+            and not ns.force
+        ):
+            owner_label = previous.label or previous.workspace_id
+            raise CliError(
+                "COMMANDER_OWNED_BY_OTHER",
+                (
+                    f"Active Commander is already owned by {owner_label} "
+                    f"({previous.workspace_id}, pane {previous.pane_id})."
+                ),
+                (
+                    "Use that Commander pane, release it first, or pass `--force` to "
+                    "intentionally transfer Commander."
+                ),
+                details=previous.to_dict(),
+            )
         record = CommanderRecord(
             workspace_id=caller.workspace_id,
             tab_id=caller.tab_id,
