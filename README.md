@@ -46,7 +46,7 @@ just --choose
 
 Default `hcmd-auto` mode runs inside `herdr-commander-auto.service` (`systemd --user`), not inside the chat session that turned it on. Talking to the calling session or closing that pane does not stop the daemon; it stays active until you run `hcmd-auto down` (or `hcmd-auto off` / `/hcmd-auto-off`).
 
-By default `decider_launcher = "auto"` auto-detects the first installed CLI in order (`claude -> codex -> agy -> ay`). You can pin a script-mode (`-p`) LLM launcher (`claude`, `codex`, `agy`, `ay`, `ai-round`, `ai-best`, `ai-agent`, or custom `[llm.launchers.<name>]`) and `rotate_launcher` defaults in `~/.config/herdr-commander/config.toml` (separate from `~/.config/herdr/config.toml`, because `herdr config check` rejects unknown sections).
+By default `decider_launcher = "auto"` auto-detects the first installed CLI in order (`claude -> codex -> agy -> ay`). You can pin a script-mode (`-p`) LLM launcher (`claude`, `codex`, `agy`, `ay`, `ai-round`, `ai-best`, `ai-agent`, `ai0`..`ai9`, or custom `[llm.launchers.<name>]`) and `rotate_launcher` defaults in `~/.config/herdr-commander/config.toml` (separate from `~/.config/herdr/config.toml`, because `herdr config check` rejects unknown sections).
 
 ### Lifecycle and stop conditions
 

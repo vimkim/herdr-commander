@@ -17,7 +17,7 @@ Activate only when the user explicitly requests turning persistent autonomous mo
    ```bash
    hcmd-auto on --json
    ```
-   - By default `decider_launcher = "auto"` probes installed CLIs in order (`claude -> codex -> agy -> ay`); pass `--launcher <name>` or set `[llm].decider_launcher` in `~/.config/herdr-commander/config.toml` to pin any built-in launcher (`claude`, `codex`, `agy`, `ay`, `ai-round`, `ai-best`, `ai-agent`) or custom `[llm.launchers.<name>]`.
+   - By default `decider_launcher = "auto"` probes installed CLIs in order (`claude -> codex -> agy -> ay`); pass `--launcher <name>` or set `[llm].decider_launcher` in `~/.config/herdr-commander/config.toml` to pin any built-in launcher (`claude`, `codex`, `agy`, `ay`, `ai-round`, `ai-best`, `ai-agent`, `ai0`..`ai9`) or custom `[llm.launchers.<name>]`.
    - Inspect or initialize launcher config anytime via `hcmd auto config show --json` / `hcmd auto config init`.
    - Pass `--watch-only` if the user explicitly asks for 0-token periodic reporting only (LLM auto-decide OFF).
    - Custom overrides supported on `hcmd-auto on`: `--launcher claude --interval 600 --cooldown 300 --decide-model <slug> --max-auto-accept 5 --notify`.

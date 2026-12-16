@@ -24,7 +24,7 @@ from herdr_commander.config import (
     resolve_web_ui_settings,
     web_ui_workspace_slug,
 )
-from herdr_commander.models import LEGACY_AY_DEFAULT_MODEL, CliError
+from herdr_commander.models import AI_SLOT_LAUNCHERS, LEGACY_AY_DEFAULT_MODEL, CliError
 
 
 class ConfigAndLauncherTests(unittest.TestCase):
@@ -42,6 +42,12 @@ class ConfigAndLauncherTests(unittest.TestCase):
             )
             for name in ("claude", "codex", "agy", "ay", "ai-round", "ai-best", "ai-agent"):
                 self.assertIn(name, cfg.resolved_launchers())
+            for name in AI_SLOT_LAUNCHERS:
+                spec = cfg.resolved_launchers()[name]
+                self.assertEqual(spec.protocol, "claude_print")
+                self.assertEqual(spec.executable, name)
+                self.assertTrue(spec.stdin_prompt)
+                self.assertTrue(spec.builtin)
 
     def test_auto_decider_selection_probes_installed_clis_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,6 +108,50 @@ class ConfigAndLauncherTests(unittest.TestCase):
                 '[llm]\nrotate_launcher = "ai10"\n', config_path="/tmp/config.toml"
             )
         self.assertEqual(ctx.exception.code, "INVALID_CONFIG")
+
+    def test_decider_launcher_accepts_ai_slots_and_ignores_stale_ay_model(self) -> None:
+        for name in AI_SLOT_LAUNCHERS:
+            cfg = parse_commander_config_text(
+                f'[llm]\ndecider_launcher = "{name}"\n', config_path="/tmp/config.toml"
+            )
+            self.assertEqual(cfg.decider_launcher, name)
+        with self.assertRaises(CliError) as ctx:
+            parse_commander_config_text(
+                '[llm]\ndecider_launcher = "ai10"\n', config_path="/tmp/config.toml"
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_CONFIG")
+
+        cfg_ai3 = parse_commander_config_text(
+            '[llm]\ndecider_launcher = "ai3"\n', config_path="/tmp/config.toml"
+        )
+        spec, model, effort, source = resolve_decider_selection(
+            cfg_ai3,
+            stored_launcher=None,
+            stored_model=LEGACY_AY_DEFAULT_MODEL,
+        )
+        self.assertEqual(spec.name, "ai3")
+        self.assertEqual(spec.protocol, "claude_print")
+        self.assertIsNone(model)
+        self.assertIsNone(effort)
+        self.assertEqual(source, "config")
+
+        argv, stdin_text = build_decider_argv(
+            spec,
+            executable_path="/home/vimkim/.config/my-scripts/bin/ai3",
+            prompt="triage please",
+            schema_path=Path("/tmp/schema.json"),
+            schema_json='{"type":"object"}',
+            model=model,
+            effort=effort,
+            timeout_seconds=120,
+        )
+        self.assertEqual(stdin_text, "triage please")
+        self.assertEqual(argv[:2], ["/home/vimkim/.config/my-scripts/bin/ai3", "-p"])
+        self.assertIn("--output-format", argv)
+        self.assertIn("json", argv)
+        self.assertIn("--json-schema", argv)
+        self.assertIn("--no-session-persistence", argv)
+        self.assertIn("--tools", argv)
 
     def test_resolve_config_path_honors_hcmd_config_path(self) -> None:
         env = {"HCMD_CONFIG_PATH": "/tmp/custom-hcmd/my.toml", "XDG_CONFIG_HOME": "/tmp/ignored"}

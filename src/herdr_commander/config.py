@@ -127,6 +127,17 @@ BUILTIN_DECIDER_LAUNCHERS: dict[str, LlmLauncherSpec] = {
         stdin_prompt=True,
         builtin=True,
     ),
+    **{
+        name: LlmLauncherSpec(
+            name=name,
+            protocol="claude_print",
+            executable=name,
+            default_model=None,
+            stdin_prompt=True,
+            builtin=True,
+        )
+        for name in AI_SLOT_LAUNCHERS
+    },
 }
 
 
@@ -892,7 +903,8 @@ def render_default_config_toml() -> str:
         "[llm]\n"
         "# Non-interactive (-p / script-mode) launcher used by the 10-minute auto-decider.\n"
         '# "auto" probes installed CLIs in order: claude -> codex -> agy -> ay.\n'
-        '# Built-in: "auto", "claude", "codex", "agy", "ay", "ai-round", "ai-best", "ai-agent".\n'
+        '# Built-in: "auto", "claude", "codex", "agy", "ay", "ai-round", "ai-best", "ai-agent", '
+        '"ai0".."ai9".\n'
         'decider_launcher = "auto"\n'
         "# Optional model/effort override for the decider launcher (omit for launcher default).\n"
         '# decider_model = "sonnet"\n'

@@ -46,7 +46,7 @@ just --choose
 
 기본 `hcmd-auto` 모드는 명령을 내린 채팅 세션 내부가 아니라 `systemd --user` 서비스(`herdr-commander-auto.service`)에서 돕니다. 따라서 `on`을 실행한 세션에 다시 말을 걸거나 그 창을 닫아도 꺼지지 않으며, `hcmd-auto down`(또는 `hcmd-auto off` / `/hcmd-auto-off`)을 호출할 때까지 계속 켜져 있습니다.
 
-기본 `decider_launcher = "auto"` 설정은 설치된 CLI를 `claude -> codex -> agy -> ay` 순으로 자동 감지합니다. 특정 `-p`/스크립트 모드 LLM 런처(`claude`, `codex`, `agy`, `ay`, `ai-round`, `ai-best`, `ai-agent`, 또는 사용자 정의 `[llm.launchers.<name>]`)와 `rotate_launcher` 기본값은 `~/.config/herdr-commander/config.toml`에 고정할 수 있습니다(`~/.config/herdr/config.toml`은 `herdr config check`가 알 수 없는 섹션을 거부하므로 분리).
+기본 `decider_launcher = "auto"` 설정은 설치된 CLI를 `claude -> codex -> agy -> ay` 순으로 자동 감지합니다. 특정 `-p`/스크립트 모드 LLM 런처(`claude`, `codex`, `agy`, `ay`, `ai-round`, `ai-best`, `ai-agent`, `ai0`..`ai9`, 또는 사용자 정의 `[llm.launchers.<name>]`)와 `rotate_launcher` 기본값은 `~/.config/herdr-commander/config.toml`에 고정할 수 있습니다(`~/.config/herdr/config.toml`은 `herdr config check`가 알 수 없는 섹션을 거부하므로 분리).
 
 ### 생명주기 및 종료 조건
 
