@@ -3,7 +3,10 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import os
+import re
+import shutil
 import stat
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -987,6 +990,442 @@ class WebAuthAndQueueTests(unittest.TestCase):
             index_html = (WEB_ASSETS / "index.html").read_text(encoding="utf-8")
             self.assertIn("Space 없음", index_html)
             self.assertIn("연결된 Space가 없는 결정입니다.", index_html)
+
+    def test_web_ui_preserves_reply_drafts_and_defers_poll_rerender(self) -> None:
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is required to execute index.html script behavior test")
+
+        index_html = (WEB_ASSETS / "index.html").read_text(encoding="utf-8")
+        scripts = re.findall(r"<script>([\s\S]*?)</script>", index_html)
+        self.assertGreaterEqual(len(scripts), 2)
+        app_script = scripts[-1]
+
+        harness = r"""
+const assert = require("node:assert/strict");
+const origSetTimeout = globalThis.setTimeout;
+const origClearTimeout = globalThis.clearTimeout;
+
+function toCamel(name) {
+  return name.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+class FakeElement {
+  constructor(tagName, id = null) {
+    this.tagName = tagName.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.value = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.textContent = "";
+    this._classes = new Set();
+    this.replaceCount = 0;
+    this.classList = {
+      add: (...cls) => cls.forEach((c) => this._classes.add(c)),
+      remove: (...cls) => cls.forEach((c) => this._classes.delete(c)),
+      contains: (c) => this._classes.has(c),
+    };
+  }
+  get className() {
+    return Array.from(this._classes).join(" ");
+  }
+  set className(val) {
+    this._classes = new Set(String(val || "").split(/\s+/).filter(Boolean));
+  }
+  setAttribute(k, v) {
+    const str = String(v);
+    this.attrs[k] = str;
+    if (k === "value") this.value = str;
+    if (k === "disabled") this.disabled = true;
+    if (k === "hidden") this.hidden = true;
+    if (k.startsWith("data-")) {
+      this.dataset[toCamel(k.slice(5))] = str;
+    }
+  }
+  getAttribute(k) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+  }
+  appendChild(child) {
+    if (typeof child === "string") child = new FakeTextNode(child);
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  replaceChildren(...nodes) {
+    this.replaceCount += 1;
+    for (const c of this.children) {
+      if (c && typeof c === "object") c.parentNode = null;
+    }
+    this.children = [];
+    for (const n of nodes) this.appendChild(n);
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  focus() {
+    document.activeElement = this;
+  }
+  blur() {
+    if (document.activeElement === this) {
+      document.activeElement = document.body;
+    }
+  }
+  closest() {
+    return null;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }
+  dispatchEvent(ev) {
+    const event = {
+      preventDefault: () => {},
+      target: this,
+      ...ev,
+    };
+    for (const fn of this.listeners[event.type] || []) {
+      fn(event);
+    }
+  }
+}
+
+class FakeTextNode {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = String(text);
+    this.parentNode = null;
+  }
+}
+
+function findAll(root, pred, out = []) {
+  for (const child of root.children || []) {
+    if (child instanceof FakeElement) {
+      if (pred(child)) out.push(child);
+      findAll(child, pred, out);
+    }
+  }
+  return out;
+}
+
+const elementIds = [
+  "subtitle", "error-banner", "filter", "auth-toggle-btn", "auth-panel",
+  "auth-form", "auth-token-input", "auth-close-btn", "auth-error", "refresh-btn",
+  "theme", "health-strip", "badge-inbox", "badge-spaces", "panel-inbox",
+  "panel-spaces", "panel-system", "diag-daemon", "diag-config", "decisions-list",
+  "decisions-more", "decisions-count", "spaces-body", "spaces-count", "prs-body",
+  "prs-count", "logs-body", "logs-count", "footer-status",
+];
+const elementsById = new Map(elementIds.map((id) => [id, new FakeElement("div", id)]));
+const docListeners = {};
+const winListeners = {};
+
+globalThis.document = {
+  documentElement: new FakeElement("html"),
+  body: new FakeElement("body"),
+  activeElement: null,
+  getElementById: (id) => elementsById.get(id) || null,
+  createElement: (tag) => new FakeElement(tag),
+  createTextNode: (text) => new FakeTextNode(text),
+  querySelectorAll: () => [],
+  addEventListener: (type, fn) => {
+    if (!docListeners[type]) docListeners[type] = [];
+    docListeners[type].push(fn);
+  },
+  dispatchEvent: (ev) => {
+    for (const fn of docListeners[ev.type] || []) fn(ev);
+  },
+};
+globalThis.document.activeElement = globalThis.document.body;
+
+globalThis.window = {
+  addEventListener: (type, fn) => {
+    if (!winListeners[type]) winListeners[type] = [];
+    winListeners[type].push(fn);
+  },
+  dispatchEvent: (ev) => {
+    for (const fn of winListeners[ev.type] || []) fn(ev);
+  },
+  confirm: () => true,
+};
+
+globalThis.localStorage = {
+  getItem: () => null,
+  setItem: () => {},
+};
+
+const pollTimers = new Map();
+let nextTimerId = 1;
+globalThis.setTimeout = (fn, delay = 0) => {
+  if (delay >= 1000) {
+    const id = nextTimerId++;
+    pollTimers.set(id, fn);
+    return id;
+  }
+  return origSetTimeout(fn, delay);
+};
+globalThis.clearTimeout = (id) => {
+  if (pollTimers.has(id)) {
+    pollTimers.delete(id);
+    return;
+  }
+  return origClearTimeout(id);
+};
+
+function makeDecision(id, summary, updatedAt = 1000) {
+  return {
+    id,
+    category: "decision",
+    workspace_id: "w1",
+    label: `space-${id}`,
+    pr_number: null,
+    summary,
+    detail: "Choose one",
+    recommendation: null,
+    has_actionable_recommendation: false,
+    status: "open",
+    live: true,
+    label_mismatch: false,
+    current_label: `space-${id}`,
+    space_attention: "blocked",
+    space_agent_kind: "claude",
+    space_agent_status: "idle",
+    space_working: false,
+    can_dispatch: true,
+    pending_command: null,
+    updated_at: updatedAt,
+  };
+}
+
+let statusPayload = {
+  db_exists: true,
+  effective_mode: "full",
+  daemon_running: true,
+  generated_at: 1000,
+  daemon: { running: true, pid: 123, herdr_connected: true, last_heartbeat_at: 1000 },
+  config: {},
+  summary: {
+    open_decisions_actionable: 1,
+    live_spaces: 1,
+    working_spaces: 0,
+    paused_spaces: 0,
+    pending_commands: 0,
+  },
+  limits: {},
+  decisions: [makeDecision(1, "First question", 1000)],
+  spaces: [],
+  prs: [],
+  recent_audit: [],
+  recent_events: [],
+  recent_commands: [],
+};
+
+const actRequests = [];
+let nextActResult = { ok: true, status: 200, body: { ok: true } };
+
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === "/api/auth/status") {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ authenticated: true, token_configured: true }),
+    };
+  }
+  if (url === "/api/auth/login") {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    };
+  }
+  if (url.startsWith("/api/status")) {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => structuredClone(statusPayload),
+    };
+  }
+  if (url.startsWith("/api/decisions/") && url.endsWith("/act")) {
+    const body = JSON.parse(opts.body || "{}");
+    actRequests.push({ url, body });
+    const res = nextActResult;
+    return {
+      ok: res.ok,
+      status: res.status,
+      json: async () => res.body,
+    };
+  }
+  throw new Error(`Unexpected fetch: ${url}`);
+};
+
+const flushMicrotasks = () => new Promise((resolve) => origSetTimeout(resolve, 15));
+
+async function runLatestPoll() {
+  const entries = Array.from(pollTimers.entries());
+  assert.ok(entries.length > 0, "expected a scheduled poll timer");
+  const [id, fn] = entries[entries.length - 1];
+  pollTimers.delete(id);
+  await fn();
+  await flushMicrotasks();
+}
+
+(async () => {
+  __APP_SCRIPT__
+
+  await flushMicrotasks();
+  const decisionsList = elementsById.get("decisions-list");
+  assert.equal(decisionsList.children.length, 1);
+
+  // 1. Focused input stays intact across auto-poll even when decisions change.
+  const inputs1 = findAll(decisionsList, (n) => n.classList.contains("reply-input"));
+  assert.equal(inputs1.length, 1);
+  const firstInput = inputs1[0];
+  firstInput.focus();
+  firstInput.value = "keep typing";
+  firstInput.dispatchEvent({ type: "input" });
+
+  const countBeforeDeferredPoll = decisionsList.replaceCount;
+  statusPayload.decisions = [
+    makeDecision(1, "First question (updated)", 1005),
+    makeDecision(2, "Second question", 1006),
+  ];
+  await runLatestPoll();
+
+  assert.equal(decisionsList.replaceCount, countBeforeDeferredPoll);
+  const inputsDuringFocus = findAll(decisionsList, (n) => n.classList.contains("reply-input"));
+  assert.equal(inputsDuringFocus[0], firstInput);
+  assert.equal(firstInput.value, "keep typing");
+
+  // 2. Blur / focusout flushes the deferred render and restores the draft.
+  firstInput.blur();
+  decisionsList.dispatchEvent({ type: "focusout" });
+  await flushMicrotasks();
+
+  assert.equal(decisionsList.replaceCount, countBeforeDeferredPoll + 1);
+  const inputsAfterFlush = findAll(decisionsList, (n) => n.classList.contains("reply-input"));
+  assert.equal(inputsAfterFlush.length, 2);
+  assert.equal(inputsAfterFlush[0].value, "keep typing");
+  assert.equal(inputsAfterFlush[1].value, "");
+
+  // 3. Unchanged decision list on subsequent poll skips DOM replacement completely.
+  const countBeforeUnchangedPoll = decisionsList.replaceCount;
+  statusPayload.generated_at = 1020;
+  statusPayload.daemon.last_heartbeat_at = 1020;
+  await runLatestPoll();
+  assert.equal(decisionsList.replaceCount, countBeforeUnchangedPoll);
+
+  // 4. Clicking send while a deferred poll occurred preserves click and clears draft on 200 OK.
+  inputsAfterFlush[0].focus();
+  inputsAfterFlush[0].value = "send via click";
+  inputsAfterFlush[0].dispatchEvent({ type: "input" });
+  statusPayload.decisions = [
+    makeDecision(1, "First question (updated again)", 1025),
+    makeDecision(2, "Second question", 1006),
+  ];
+  await runLatestPoll();
+  assert.equal(decisionsList.replaceCount, countBeforeUnchangedPoll);
+
+  const sendBtns = findAll(
+    decisionsList,
+    (n) => n.tagName === "BUTTON" && n.textContent === "전송"
+  );
+  assert.equal(sendBtns.length, 2);
+  decisionsList.dispatchEvent({ type: "pointerdown" });
+  inputsAfterFlush[0].blur();
+  decisionsList.dispatchEvent({ type: "focusout" });
+  await flushMicrotasks();
+  assert.equal(decisionsList.replaceCount, countBeforeUnchangedPoll);
+
+  globalThis.window.dispatchEvent({ type: "pointerup" });
+  sendBtns[0].dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+
+  assert.equal(actRequests.length, 1);
+  assert.equal(actRequests[0].url, "/api/decisions/1/act");
+  assert.deepEqual(actRequests[0].body, { action: "custom_reply", message: "send via click" });
+  const inputsAfterSend = findAll(decisionsList, (n) => n.classList.contains("reply-input"));
+  assert.equal(inputsAfterSend[0].value, "");
+
+  // 5. Failed submit (500 / 401) preserves the draft in replyDrafts.
+  inputsAfterSend[1].focus();
+  inputsAfterSend[1].value = "retry after error";
+  inputsAfterSend[1].dispatchEvent({ type: "input" });
+  nextActResult = { ok: false, status: 500, body: { error: "boom" } };
+  const sendBtnsAfterSend = findAll(
+    decisionsList,
+    (n) => n.tagName === "BUTTON" && n.textContent === "전송"
+  );
+  sendBtnsAfterSend[1].dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(actRequests.length, 2);
+  assert.equal(inputsAfterSend[1].value, "retry after error");
+
+  nextActResult = { ok: false, status: 401, body: { error: "unauthorized" } };
+  sendBtnsAfterSend[1].dispatchEvent({ type: "click" });
+  await flushMicrotasks();
+  assert.equal(inputsAfterSend[1].value, "retry after error");
+
+  // Re-authenticate after 401; draft remains intact for IME/Enter test.
+  const authTokenInput = elementsById.get("auth-token-input");
+  const authForm = elementsById.get("auth-form");
+  authTokenInput.value = "secret-token";
+  authForm.dispatchEvent({ type: "submit" });
+  await flushMicrotasks();
+
+  // 6. IME composing Enter does not submit; non-composing Enter does submit and clears draft.
+  nextActResult = { ok: true, status: 200, body: { ok: true } };
+  const actCountBeforeIme = actRequests.length;
+  inputsAfterSend[1].dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    isComposing: true,
+    keyCode: 229,
+  });
+  await flushMicrotasks();
+  assert.equal(actRequests.length, actCountBeforeIme);
+
+  inputsAfterSend[1].dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+  });
+  await flushMicrotasks();
+  assert.equal(actRequests.length, actCountBeforeIme + 1);
+  assert.equal(actRequests[actRequests.length - 1].url, "/api/decisions/2/act");
+  assert.deepEqual(actRequests[actRequests.length - 1].body, {
+    action: "custom_reply",
+    message: "retry after error",
+  });
+  const finalInputs = findAll(decisionsList, (n) => n.classList.contains("reply-input"));
+  assert.equal(finalInputs[1].value, "");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        script = harness.replace("__APP_SCRIPT__", app_script)
+        proc = subprocess.run(
+            [node_bin, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"Node UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
 
 
 if __name__ == "__main__":

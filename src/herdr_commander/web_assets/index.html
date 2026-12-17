@@ -781,7 +781,11 @@
     logTab: "audit",
     query: "",
     pollTimer: null,
+    replyDrafts: new Map(),
+    decisionsRenderDeferred: false,
+    lastDecisionsSignature: null,
   };
+  let pointerDownInDecisions = false;
 
   const subtitle = document.getElementById("subtitle");
   const errorBanner = document.getElementById("error-banner");
@@ -998,7 +1002,29 @@
     return el("span", { className: `tag ${attClass}`, textContent: agentInfo });
   }
 
+  function isEditingDecisionInput() {
+    const active = document.activeElement;
+    return Boolean(
+      active &&
+      decisionsList.contains(active) &&
+      active.classList &&
+      active.classList.contains("reply-input")
+    );
+  }
+
+  function flushDeferredDecisionsRender() {
+    if (!state.decisionsRenderDeferred || !state.data) return;
+    if (isEditingDecisionInput() || pointerDownInDecisions) return;
+    renderDecisions(state.data);
+  }
+
   function renderDecisions(data) {
+    state.decisionsRenderDeferred = false;
+    for (const d of data.decisions || []) {
+      if (d.status !== "open") {
+        state.replyDrafts.delete(String(d.id));
+      }
+    }
     const items = (data.decisions || []).filter((item) => {
       if (state.decCat !== "all" && item.category !== state.decCat) return false;
       return matchesQuery([
@@ -1008,6 +1034,17 @@
       ]);
     });
     decisionsCount.textContent = String(items.length);
+    const signature = JSON.stringify({
+      decStatus: state.decStatus,
+      decCat: state.decCat,
+      decExpanded: state.decExpanded,
+      hasQuery: Boolean(state.query),
+      items,
+    });
+    if (signature === state.lastDecisionsSignature) {
+      return;
+    }
+    state.lastDecisionsSignature = signature;
     if (!items.length) {
       decisionsMore.hidden = true;
       decisionsMore.replaceChildren();
@@ -1118,11 +1155,20 @@
               );
             }
           }
+          const draftKey = String(item.id);
           const replyInput = el("input", {
             className: "reply-input",
             type: "text",
             placeholder: "직접 보낼 지시 입력...",
             "aria-label": `결정 #${item.id} 직접 답글`,
+          });
+          replyInput.value = state.replyDrafts.get(draftKey) || "";
+          replyInput.addEventListener("input", () => {
+            if (replyInput.value) {
+              state.replyDrafts.set(draftKey, replyInput.value);
+            } else {
+              state.replyDrafts.delete(draftKey);
+            }
           });
           const sendBtn = el("button", {
             className: "btn small",
@@ -1139,7 +1185,7 @@
           };
           sendBtn.addEventListener("click", doReply);
           replyInput.addEventListener("keydown", (ev) => {
-            if (ev.key === "Enter") {
+            if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229) {
               ev.preventDefault();
               doReply();
             }
@@ -1371,10 +1417,14 @@
     logsBody.replaceChildren(...rows);
   }
 
-  function renderAll() {
+  function renderAll({ fromPoll = false } = {}) {
     if (!state.data) return;
     renderSummary(state.data);
-    renderDecisions(state.data);
+    if (fromPoll && (isEditingDecisionInput() || pointerDownInDecisions)) {
+      state.decisionsRenderDeferred = true;
+    } else {
+      renderDecisions(state.data);
+    }
     renderSpaces(state.data);
     renderPrs(state.data);
     renderLogs(state.data);
@@ -1439,6 +1489,8 @@
       if (!resp.ok) {
         throw new Error(payload.error || `HTTP ${resp.status}`);
       }
+      state.replyDrafts.delete(String(item.id));
+      state.lastDecisionsSignature = null;
       errorBanner.hidden = true;
       await loadStatus();
     } catch (err) {
@@ -1484,10 +1536,10 @@
   function scheduleNextPoll(pendingCount) {
     if (state.pollTimer) clearTimeout(state.pollTimer);
     const delay = pendingCount > 0 ? BUSY_REFRESH_MS : IDLE_REFRESH_MS;
-    state.pollTimer = setTimeout(loadStatus, delay);
+    state.pollTimer = setTimeout(() => loadStatus({ fromPoll: true }), delay);
   }
 
-  async function loadStatus() {
+  async function loadStatus({ fromPoll = false } = {}) {
     const params = new URLSearchParams({
       scope: state.spaceScope,
       decision_scope: state.decScope,
@@ -1500,7 +1552,7 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       state.data = await resp.json();
       errorBanner.hidden = true;
-      renderAll();
+      renderAll({ fromPoll });
       const pendingCount = (state.data.summary && state.data.summary.pending_commands) || 0;
       const periodSec = pendingCount > 0 ? 2 : 15;
       footerStatus.textContent = `마지막 확인 ${fmtTime(state.data.generated_at)} · ${periodSec}초마다 자동 갱신합니다.`;
@@ -1625,7 +1677,24 @@
       filterInput.focus();
     }
   });
-  refreshBtn.addEventListener("click", loadStatus);
+  decisionsList.addEventListener("pointerdown", () => {
+    pointerDownInDecisions = true;
+  });
+  window.addEventListener("pointerup", () => {
+    if (!pointerDownInDecisions) return;
+    pointerDownInDecisions = false;
+    setTimeout(flushDeferredDecisionsRender, 0);
+  });
+  window.addEventListener("pointercancel", () => {
+    pointerDownInDecisions = false;
+  });
+  decisionsList.addEventListener("focusout", () => {
+    if (!state.decisionsRenderDeferred) return;
+    setTimeout(() => {
+      if (!pointerDownInDecisions) flushDeferredDecisionsRender();
+    }, 0);
+  });
+  refreshBtn.addEventListener("click", () => loadStatus());
 
   refreshAuthStatus();
   loadStatus();
