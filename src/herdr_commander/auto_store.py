@@ -139,6 +139,13 @@ def _norm_cwd(cwd: str | None) -> str | None:
     return os.path.normpath(os.path.abspath(os.path.expanduser(cwd.strip())))
 
 
+def _labels_compatible(left: str | None, right: str | None) -> bool:
+    """Return True when either label is blank or both match case-insensitively."""
+    clean_left = (left or "").strip().lower()
+    clean_right = (right or "").strip().lower()
+    return not clean_left or not clean_right or clean_left == clean_right
+
+
 def is_commander_self_space(
     space: SpaceSnapshot,
     *,
@@ -1055,6 +1062,31 @@ class AutoStore:
                         clean_label = clean_label or bound["label"]
                         norm_cwd = norm_cwd or bound["cwd"]
                         norm_pr = norm_pr or bound["pr_number"]
+                if (
+                    binding_key is None
+                    and clean_ws is None
+                    and norm_pr is None
+                    and clean_label is not None
+                ):
+                    live_matches = conn.execute(
+                        "SELECT binding_key, workspace_id, label, cwd, pr_number "
+                        "FROM space_bindings "
+                        "WHERE workspace_id IS NOT NULL "
+                        "AND LOWER(TRIM(COALESCE(label, ''))) = LOWER(?)",
+                        (clean_label,),
+                    ).fetchall()
+                    if norm_cwd is not None:
+                        cwd_matches = [r for r in live_matches if _norm_cwd(r["cwd"]) == norm_cwd]
+                        if cwd_matches:
+                            live_matches = cwd_matches
+                    if len(live_matches) == 1:
+                        bound = live_matches[0]
+                        binding_key = str(bound["binding_key"])
+                        clean_ws = str(bound["workspace_id"])
+                        norm_cwd = norm_cwd or bound["cwd"]
+                        norm_pr = norm_pr or bound["pr_number"]
+                    else:
+                        binding_key = compute_space_binding_key(label=clean_label)
                 if binding_key is None and any((norm_pr, norm_cwd, clean_label, clean_ws)):
                     binding_key = compute_space_binding_key(
                         pr_number=norm_pr,
@@ -1394,14 +1426,28 @@ class AutoStore:
                 claimed_bkeys: set[str] = set()
                 matched_prev_keys: set[str] = set()
 
-                def _can_reuse_prev(row: sqlite3.Row | None, ws_id: str) -> bool:
+                def _can_reuse_prev(
+                    row: sqlite3.Row | None,
+                    ws_id: str,
+                    *,
+                    space_label: str = "",
+                    pr_num: str | None = None,
+                ) -> bool:
                     if row is None:
                         return False
                     row_bkey = str(row["binding_key"])
                     if row_bkey in claimed_bkeys:
                         return False
                     row_ws = row["workspace_id"]
-                    if row_ws is not None and str(row_ws) != ws_id and str(row_ws) in live_ws_ids:
+                    if row_ws is not None and str(row_ws) == ws_id:
+                        return True
+                    if row_ws is not None and str(row_ws) in live_ws_ids:
+                        return False
+                    if (
+                        row_bkey.startswith("cwd:")
+                        and not (pr_num and row["pr_number"] and str(row["pr_number"]) == pr_num)
+                        and not _labels_compatible(row["label"], space_label)
+                    ):
                         return False
                     return True
 
@@ -1418,21 +1464,59 @@ class AutoStore:
                     subtabs_working = space.sub_tabs.any_working
                     subtabs_blocked = space.sub_tabs.any_blocked
 
-                    candidates: list[sqlite3.Row | None] = [
-                        by_ws.get(space.workspace_id),
-                        by_bkey.get(base_bkey),
-                        by_bkey.get(disambig_bkey),
-                    ]
-                    if pr_num:
-                        candidates.extend(by_pr.get(pr_num, ()))
-                    if cwd:
-                        candidates.extend(by_cwd.get(cwd, ()))
-
+                    ws_cand = by_ws.get(space.workspace_id)
                     prev: sqlite3.Row | None = None
-                    for cand in candidates:
-                        if _can_reuse_prev(cand, space.workspace_id):
-                            prev = cand
-                            break
+                    if _can_reuse_prev(
+                        ws_cand, space.workspace_id, space_label=space.label, pr_num=pr_num
+                    ):
+                        prev = ws_cand
+                    else:
+                        candidates: list[sqlite3.Row | None] = [
+                            by_bkey.get(base_bkey),
+                            by_bkey.get(disambig_bkey),
+                        ]
+                        if pr_num:
+                            candidates.extend(by_pr.get(pr_num, ()))
+                        if cwd:
+                            candidates.extend(by_cwd.get(cwd, ()))
+
+                        reusable = [
+                            cand
+                            for cand in candidates
+                            if _can_reuse_prev(
+                                cand, space.workspace_id, space_label=space.label, pr_num=pr_num
+                            )
+                        ]
+                        clean_sp_label = space.label.strip().lower()
+                        if clean_sp_label:
+                            for cand in reusable:
+                                assert cand is not None
+                                if str(cand["label"] or "").strip().lower() == clean_sp_label:
+                                    prev = cand
+                                    break
+                        if prev is None and reusable:
+                            prev = reusable[0]
+
+                    def _base_bkey_available(
+                        bkey: str = base_bkey,
+                        ws_id: str = space.workspace_id,
+                        sp_label: str = space.label,
+                    ) -> bool:
+                        if bkey in claimed_bkeys:
+                            return False
+                        base_row = by_bkey.get(bkey)
+                        base_owner_live = (
+                            base_row is not None
+                            and base_row["workspace_id"] is not None
+                            and str(base_row["workspace_id"]) in live_ws_ids
+                            and str(base_row["workspace_id"]) != ws_id
+                        )
+                        base_row_other_task = (
+                            base_row is not None
+                            and bkey.startswith("cwd:")
+                            and not _labels_compatible(base_row["label"], sp_label)
+                        )
+                        return not base_owner_live and not base_row_other_task
 
                     if prev is not None:
                         effective_bkey = str(prev["binding_key"])
@@ -1448,18 +1532,7 @@ class AutoStore:
                                 and base_bkey != old_bkey.split("#ws:", 1)[0]
                             )
                             if should_rekey:
-                                base_row = by_bkey.get(base_bkey)
-                                base_owner_live = (
-                                    base_row is not None
-                                    and base_row["workspace_id"] is not None
-                                    and str(base_row["workspace_id"]) in live_ws_ids
-                                    and str(base_row["workspace_id"]) != space.workspace_id
-                                )
-                                new_bkey = (
-                                    base_bkey
-                                    if (base_bkey not in claimed_bkeys and not base_owner_live)
-                                    else disambig_bkey
-                                )
+                                new_bkey = base_bkey if _base_bkey_available() else disambig_bkey
                                 if new_bkey != old_bkey:
                                     if new_bkey in by_bkey:
                                         conn.execute(
@@ -1500,19 +1573,17 @@ class AutoStore:
                                     by_bkey[new_bkey] = prev
                                     effective_bkey = new_bkey
                     else:
-                        base_row = by_bkey.get(base_bkey)
-                        base_owner_live = (
-                            base_row is not None
-                            and base_row["workspace_id"] is not None
-                            and str(base_row["workspace_id"]) in live_ws_ids
-                            and str(base_row["workspace_id"]) != space.workspace_id
-                        )
-                        if base_bkey not in claimed_bkeys and not base_owner_live:
+                        if _base_bkey_available():
                             effective_bkey = base_bkey
                         else:
                             effective_bkey = disambig_bkey
                             existing_disambig = by_bkey.get(effective_bkey)
-                            if _can_reuse_prev(existing_disambig, space.workspace_id):
+                            if _can_reuse_prev(
+                                existing_disambig,
+                                space.workspace_id,
+                                space_label=space.label,
+                                pr_num=pr_num,
+                            ):
                                 prev = existing_disambig
 
                     claimed_bkeys.add(effective_bkey)
@@ -1667,8 +1738,17 @@ class AutoStore:
                     conn.execute(
                         "UPDATE decisions SET workspace_id = ?, updated_at = ? "
                         "WHERE binding_key = ? AND status = 'open' "
-                        "AND (workspace_id IS NULL OR workspace_id != ?)",
-                        (space.workspace_id, ts, effective_bkey, space.workspace_id),
+                        "AND (workspace_id IS NULL OR workspace_id != ?) "
+                        "AND (label IS NULL OR TRIM(label) = '' OR ? = '' "
+                        "OR LOWER(TRIM(label)) = LOWER(?))",
+                        (
+                            space.workspace_id,
+                            ts,
+                            effective_bkey,
+                            space.workspace_id,
+                            clean_label,
+                            clean_label,
+                        ),
                     )
                     conn.execute(
                         "UPDATE circuit_breaker_spaces SET binding_key = ? "

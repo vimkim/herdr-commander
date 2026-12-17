@@ -325,6 +325,25 @@ def _query_commands(
     ]
 
 
+def _match_live_space(
+    ws: Any,
+    bk: Any,
+    dec_label: Any,
+    live_by_ws: Mapping[str, dict[str, str | None]],
+    live_by_bk: Mapping[str, dict[str, str | None]],
+) -> dict[str, str | None] | None:
+    """Resolve a decision's live Space by workspace ID or compatible binding key."""
+    if ws and str(ws) in live_by_ws:
+        return live_by_ws[str(ws)]
+    if bk and str(bk) in live_by_bk:
+        cand = live_by_bk[str(bk)]
+        clean_dec = str(dec_label or "").strip().lower()
+        clean_cur = str(cand.get("label") or "").strip().lower()
+        if not clean_dec or not clean_cur or clean_dec == clean_cur:
+            return cand
+    return None
+
+
 def _query_decisions(
     conn: sqlite3.Connection,
     *,
@@ -383,8 +402,17 @@ def _query_decisions(
             "EXISTS (SELECT 1 FROM space_bindings sb "
             "WHERE sb.workspace_id IS NOT NULL "
             "AND (? IS NULL OR sb.workspace_id != ?) "
-            "AND (sb.workspace_id = decisions.workspace_id "
-            "OR sb.binding_key = decisions.binding_key))"
+            "AND ("
+            "sb.workspace_id = decisions.workspace_id "
+            "OR ("
+            "sb.binding_key = decisions.binding_key "
+            "AND ("
+            "decisions.label IS NULL OR TRIM(decisions.label) = '' "
+            "OR sb.label IS NULL OR TRIM(sb.label) = '' "
+            "OR LOWER(TRIM(decisions.label)) = LOWER(TRIM(sb.label))"
+            ")"
+            ")"
+            "))"
         )
         params.extend([exclude_workspace_id, exclude_workspace_id])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -395,11 +423,7 @@ def _query_decisions(
         item = _decision_to_dict(row)
         ws = item["workspace_id"]
         bk = item["binding_key"]
-        live_info: dict[str, str | None] | None = None
-        if ws and ws in live_by_ws:
-            live_info = live_by_ws[ws]
-        elif bk and bk in live_by_bk:
-            live_info = live_by_bk[bk]
+        live_info = _match_live_space(ws, bk, item["label"], live_by_ws, live_by_bk)
         is_live = live_info is not None
         current_label = live_info["label"] if live_info else None
         resolved_ws = (live_info["workspace_id"] if live_info else None) or ws
@@ -477,11 +501,7 @@ def _query_decisions(
         by_category[cat] = by_category.get(cat, 0) + 1
         ws = r["workspace_id"]
         bk = r["binding_key"]
-        live_info_cnt: dict[str, str | None] | None = None
-        if ws and str(ws) in live_by_ws:
-            live_info_cnt = live_by_ws[str(ws)]
-        elif bk and str(bk) in live_by_bk:
-            live_info_cnt = live_by_bk[str(bk)]
+        live_info_cnt = _match_live_space(ws, bk, r["label"], live_by_ws, live_by_bk)
         is_live = live_info_cnt is not None
         cur_lbl = live_info_cnt["label"] if live_info_cnt else None
         if is_live:

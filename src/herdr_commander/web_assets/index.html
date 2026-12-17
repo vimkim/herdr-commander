@@ -985,7 +985,10 @@
 
   function renderSpaceBadge(item) {
     if (!item.live) {
-      return el("span", { className: "tag", textContent: "종료됨" });
+      return el("span", {
+        className: "tag",
+        textContent: item.workspace_id ? "종료됨" : "Space 없음",
+      });
     }
     const att = item.space_attention || "-";
     const attClass = att === "blocked" ? "danger" : (att === "done" ? "ok" : (att === "working" ? "accent" : ""));
@@ -1145,7 +1148,7 @@
         } else {
           const reasonText = item.label_mismatch
             ? "현재 Space 작업이 바뀌어 전송할 수 없습니다."
-            : "종료된 Space입니다.";
+            : (item.workspace_id ? "종료된 Space입니다." : "연결된 Space가 없는 결정입니다.");
           actionRow.push(el("span", { className: "muted", textContent: reasonText }));
         }
         const resolveBtn = el("button", {

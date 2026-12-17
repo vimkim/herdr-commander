@@ -14,7 +14,7 @@ from pathlib import Path
 
 from herdr_commander.auto_daemon import process_pending_operator_commands
 from herdr_commander.auto_store import AutoStore
-from herdr_commander.models import CliError, SpaceSnapshot, SubTabRollup
+from herdr_commander.models import CliError, PrimaryPane, SpaceSnapshot, SubTabRollup
 from herdr_commander.web_auth import (
     ensure_web_token,
     is_request_authorized,
@@ -905,6 +905,88 @@ class WebAuthAndQueueTests(unittest.TestCase):
             self.assertEqual(by_id[cmd_res["id"]]["status"], "failed")
             self.assertEqual(by_id[cmd_res["id"]]["error"], "decision_not_open:resolved")
             self.assertEqual(sent_prompts, [])
+
+    def test_snapshot_excludes_mismatched_shared_cwd_backlog_and_renders_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "auto.db"
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            empty_rollup = SubTabRollup(
+                extra_tab_count=0,
+                extra_pane_count=0,
+                status_counts={},
+                any_blocked=False,
+                any_working=False,
+            )
+            shared_dir = str(Path(tmp) / "my-cubrid")
+            store.sync_live_spaces(
+                [
+                    SpaceSnapshot(
+                        workspace_id="w10",
+                        label="today-open-triage",
+                        number=1,
+                        focused=False,
+                        is_self=False,
+                        deleted_hint=False,
+                        primary_tab_id="t1",
+                        primary_tab_label="main",
+                        primary_pane=PrimaryPane(
+                            pane_id="w10:p1",
+                            cwd=shared_dir,
+                            foreground_cwd=shared_dir,
+                            cwd_exists=True,
+                            agent_kind="claude",
+                            agent_name="claude",
+                            raw_status="idle",
+                            effective_status="idle",
+                            interactive_ready=True,
+                            session_id=None,
+                            revision=1,
+                        ),
+                        sub_tabs=empty_rollup,
+                        attention="idle",
+                        tabs=(),
+                    ),
+                ],
+                now=100.0,
+            )
+            live_bkey = store.get_space_binding_by_ws("w10").binding_key  # type: ignore[union-attr]
+            # Legacy mismatched-label decision sharing binding_key without live workspace_id
+            store.add_decision(
+                summary="Backlog order question",
+                label="OOS-backlog",
+                cwd=shared_dir,
+                binding_key=live_bkey,
+                now=110.0,
+            )
+            # In-place renamed decision on live workspace_id keeps label_mismatch=True
+            store.add_decision(
+                summary="Renamed in-place question",
+                workspace_id="w10",
+                label="old-task",
+                now=111.0,
+            )
+
+            snap_live = load_web_status(db_path, env={}, decision_scope="live")
+            self.assertEqual(
+                [d["summary"] for d in snap_live["decisions"]],
+                ["Renamed in-place question"],
+            )
+            self.assertEqual(snap_live["summary"]["open_decisions"], 2)
+            self.assertEqual(snap_live["summary"]["open_decisions_live"], 1)
+            self.assertEqual(snap_live["summary"]["open_decisions_stale"], 1)
+            self.assertEqual(snap_live["summary"]["open_decisions_offline"], 1)
+
+            snap_all = load_web_status(db_path, env={}, decision_scope="all")
+            by_sum = {d["summary"]: d for d in snap_all["decisions"]}
+            self.assertFalse(by_sum["Backlog order question"]["live"])
+            self.assertIsNone(by_sum["Backlog order question"]["workspace_id"])
+            self.assertTrue(by_sum["Renamed in-place question"]["live"])
+            self.assertTrue(by_sum["Renamed in-place question"]["label_mismatch"])
+
+            index_html = (WEB_ASSETS / "index.html").read_text(encoding="utf-8")
+            self.assertIn("Space 없음", index_html)
+            self.assertIn("연결된 Space가 없는 결정입니다.", index_html)
 
 
 if __name__ == "__main__":

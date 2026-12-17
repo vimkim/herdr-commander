@@ -1024,6 +1024,191 @@ class AutoStoreSqliteTests(unittest.TestCase):
             self.assertEqual(orphan_after.resolution_note, "auto-resolved: space offline")
             self.assertEqual(manual_final.status, "open")
 
+    def test_spaceless_label_isolation_and_shared_cwd_task_separation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shared_dir = tmp_path / "my-cubrid"
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            norm_shared = os.path.normpath(os.path.abspath(shared_dir))
+            store = AutoStore(resolve_auto_db_path(tmp_path / "state"))
+            store.ensure_schema()
+
+            def _snap_for(*entries: tuple[str, str, str]) -> dict:
+                cmd_dir = tmp_path / "commander"
+                cmd_dir.mkdir(parents=True, exist_ok=True)
+                workspaces = [
+                    {
+                        "workspace_id": "w4",
+                        "number": 99,
+                        "label": "herdr-spaces-status",
+                        "focused": True,
+                        "active_tab_id": "w4:t1",
+                        "tab_count": 1,
+                        "pane_count": 1,
+                        "agent_status": "working",
+                    }
+                ]
+                tabs = [
+                    {
+                        "tab_id": "w4:t1",
+                        "workspace_id": "w4",
+                        "number": 1,
+                        "label": "1 [t1]",
+                        "focused": True,
+                        "pane_count": 1,
+                        "agent_status": "working",
+                    }
+                ]
+                panes = [
+                    {
+                        "pane_id": "w4:p1",
+                        "tab_id": "w4:t1",
+                        "workspace_id": "w4",
+                        "cwd": str(cmd_dir),
+                        "foreground_cwd": str(cmd_dir),
+                        "focused": True,
+                        "agent": "agy",
+                        "agent_status": "working",
+                        "interactive_ready": True,
+                        "revision": 1,
+                    }
+                ]
+                for idx, (ws_id, lbl, st) in enumerate(entries, start=1):
+                    workspaces.append(
+                        {
+                            "workspace_id": ws_id,
+                            "number": idx,
+                            "label": lbl,
+                            "focused": False,
+                            "active_tab_id": f"{ws_id}:t1",
+                            "tab_count": 1,
+                            "pane_count": 1,
+                            "agent_status": st,
+                        }
+                    )
+                    tabs.append(
+                        {
+                            "tab_id": f"{ws_id}:t1",
+                            "workspace_id": ws_id,
+                            "number": 1,
+                            "label": "1 [t1]",
+                            "focused": False,
+                            "pane_count": 1,
+                            "agent_status": st,
+                        }
+                    )
+                    panes.append(
+                        {
+                            "pane_id": f"{ws_id}:p1",
+                            "tab_id": f"{ws_id}:t1",
+                            "workspace_id": ws_id,
+                            "cwd": str(shared_dir),
+                            "foreground_cwd": str(shared_dir),
+                            "focused": False,
+                            "agent": "claude",
+                            "agent_status": st,
+                            "interactive_ready": True,
+                            "revision": 10 + idx,
+                        }
+                    )
+                return {
+                    "protocol": 22,
+                    "version": "0.9.5",
+                    "focused_workspace_id": "w4",
+                    "focused_tab_id": "w4:t1",
+                    "focused_pane_id": "w4:p1",
+                    "workspaces": workspaces,
+                    "tabs": tabs,
+                    "panes": panes,
+                    "layouts": [],
+                    "agents": [],
+                }
+
+            # 1) Spaceless backlog decision in shared_dir gets label:... key, never cwd:...
+            backlog = store.add_decision(
+                summary="Pick next OOS issue?",
+                label="OOS-backlog",
+                cwd=str(shared_dir),
+                dedupe_key="oos:backlog:order",
+                now=100.0,
+            )
+            self.assertEqual(backlog.binding_key, "label:oos-backlog")
+            self.assertIsNone(backlog.workspace_id)
+
+            # 2) Legacy pre-existing decision on cwd:<shared> with label OOS-backlog stays untouched
+            #    when a differently-labeled Space syncs on shared_dir.
+            legacy_dec = store.add_decision(
+                summary="Legacy backlog item",
+                label="OOS-backlog",
+                cwd=str(shared_dir),
+                binding_key=f"cwd:{norm_shared}",
+                now=101.0,
+            )
+            store.sync_live_spaces(
+                parse_snapshot(_snap_for(("w1", "CBRD-28276", "done")), self_workspace_id="w4"),
+                now=110.0,
+            )
+            legacy_after = store.get_decision(legacy_dec.id)
+            assert legacy_after is not None
+            self.assertIsNone(legacy_after.workspace_id)
+
+            # 3) Spaceless add_decision with a unique matching live Space adopts its workspace_id.
+            matched_dec = store.add_decision(
+                summary="Cleanup CBRD-28276?",
+                label="CBRD-28276",
+                cwd=str(shared_dir),
+                now=115.0,
+            )
+            self.assertEqual(matched_dec.workspace_id, "w1")
+            self.assertEqual(matched_dec.binding_key, f"cwd:{norm_shared}")
+            store.set_space_paused("w1", paused=True, reason="manual_pause", now=116.0)
+
+            # 4) Seed an offline oos-tracker row on #ws:w_old, then close w1 and open w2 & w3.
+            store.sync_live_spaces(
+                parse_snapshot(
+                    _snap_for(("w1", "CBRD-28276", "done"), ("w_old", "oos-tracker", "idle")),
+                    self_workspace_id="w4",
+                ),
+                now=120.0,
+            )
+            b_old = store.get_space_binding_by_ws("w_old")
+            assert b_old is not None
+            self.assertEqual(b_old.binding_key, f"cwd:{norm_shared}#ws:w_old")
+
+            # Close both w1 and w_old.
+            store.sync_live_spaces(
+                parse_snapshot(_snap_for(), self_workspace_id="w4"),
+                now=130.0,
+            )
+
+            # Open w2 (today-open-triage) and w3 (oos-tracker) in shared_dir:
+            # - w2 must NOT reuse CBRD-28276's cwd:<shared> row or inherit paused=True/decision
+            # - w3 must rebind to its own oos-tracker row (#ws:w_old), not CBRD-28276's row
+            # - backlog decision must keep workspace_id=None
+            store.sync_live_spaces(
+                parse_snapshot(
+                    _snap_for(
+                        ("w2", "today-open-triage", "working"),
+                        ("w3", "oos-tracker", "done"),
+                    ),
+                    self_workspace_id="w4",
+                ),
+                now=140.0,
+            )
+            b_w2 = store.get_space_binding_by_ws("w2")
+            b_w3 = store.get_space_binding_by_ws("w3")
+            assert b_w2 is not None and b_w3 is not None
+            self.assertEqual(b_w2.binding_key, f"cwd:{norm_shared}#ws:w2")
+            self.assertFalse(b_w2.paused)
+            self.assertEqual(b_w3.binding_key, f"cwd:{norm_shared}#ws:w_old")
+            self.assertFalse(b_w3.paused)
+
+            backlog_after = store.get_decision(backlog.id)
+            matched_after = store.get_decision(matched_dec.id)
+            assert backlog_after is not None and matched_after is not None
+            self.assertIsNone(backlog_after.workspace_id)
+            self.assertEqual(matched_after.workspace_id, "w1")
+
 
 class AutoDaemonAndCliTests(unittest.TestCase):
     def test_daemon_duplicate_instance_refusal(self) -> None:
