@@ -447,7 +447,9 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                         "decider_launcher": {"type": ["string", "null"]},
                         "decider_launcher_source": {"type": ["string", "null"]},
                         "effective_decide_model": {"type": ["string", "null"]},
+                        "effective_decide_effort": {"type": ["string", "null"]},
                         "rotate_launcher": {"type": ["string", "null"]},
+                        "herdr_web_ui_base_url": {"type": ["string", "null"]},
                         "limits": {"type": "object"},
                         "summary": {"type": "object"},
                         "decisions": {"type": "array", "items": {"type": "object"}},
@@ -455,6 +457,7 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                         "prs": {"type": "array", "items": {"type": "object"}},
                         "recent_audit": {"type": "array", "items": {"type": "object"}},
                         "recent_events": {"type": "array", "items": {"type": "object"}},
+                        "recent_commands": {"type": "array", "items": {"type": "object"}},
                     },
                 },
                 "DecisionsResponse": {

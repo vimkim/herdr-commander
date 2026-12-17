@@ -413,6 +413,28 @@ def process_pending_operator_commands(
         dec_id = cmd.get("decision_id")
         ws_id = cmd.get("workspace_id")
         bkey = cmd.get("binding_key")
+        if dec_id is not None:
+            dec_rec = store.get_decision(int(dec_id))
+            if dec_rec is None or dec_rec.status != "open":
+                dec_state = dec_rec.status if dec_rec is not None else "missing"
+                err = f"decision_not_open:{dec_state}"
+                store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+                store.record_audit_entry(
+                    {
+                        "workspace_id": ws_id,
+                        "action": f"operator_{cmd['action']}",
+                        "reason": err,
+                        "outcome": "aborted_resolved",
+                        "policy": "operator-web",
+                        "decision_id": dec_id,
+                    },
+                    source="operator-web",
+                    binding_key=bkey,
+                    label=cmd.get("expected_label"),
+                    now=ts,
+                )
+                outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+                continue
         if not ws_id and bkey:
             binding = store.get_space_binding(str(bkey))
             if binding is not None:
@@ -489,6 +511,25 @@ def process_pending_operator_commands(
                     transient_reason = "waiting: non_empty_prompt_buffer"
 
         if transient_reason is not None:
+            if cmd["action"] == "accept_recommended":
+                err = "aborted_space_working"
+                store.complete_operator_command(cmd_id, status="failed", error=err, now=ts)
+                store.record_audit_entry(
+                    {
+                        "workspace_id": live_space.workspace_id,
+                        "action": f"operator_{cmd['action']}",
+                        "reason": f"{err} ({transient_reason})",
+                        "outcome": "aborted_stale",
+                        "policy": "operator-web",
+                        "decision_id": dec_id,
+                    },
+                    source="operator-web",
+                    binding_key=bkey,
+                    label=current_label,
+                    now=ts,
+                )
+                outcomes.append({"id": cmd_id, "status": "failed", "error": err})
+                continue
             if (ts - float(cmd["created_at"])) < busy_timeout_seconds:
                 store.update_operator_command_note(cmd_id, error=transient_reason, now=ts)
                 outcomes.append({"id": cmd_id, "status": "pending", "error": transient_reason})

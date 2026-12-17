@@ -17,7 +17,13 @@ from .auto_store import (
     resolve_auto_daemon_lock_path,
     resolve_auto_db_path,
 )
-from .config import load_commander_config, resolve_config_path, resolve_decider_selection
+from .config import (
+    build_web_ui_url,
+    load_commander_config,
+    resolve_config_path,
+    resolve_decider_selection,
+    resolve_web_ui_settings,
+)
 from .herdr_client import resolve_executable, resolve_state_dir
 from .models import (
     ATTENTION_ORDER,
@@ -29,6 +35,7 @@ from .models import (
     DEFAULT_AUTO_REPORT_INTERVAL,
     DEFAULT_AUTO_USER_COOLDOWN,
     CliError,
+    sanitize_recommendation,
 )
 
 _DECISION_CATEGORY_ORDER: dict[str, int] = {
@@ -118,6 +125,21 @@ def _read_config(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def _resolve_web_ui_config(
+    env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str, str | None]:
+    env_map = env if env is not None else os.environ
+    try:
+        cmd_cfg = load_commander_config(env_map)
+        return resolve_web_ui_settings(cmd_cfg, env_map)
+    except CliError:
+        return None, "terminal", None
+
+
+def _has_actionable_recommendation(recommendation: str | None, detail: str | None) -> bool:
+    return sanitize_recommendation(recommendation, detail) is not None
+
+
 def _resolve_launcher_info(
     db_config: Mapping[str, Any] | None,
     env: Mapping[str, str] | None = None,
@@ -133,27 +155,36 @@ def _resolve_launcher_info(
     )
     try:
         cmd_cfg = load_commander_config(env_map)
-        spec, eff_model, _, eff_src = resolve_decider_selection(
+        spec, eff_model, eff_effort, eff_src = resolve_decider_selection(
             cmd_cfg,
             stored_launcher=stored_launcher,
             stored_model=stored_model,
             env=env_map,
             executable_resolver=lambda exe: resolve_executable(exe, env_map),
         )
+        base_url, view, machine = resolve_web_ui_settings(cmd_cfg, env_map)
         return {
             "config_path": cmd_cfg.config_path,
             "decider_launcher": spec.name,
             "decider_launcher_source": eff_src,
-            "effective_decide_model": eff_model or "",
+            "effective_decide_model": eff_model,
+            "effective_decide_effort": eff_effort,
             "rotate_launcher": cmd_cfg.rotate_launcher,
+            "herdr_web_ui_base_url": base_url,
+            "herdr_web_ui_view": view,
+            "herdr_web_ui_machine": machine,
         }
     except CliError:
         return {
             "config_path": str(resolve_config_path(env_map)),
             "decider_launcher": None,
             "decider_launcher_source": None,
-            "effective_decide_model": stored_model or "",
+            "effective_decide_model": None,
+            "effective_decide_effort": None,
             "rotate_launcher": None,
+            "herdr_web_ui_base_url": None,
+            "herdr_web_ui_view": "terminal",
+            "herdr_web_ui_machine": None,
         }
 
 
@@ -303,21 +334,32 @@ def _query_decisions(
     scope: str = "live",
     exclude_workspace_id: str | None = None,
     limit: int = 100,
+    web_ui: tuple[str | None, str, str | None] = (None, "terminal", None),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    base_url, view, machine = web_ui
     live_rows = conn.execute(
-        "SELECT binding_key, workspace_id, label FROM space_bindings "
+        "SELECT binding_key, workspace_id, label, pane_id, attention, agent_kind, agent_status "
+        "FROM space_bindings "
         "WHERE workspace_id IS NOT NULL AND (? IS NULL OR workspace_id != ?)",
         (exclude_workspace_id, exclude_workspace_id),
     ).fetchall()
-    live_by_ws: dict[str, str | None] = {}
-    live_by_bk: dict[str, tuple[str | None, str | None]] = {}
+    live_by_ws: dict[str, dict[str, str | None]] = {}
+    live_by_bk: dict[str, dict[str, str | None]] = {}
     for r in live_rows:
         ws_val = str(r["workspace_id"])
         lbl_val = str(r["label"]) if r["label"] else None
         bk_val = str(r["binding_key"]) if r["binding_key"] else None
-        live_by_ws[ws_val] = lbl_val
+        info: dict[str, str | None] = {
+            "workspace_id": ws_val,
+            "label": lbl_val,
+            "pane_id": str(r["pane_id"]) if r["pane_id"] else None,
+            "attention": str(r["attention"]) if r["attention"] else None,
+            "agent_kind": str(r["agent_kind"]) if r["agent_kind"] else None,
+            "agent_status": str(r["agent_status"]) if r["agent_status"] else None,
+        }
+        live_by_ws[ws_val] = info
         if bk_val:
-            live_by_bk[bk_val] = (ws_val, lbl_val)
+            live_by_bk[bk_val] = info
 
     pending_by_dec: dict[int, dict[str, Any]] = {}
     for cmd in _query_commands(conn, status="pending", limit=200):
@@ -353,14 +395,22 @@ def _query_decisions(
         item = _decision_to_dict(row)
         ws = item["workspace_id"]
         bk = item["binding_key"]
-        is_live = False
-        current_label: str | None = None
+        live_info: dict[str, str | None] | None = None
         if ws and ws in live_by_ws:
-            is_live = True
-            current_label = live_by_ws[ws]
+            live_info = live_by_ws[ws]
         elif bk and bk in live_by_bk:
-            is_live = True
-            current_label = live_by_bk[bk][1]
+            live_info = live_by_bk[bk]
+        is_live = live_info is not None
+        current_label = live_info["label"] if live_info else None
+        resolved_ws = (live_info["workspace_id"] if live_info else None) or ws
+        pane_id = live_info["pane_id"] if live_info else None
+        space_attention = live_info["attention"] if live_info else None
+        space_agent_kind = live_info["agent_kind"] if live_info else None
+        space_agent_status = live_info["agent_status"] if live_info else None
+        space_working = bool(
+            is_live
+            and (space_attention == "working" or space_agent_status in {"working", "busy_bg"})
+        )
         exp_label = (item["label"] or "").strip()
         cur_label_clean = (current_label or "").strip()
         label_mismatch = bool(
@@ -369,6 +419,27 @@ def _query_decisions(
         item["live"] = is_live
         item["current_label"] = current_label
         item["label_mismatch"] = label_mismatch
+        item["space_attention"] = space_attention
+        item["space_agent_kind"] = space_agent_kind
+        item["space_agent_status"] = space_agent_status
+        item["space_pane_id"] = pane_id
+        item["space_working"] = space_working
+        item["has_actionable_recommendation"] = _has_actionable_recommendation(
+            item["recommendation"], item["detail"]
+        )
+        item["is_auto_decision"] = bool(str(item["dedupe_key"] or "").startswith("hcmd-auto:"))
+        item["herdr_url"] = (
+            build_web_ui_url(
+                base_url,
+                workspace_id=str(resolved_ws),
+                label=current_label or item["label"],
+                pane_id=pane_id,
+                view=view,
+                machine=machine,
+            )
+            if (is_live and base_url and resolved_ws)
+            else None
+        )
         item["can_dispatch"] = bool(item["status"] == "open" and is_live and not label_mismatch)
         item["pending_command"] = pending_by_dec.get(int(item["id"]))
         items.append(item)
@@ -406,14 +477,13 @@ def _query_decisions(
         by_category[cat] = by_category.get(cat, 0) + 1
         ws = r["workspace_id"]
         bk = r["binding_key"]
-        is_live = False
-        cur_lbl: str | None = None
+        live_info_cnt: dict[str, str | None] | None = None
         if ws and str(ws) in live_by_ws:
-            is_live = True
-            cur_lbl = live_by_ws[str(ws)]
+            live_info_cnt = live_by_ws[str(ws)]
         elif bk and str(bk) in live_by_bk:
-            is_live = True
-            cur_lbl = live_by_bk[str(bk)][1]
+            live_info_cnt = live_by_bk[str(bk)]
+        is_live = live_info_cnt is not None
+        cur_lbl = live_info_cnt["label"] if live_info_cnt else None
         if is_live:
             open_live_total += 1
             live_by_category[cat] = live_by_category.get(cat, 0) + 1
@@ -441,7 +511,9 @@ def _query_spaces(
     *,
     scope: str = "live",
     exclude_workspace_id: str | None = None,
+    web_ui: tuple[str | None, str, str | None] = (None, "terminal", None),
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    base_url, view, machine = web_ui
     max_consecutive = _safe_int(meta.get("cb_max_consecutive"), DEFAULT_AUTO_MAX_CONSECUTIVE)
     cb_rows = conn.execute("SELECT * FROM circuit_breaker_spaces").fetchall()
     cb_by_ws: dict[str, sqlite3.Row] = {str(r["workspace_id"]): r for r in cb_rows}
@@ -477,6 +549,18 @@ def _query_spaces(
                 "pr_number": row["pr_number"],
                 "tracker_id": int(tracker_id) if tracker_id is not None else None,
                 "live": ws_id is not None,
+                "herdr_url": (
+                    build_web_ui_url(
+                        base_url,
+                        workspace_id=str(ws_id),
+                        label=row["label"],
+                        pane_id=row["pane_id"],
+                        view=view,
+                        machine=machine,
+                    )
+                    if (ws_id is not None and base_url)
+                    else None
+                ),
                 "attention": row["attention"],
                 "agent_kind": row["agent_kind"],
                 "agent_status": row["agent_status"],
@@ -523,6 +607,7 @@ def _query_spaces(
                     "pr_number": None,
                     "tracker_id": None,
                     "live": False,
+                    "herdr_url": None,
                     "attention": None,
                     "agent_kind": None,
                     "agent_status": None,
@@ -789,6 +874,12 @@ def load_web_status(
         meta = _read_meta(conn)
         cmd_ws = meta.get("commander_workspace_id") or None
         cfg = _read_config(conn)
+        launcher_info = _resolve_launcher_info(cfg, env)
+        web_ui = (
+            launcher_info.get("herdr_web_ui_base_url"),
+            launcher_info.get("herdr_web_ui_view") or "terminal",
+            launcher_info.get("herdr_web_ui_machine"),
+        )
         daemon = _read_daemon_health(conn, meta, db_path, lock_path)
         decisions, dec_summary = _query_decisions(
             conn,
@@ -796,9 +887,14 @@ def load_web_status(
             scope=decision_scope,
             exclude_workspace_id=cmd_ws,
             limit=100,
+            web_ui=web_ui,
         )
         spaces, space_summary = _query_spaces(
-            conn, meta, scope=spaces_scope, exclude_workspace_id=cmd_ws
+            conn,
+            meta,
+            scope=spaces_scope,
+            exclude_workspace_id=cmd_ws,
+            web_ui=web_ui,
         )
         prs = _query_prs(conn, meta)
         recent_audit = _query_audit(conn, limit=audit_limit)
@@ -806,7 +902,6 @@ def load_web_status(
         recent_commands = _query_commands(conn, status="all", limit=40)
         pending_count = sum(1 for c in _query_commands(conn, status="pending", limit=200))
 
-    launcher_info = _resolve_launcher_info(cfg, env)
     effective_mode = _compute_effective_mode(cfg, bool(daemon["running"]))
     tripped_prs = sum(1 for pr in prs if pr["tripped"])
     return {
@@ -855,6 +950,7 @@ def load_web_decisions(
     workspace_id: str | None = None,
     scope: str = "live",
     limit: int = 100,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return filtered sticky decisions without mutating `auto.db`."""
     if not db_path.is_file():
@@ -871,6 +967,7 @@ def load_web_decisions(
             "open_by_category": dict(empty_cats),
             "open_live_by_category": dict(empty_cats),
         }
+    web_ui = _resolve_web_ui_config(env)
     with _connect_readonly(db_path) as conn:
         meta = _read_meta(conn)
         cmd_ws = meta.get("commander_workspace_id") or None
@@ -882,18 +979,27 @@ def load_web_decisions(
             scope=scope,
             exclude_workspace_id=cmd_ws,
             limit=limit,
+            web_ui=web_ui,
         )
     return {"db_exists": True, "decisions": items, **summary}
 
 
-def load_web_spaces(db_path: Path, *, scope: str = "live") -> dict[str, Any]:
+def load_web_spaces(
+    db_path: Path,
+    *,
+    scope: str = "live",
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Return Space bindings merged with circuit-breaker state."""
     if not db_path.is_file():
         return {"db_exists": False, "spaces": [], "prs": [], "summary": {}}
+    web_ui = _resolve_web_ui_config(env)
     with _connect_readonly(db_path) as conn:
         meta = _read_meta(conn)
         cmd_ws = meta.get("commander_workspace_id") or None
-        spaces, space_summary = _query_spaces(conn, meta, scope=scope, exclude_workspace_id=cmd_ws)
+        spaces, space_summary = _query_spaces(
+            conn, meta, scope=scope, exclude_workspace_id=cmd_ws, web_ui=web_ui
+        )
         prs = _query_prs(conn, meta)
     return {"db_exists": True, "spaces": spaces, "prs": prs, "summary": space_summary}
 

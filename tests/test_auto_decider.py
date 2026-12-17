@@ -13,6 +13,7 @@ from unittest import mock
 from herdr_commander.auto_daemon import run_auto_daemon
 from herdr_commander.auto_decider import (
     DecideCandidate,
+    _sanitize_recommendation,
     build_decider_prompt,
     enforce_hard_stops,
     has_verified_close_gate_pass,
@@ -1412,6 +1413,84 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             self.assertTrue(
                 any(s.workspace_id == "w3X9" and s.reason == "self_workspace" for s in res3.skipped)
             )
+
+    def test_sanitize_recommendation_never_falls_back_to_question(self) -> None:
+        self.assertIsNone(_sanitize_recommendation("", "진행할까요?"))
+        self.assertIsNone(_sanitize_recommendation("진행할까요?", "진행할까요?"))
+        self.assertIsNone(
+            _sanitize_recommendation(
+                "이 초안을 my-cubrid-jira에 push하고 CBRD 이슈로 등록할까요?",
+                "질문 내용",
+            )
+        )
+        self.assertIsNone(_sanitize_recommendation("CBRD-28873에 대해 결정해 주세요", "다른 질문"))
+        self.assertIsNone(_sanitize_recommendation("환경을 알려주시겠어요", "다른 질문"))
+        self.assertEqual(
+            _sanitize_recommendation("1. 추천안대로 진행해 주세요", "진행할까요?"),
+            "1. 추천안대로 진행해 주세요",
+        )
+        self.assertEqual(
+            _sanitize_recommendation("Option B (JIRA 기록 후 정리)", "루틴을 선택해 주세요."),
+            "Option B (JIRA 기록 후 정리)",
+        )
+
+    def test_escalate_human_stores_null_recommendation_when_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            cfg_path = tmp_path / "config.toml"
+            cfg_path.write_text('[llm]\ndecider_launcher = "claude"\n', encoding="utf-8")
+            env = {
+                "XDG_STATE_HOME": str(tmp_path / "xdg"),
+                "HCMD_CONFIG_PATH": str(cfg_path),
+            }
+            store = AutoStore(resolve_auto_db_path(state_dir))
+            store.ensure_schema()
+            snap = _single_worker_snap(
+                tmp_path, ws_id="w1", label="feat-auth", agent="claude", status="done"
+            )
+            fake_client = _FakeClient(
+                lambda: snap,
+                detections={"w1:p1": "───\n>\n───\n"},
+                recents={"w1:p1": "1) A안 2) B안 중 선택해 주세요."},
+            )
+
+            def _fake_llm_runner(**_kwargs):
+                return {
+                    "is_error": False,
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "escalate_human",
+                                "summary": "A안과 B안 중 선택 필요",
+                                "reason": "두 옵션 모두 장단점이 있음",
+                                "question": "1) A안과 2) B안 중 어떤 방향으로 갈까요?",
+                                "recommended_option": "",
+                            }
+                        ]
+                    },
+                }
+
+            with mock.patch(
+                "herdr_commander.herdr_client.resolve_executable",
+                side_effect=lambda name, _env=None: f"/usr/local/bin/{name}",
+            ):
+                res = run_auto_decide_cycle(
+                    store=store,
+                    client=fake_client,
+                    state_dir=state_dir,
+                    env=env,
+                    dry_run=False,
+                    llm_runner=_fake_llm_runner,
+                    notify_fn=lambda **_kw: {"ok": True, "status": "sent"},
+                    now_fn=lambda: 7000.0,
+                )
+            self.assertEqual(res.decisions[0].action, "escalate_human")
+            open_decs = store.list_decisions(status="open")
+            self.assertEqual(len(open_decs), 1)
+            self.assertIsNone(open_decs[0].recommendation)
+            self.assertEqual(open_decs[0].detail, "1) A안과 2) B안 중 어떤 방향으로 갈까요?")
 
 
 class SubprocessWrappersAndCliTests(unittest.TestCase):

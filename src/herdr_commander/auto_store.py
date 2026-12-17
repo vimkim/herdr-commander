@@ -1145,6 +1145,36 @@ class AutoStore:
         assert row is not None
         return self._row_to_decision(row)
 
+    def get_decision(self, decision_id: int) -> DecisionRecord | None:
+        """Return a single decision record by ID, or None if missing."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+        return self._row_to_decision(row) if row is not None else None
+
+    @staticmethod
+    def _resolve_decisions_by_ids_locked(
+        conn: sqlite3.Connection,
+        ids: list[int],
+        *,
+        note: str,
+        ts: float,
+    ) -> int:
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"""
+            UPDATE decisions SET
+                status = 'resolved',
+                resolution_note = ?,
+                updated_at = ?,
+                resolved_at = ?
+            WHERE id IN ({placeholders}) AND status = 'open'
+            """,
+            [note, ts, ts, *ids],
+        )
+        return len(ids)
+
     def list_decisions(
         self,
         *,
@@ -1582,6 +1612,57 @@ class AutoStore:
                         )
                         new_events += 1
 
+                    # Auto-resolve superseded turn-based auto-decisions before rebinding open rows.
+                    clean_label = space.label.strip()
+                    if clean_label:
+                        label_stale_rows = conn.execute(
+                            "SELECT id FROM decisions "
+                            "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                            "AND (binding_key = ? OR workspace_id = ?) "
+                            "AND label IS NOT NULL AND TRIM(label) != '' AND TRIM(label) != ?",
+                            (effective_bkey, space.workspace_id, clean_label),
+                        ).fetchall()
+                        auto_resolved += self._resolve_decisions_by_ids_locked(
+                            conn,
+                            [int(r["id"]) for r in label_stale_rows],
+                            note=f"auto-resolved: space label changed (-> {clean_label})",
+                            ts=ts,
+                        )
+                    if space.attention == "working":
+                        working_rows = conn.execute(
+                            "SELECT id FROM decisions "
+                            "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                            "AND (binding_key = ? OR workspace_id = ?)",
+                            (effective_bkey, space.workspace_id),
+                        ).fetchall()
+                        auto_resolved += self._resolve_decisions_by_ids_locked(
+                            conn,
+                            [int(r["id"]) for r in working_rows],
+                            note="auto-resolved: space resumed working",
+                            ts=ts,
+                        )
+                    else:
+                        resumed_rows = conn.execute(
+                            "SELECT id FROM decisions "
+                            "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                            "AND (binding_key = ? OR workspace_id = ?) "
+                            "AND EXISTS ("
+                            "  SELECT 1 FROM activity_events ae "
+                            "  WHERE ae.event_type = 'attention_changed' "
+                            "    AND ae.attention = 'working' "
+                            "    AND ae.ts > decisions.created_at "
+                            "    AND (ae.binding_key = decisions.binding_key "
+                            "         OR ae.workspace_id = decisions.workspace_id)"
+                            ")",
+                            (effective_bkey, space.workspace_id),
+                        ).fetchall()
+                        auto_resolved += self._resolve_decisions_by_ids_locked(
+                            conn,
+                            [int(r["id"]) for r in resumed_rows],
+                            note="auto-resolved: space resumed working after decision",
+                            ts=ts,
+                        )
+
                     # Keep open decisions and circuit-breaker rows aligned with the live Space.
                     conn.execute(
                         "UPDATE decisions SET workspace_id = ?, updated_at = ? "
@@ -1653,6 +1734,32 @@ class AutoStore:
                             user_activity_ts,
                         ),
                     )
+
+                    if (
+                        space.attention == "working"
+                        and prev is not None
+                        and bool(prev["paused"])
+                        and str(prev["pause_reason"] or "").startswith("auto_escalate:")
+                    ):
+                        conn.execute(
+                            "UPDATE space_bindings "
+                            "SET paused = 0, pause_reason = NULL, updated_at = ? "
+                            "WHERE binding_key = ?",
+                            (ts, effective_bkey),
+                        )
+                        self._insert_event_locked(
+                            conn,
+                            ts=ts,
+                            binding_key=effective_bkey,
+                            workspace_id=space.workspace_id,
+                            label=space.label,
+                            event_type="auto_resumed",
+                            attention=space.attention,
+                            prev_attention=prev["attention"],
+                            summary=f"{space.label}: auto-resumed after space started working",
+                            source=source,
+                        )
+                        new_events += 1
 
                     blocked_key = f"blocked:{effective_bkey}"
                     is_blocked = space.attention == "blocked" or subtabs_blocked
@@ -1765,6 +1872,35 @@ class AutoStore:
                         source=source,
                     )
                     new_events += 1
+                    closed_dec_rows = conn.execute(
+                        "SELECT id FROM decisions "
+                        "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                        "AND (binding_key = ? OR workspace_id = ?)",
+                        (bkey, prev["workspace_id"]),
+                    ).fetchall()
+                    auto_resolved += self._resolve_decisions_by_ids_locked(
+                        conn,
+                        [int(r["id"]) for r in closed_dec_rows],
+                        note="auto-resolved: space closed",
+                        ts=ts,
+                    )
+
+                remaining_auto_rows = conn.execute(
+                    "SELECT id, workspace_id, binding_key FROM decisions "
+                    "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%'"
+                ).fetchall()
+                orphan_ids = [
+                    int(r["id"])
+                    for r in remaining_auto_rows
+                    if (r["workspace_id"] not in live_ws_ids)
+                    and (r["binding_key"] not in claimed_bkeys)
+                ]
+                auto_resolved += self._resolve_decisions_by_ids_locked(
+                    conn,
+                    orphan_ids,
+                    note="auto-resolved: space offline",
+                    ts=ts,
+                )
 
         return RebindResult(
             rebound_spaces=rebound_count,

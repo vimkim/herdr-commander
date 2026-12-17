@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hcmd auto 상태</title>
-<meta name="description" content="hcmd auto 감시 데몬 상태, 미해결 결정, Space별 서킷 브레이커, 최근 감사 로그">
+<title>hcmd auto</title>
+<meta name="description" content="hcmd auto 결정 인박스, Space 현황, 시스템 상태 및 로그">
 <link rel="icon" href="data:,">
 <script>
   // Light is the default regardless of OS preference. Only explicit dark opt-in applies before paint.
@@ -31,7 +31,7 @@
     --warn: #b45309;
     --danger: #b91c1c;
     --idle: #8a9199;
-    --hover: #f3f4f1;
+    --hover: #f6f7f4;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
   :root[data-theme=dark] {
@@ -62,7 +62,7 @@
   main {
     max-width: 1080px;
     margin: 0 auto;
-    padding: 40px 16px 56px;
+    padding: 32px 16px 56px;
   }
   header {
     display: flex;
@@ -70,17 +70,17 @@
     align-items: flex-end;
     justify-content: space-between;
     gap: 12px 20px;
-    padding-bottom: 16px;
+    padding-bottom: 14px;
     border-bottom: 1px solid var(--ink-line);
   }
   h1 {
     margin: 0;
-    font-size: 26px;
+    font-size: 24px;
     font-weight: 650;
     letter-spacing: -0.01em;
   }
   .lede {
-    margin: 4px 0 0;
+    margin: 3px 0 0;
     color: var(--muted);
     font-size: 13px;
   }
@@ -106,7 +106,10 @@
     outline-offset: 1px;
     border-color: transparent;
   }
-  button.btn {
+  button.btn, a.btn-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     padding: 6px 10px;
     border: 1px solid var(--line);
     border-radius: 6px;
@@ -114,26 +117,28 @@
     color: var(--muted);
     font: inherit;
     font-size: 13px;
+    text-decoration: none;
     cursor: pointer;
   }
-  button.btn:hover { color: var(--ink); border-color: var(--muted); }
-  button.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-
-  .summary-strip {
-    margin-top: 18px;
-    border-top: 1px solid var(--line);
-    border-bottom: 1px solid var(--line);
-    background: var(--surface);
+  button.btn:hover, a.btn-link:hover {
+    color: var(--ink);
+    border-color: var(--muted);
   }
-  .summary-row {
+  button.btn:focus-visible, a.btn-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .health-strip {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    background: var(--surface);
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 24px;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--line);
+    gap: 8px 22px;
     align-items: baseline;
   }
-  .summary-row:last-child { border-bottom: 0; }
   .kv {
     display: inline-flex;
     align-items: baseline;
@@ -167,17 +172,67 @@
   .state-dot.warn { background: var(--warn); }
   .state-dot.danger { background: var(--danger); }
 
-  section { margin-top: 30px; }
-  .sec-head {
+  .primary-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 18px;
+    border-bottom: 1px solid var(--ink-line);
+    padding-bottom: 0;
+  }
+  button.nav-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 14px;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    margin-bottom: -1px;
+  }
+  button.nav-tab:hover { color: var(--ink); }
+  button.nav-tab[aria-selected=true] {
+    color: var(--ink);
+    background: var(--surface);
+    border-color: var(--line);
+    border-bottom-color: var(--accent);
+  }
+  .nav-badge {
+    display: inline-block;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--tint);
+    color: var(--muted);
+    border: 1px solid var(--line);
+  }
+  button.nav-tab[aria-selected=true] .nav-badge.active-count {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .tab-panel { margin-top: 18px; }
+  .tab-panel[hidden] { display: none; }
+
+  .sub-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px 16px;
-    padding-bottom: 6px;
-    border-bottom: 1px solid var(--ink-line);
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
   }
-  h2 {
+  .sub-head h2 {
     margin: 0;
     font-size: 14px;
     font-weight: 650;
@@ -218,16 +273,23 @@
     margin: 0;
     padding: 0;
   }
-  .decision-item {
-    padding: 10px 8px;
-    border-bottom: 1px solid var(--line);
+  .decision-card {
+    margin-top: 10px;
+    padding: 14px 14px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
   }
-  .decision-item:hover { background: var(--hover); }
+  .decision-card:hover { background: var(--hover); }
+  .decision-card.resolved-card {
+    background: var(--tint);
+    opacity: 0.92;
+  }
   .decision-top {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: 6px 10px;
+    align-items: center;
+    gap: 6px 8px;
     font-size: 13px;
   }
   .tag {
@@ -245,19 +307,58 @@
   .tag.approval, .tag.warn { border-color: var(--warn); color: var(--warn); background: transparent; }
   .tag.decision, .tag.accent { border-color: var(--accent); color: var(--accent); background: transparent; }
   .tag.ok { border-color: var(--ok); color: var(--ok); background: transparent; }
+  .herdr-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 7px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    text-decoration: none;
+  }
+  .herdr-link:hover {
+    border-color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
   .decision-summary {
-    margin: 4px 0 0;
+    margin: 8px 0 0;
     color: var(--ink);
+    font-weight: 550;
     word-break: break-word;
   }
-  .decision-rec {
-    margin: 3px 0 0;
+  .decision-question {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    border-left: 2px solid var(--line);
     color: var(--body);
+    font-size: 13px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .decision-rec-box {
+    margin: 8px 0 0;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    background: var(--accent-soft);
+    color: var(--ink);
     font-size: 13px;
     word-break: break-word;
   }
+  .decision-rec-label {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    margin-right: 6px;
+  }
   .decision-detail {
-    margin-top: 4px;
+    margin-top: 6px;
     font-size: 12px;
     color: var(--muted);
   }
@@ -276,6 +377,11 @@
     white-space: pre-wrap;
     word-break: break-word;
   }
+  .resolved-meta {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+  }
   .muted { color: var(--muted); }
   .time {
     margin-left: auto;
@@ -285,11 +391,54 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .diag-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 12px;
+    margin-bottom: 22px;
+  }
+  .diag-card {
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+  .diag-card h3 {
+    margin: 0 0 10px;
+    font-size: 13px;
+    font-weight: 650;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+  }
+  .diag-kv-list {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 5px 14px;
+    font-size: 13px;
+    margin: 0;
+  }
+  .diag-kv-list dt {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .diag-kv-list dd {
+    margin: 0;
+    font-weight: 550;
+    word-break: break-word;
+  }
+  .diag-kv-list dd.mono {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  section.sub-sec { margin-top: 22px; }
   table.hairline {
     width: 100%;
     border-collapse: collapse;
     font-size: 13px;
     table-layout: fixed;
+    margin-top: 6px;
   }
   table.hairline th {
     text-align: left;
@@ -308,11 +457,11 @@
     color: var(--body);
   }
   table.hairline tr:hover td { background: var(--hover); }
-  .col-space { width: 22%; }
+  .col-space { width: 24%; }
   .col-state { width: 16%; }
-  .col-auto { width: 18%; }
-  .col-cb { width: 12%; }
-  .col-action { width: 20%; }
+  .col-auto { width: 16%; }
+  .col-cb { width: 10%; }
+  .col-action { width: 22%; }
   .col-time { width: 12%; }
   .col-pr { width: 14%; }
   .col-sync { width: 16%; }
@@ -324,9 +473,7 @@
   .col-ev-out { width: 14%; }
   .col-ev-msg { width: 36%; }
 
-  .list-more {
-    margin-top: 8px;
-  }
+  .list-more { margin-top: 10px; }
   .auth-panel {
     margin-top: 14px;
     padding: 12px 14px;
@@ -371,7 +518,7 @@
     flex-wrap: wrap;
     gap: 6px 8px;
     align-items: center;
-    margin-top: 8px;
+    margin-top: 10px;
   }
   .btn.small {
     padding: 4px 9px;
@@ -383,29 +530,37 @@
     background: var(--accent-soft);
     font-weight: 600;
   }
-  .btn.primary:hover {
+  .btn.primary:hover:not(:disabled) {
     color: var(--ink);
   }
   .btn:disabled {
-    opacity: 0.55;
-    cursor: default;
+    opacity: 0.5;
+    cursor: not-allowed;
   }
   .pending-bar {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
     align-items: center;
-    margin-top: 8px;
-    padding: 6px 9px;
+    margin-top: 10px;
+    padding: 7px 10px;
     border: 1px solid var(--line);
     background: var(--tint);
     font-size: 12px;
   }
+  .working-note {
+    font-size: 12px;
+    color: var(--warn);
+  }
   .empty {
-    padding: 14px 8px;
+    padding: 20px 12px;
     color: var(--muted);
-    border-bottom: 1px solid var(--line);
+    border: 1px dashed var(--line);
+    border-radius: 6px;
+    margin-top: 10px;
     font-size: 13px;
+    text-align: center;
+    background: var(--surface);
   }
   .banner {
     margin-top: 14px;
@@ -416,7 +571,7 @@
     font-size: 13px;
   }
   footer {
-    margin-top: 40px;
+    margin-top: 36px;
     padding-top: 16px;
     border-top: 1px solid var(--line);
     font-size: 12px;
@@ -428,7 +583,7 @@
   .footer-links { margin-top: 10px; }
 
   @media (max-width: 680px) {
-    main { padding: 24px 12px 44px; }
+    main { padding: 20px 12px 44px; }
     .tools { width: 100%; }
     input[type=search] { flex: 1; width: auto; }
     .time { margin-left: 0; }
@@ -488,20 +643,28 @@
 
   <div class="banner" id="error-banner" hidden></div>
 
-  <div class="summary-strip" aria-label="요약">
-    <div class="summary-row" id="summary-daemon"></div>
-    <div class="summary-row" id="summary-counts"></div>
-    <div class="summary-row" id="summary-config"></div>
-  </div>
+  <div class="health-strip" id="health-strip" aria-label="실시간 요약"></div>
 
-  <section id="sec-decisions">
-    <div class="sec-head">
-      <h2>결정 대기 목록 <span class="sec-count" id="decisions-count">0</span></h2>
+  <nav class="primary-nav" role="tablist" aria-label="주요 화면">
+    <button class="nav-tab" id="nav-inbox" data-main-tab="inbox" role="tab" aria-selected="true" type="button">
+      결정 인박스 <span class="nav-badge active-count" id="badge-inbox">0</span>
+    </button>
+    <button class="nav-tab" id="nav-spaces" data-main-tab="spaces" role="tab" aria-selected="false" type="button">
+      Space 현황 <span class="nav-badge" id="badge-spaces">0</span>
+    </button>
+    <button class="nav-tab" id="nav-system" data-main-tab="system" role="tab" aria-selected="false" type="button">
+      시스템·로그
+    </button>
+  </nav>
+
+  <div class="tab-panel" id="panel-inbox" role="tabpanel" aria-labelledby="nav-inbox">
+    <div class="sub-head">
+      <h2>응답 대기 결정 <span class="sec-count" id="decisions-count">0</span></h2>
       <div class="tabs">
+        <button class="tab" data-dec-status="open" aria-pressed="true" type="button">미해결</button>
+        <button class="tab" data-dec-status="resolved" aria-pressed="false" type="button">해결·자동종료됨</button>
         <button class="tab" data-dec-scope="live" aria-pressed="true" type="button">활성 Space</button>
         <button class="tab" data-dec-scope="all" aria-pressed="false" type="button">과거 포함</button>
-        <button class="tab" data-dec-status="open" aria-pressed="true" type="button">미해결</button>
-        <button class="tab" data-dec-status="resolved" aria-pressed="false" type="button">해결됨</button>
         <button class="tab" data-dec-cat="all" aria-pressed="true" type="button">전체</button>
         <button class="tab" data-dec-cat="blocked" aria-pressed="false" type="button">blocked</button>
         <button class="tab" data-dec-cat="approval" aria-pressed="false" type="button">approval</button>
@@ -510,10 +673,10 @@
     </div>
     <ul class="list" id="decisions-list"></ul>
     <div class="list-more" id="decisions-more" hidden></div>
-  </section>
+  </div>
 
-  <section id="sec-spaces">
-    <div class="sec-head">
+  <div class="tab-panel" id="panel-spaces" role="tabpanel" aria-labelledby="nav-spaces" hidden>
+    <div class="sub-head">
       <h2>Space 현황 <span class="sec-count" id="spaces-count">0</span></h2>
       <div class="tabs">
         <button class="tab" data-space-scope="live" aria-pressed="true" type="button">활성만</button>
@@ -536,48 +699,61 @@
       </thead>
       <tbody id="spaces-body"></tbody>
     </table>
-  </section>
+  </div>
 
-  <section id="sec-prs">
-    <div class="sec-head">
-      <h2>PR 동기화 한도 <span class="sec-count" id="prs-count">0</span></h2>
-    </div>
-    <table class="hairline">
-      <thead>
-        <tr>
-          <th class="col-pr">PR</th>
-          <th class="col-sync">동기화 횟수</th>
-          <th class="col-ws">상태</th>
-          <th class="col-ws">마지막 Space</th>
-          <th class="col-updated">갱신 시각</th>
-        </tr>
-      </thead>
-      <tbody id="prs-body"></tbody>
-    </table>
-  </section>
-
-  <section id="sec-logs">
-    <div class="sec-head">
-      <h2>최근 기록 <span class="sec-count" id="logs-count">0</span></h2>
-      <div class="tabs">
-        <button class="tab" data-log-tab="audit" aria-pressed="true" type="button">감사 로그</button>
-        <button class="tab" data-log-tab="events" aria-pressed="false" type="button">활동 이벤트</button>
-        <button class="tab" data-log-tab="commands" aria-pressed="false" type="button">웹 명령</button>
+  <div class="tab-panel" id="panel-system" role="tabpanel" aria-labelledby="nav-system" hidden>
+    <div class="diag-grid">
+      <div class="diag-card">
+        <h3>데몬 상태</h3>
+        <dl class="diag-kv-list" id="diag-daemon"></dl>
+      </div>
+      <div class="diag-card">
+        <h3>결정기 · 정책 설정</h3>
+        <dl class="diag-kv-list" id="diag-config"></dl>
       </div>
     </div>
-    <table class="hairline">
-      <thead>
-        <tr>
-          <th class="col-ts">시각</th>
-          <th class="col-ev-ws">Space</th>
-          <th class="col-ev-act">동작</th>
-          <th class="col-ev-out">결과</th>
-          <th class="col-ev-msg">내용</th>
-        </tr>
-      </thead>
-      <tbody id="logs-body"></tbody>
-    </table>
-  </section>
+
+    <section class="sub-sec" id="sec-prs">
+      <div class="sub-head">
+        <h2>PR 동기화 한도 <span class="sec-count" id="prs-count">0</span></h2>
+      </div>
+      <table class="hairline">
+        <thead>
+          <tr>
+            <th class="col-pr">PR</th>
+            <th class="col-sync">동기화 횟수</th>
+            <th class="col-ws">상태</th>
+            <th class="col-ws">마지막 Space</th>
+            <th class="col-updated">갱신 시각</th>
+          </tr>
+        </thead>
+        <tbody id="prs-body"></tbody>
+      </table>
+    </section>
+
+    <section class="sub-sec" id="sec-logs">
+      <div class="sub-head">
+        <h2>최근 기록 <span class="sec-count" id="logs-count">0</span></h2>
+        <div class="tabs">
+          <button class="tab" data-log-tab="audit" aria-pressed="true" type="button">감사 로그</button>
+          <button class="tab" data-log-tab="events" aria-pressed="false" type="button">활동 이벤트</button>
+          <button class="tab" data-log-tab="commands" aria-pressed="false" type="button">웹 명령</button>
+        </div>
+      </div>
+      <table class="hairline">
+        <thead>
+          <tr>
+            <th class="col-ts">시각</th>
+            <th class="col-ev-ws">Space</th>
+            <th class="col-ev-act">동작</th>
+            <th class="col-ev-out">결과</th>
+            <th class="col-ev-msg">내용</th>
+          </tr>
+        </thead>
+        <tbody id="logs-body"></tbody>
+      </table>
+    </section>
+  </div>
 
   <footer>
     <p id="footer-status">15초마다 상태를 확인합니다.</p>
@@ -590,10 +766,12 @@
 (() => {
   const IDLE_REFRESH_MS = 15000;
   const BUSY_REFRESH_MS = 2000;
+  const DETAIL_COLLAPSE_THRESHOLD = 450;
   const state = {
     data: null,
     authenticated: false,
     tokenConfigured: false,
+    mainTab: "inbox",
     decScope: "live",
     decStatus: "open",
     decCat: "all",
@@ -616,9 +794,14 @@
   const authError = document.getElementById("auth-error");
   const refreshBtn = document.getElementById("refresh-btn");
   const themeBtn = document.getElementById("theme");
-  const summaryDaemon = document.getElementById("summary-daemon");
-  const summaryCounts = document.getElementById("summary-counts");
-  const summaryConfig = document.getElementById("summary-config");
+  const healthStrip = document.getElementById("health-strip");
+  const badgeInbox = document.getElementById("badge-inbox");
+  const badgeSpaces = document.getElementById("badge-spaces");
+  const panelInbox = document.getElementById("panel-inbox");
+  const panelSpaces = document.getElementById("panel-spaces");
+  const panelSystem = document.getElementById("panel-system");
+  const diagDaemon = document.getElementById("diag-daemon");
+  const diagConfig = document.getElementById("diag-config");
   const decisionsList = document.getElementById("decisions-list");
   const decisionsMore = document.getElementById("decisions-more");
   const decisionsCount = document.getElementById("decisions-count");
@@ -704,6 +887,27 @@
     return text.includes(state.query);
   }
 
+  function herdrAnchor(url, labelText) {
+    if (!url) return null;
+    return el("a", {
+      className: "herdr-link",
+      href: url,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      textContent: labelText || "Herdr 열기 ↗",
+    });
+  }
+
+  function setMainTab(tabName) {
+    state.mainTab = tabName;
+    for (const btn of document.querySelectorAll("[data-main-tab]")) {
+      btn.setAttribute("aria-selected", String(btn.dataset.mainTab === tabName));
+    }
+    panelInbox.hidden = tabName !== "inbox";
+    panelSpaces.hidden = tabName !== "spaces";
+    panelSystem.hidden = tabName !== "system";
+  }
+
   function renderSummary(data) {
     const d = data.daemon || {};
     const cfg = data.config || {};
@@ -717,53 +921,78 @@
       ? `모드: ${modeText(data.effective_mode)} · 데몬 ${d.running ? `실행 중 (PID ${d.pid})` : "중지됨"}`
       : `auto.db 파일이 없습니다 (${d.db_path || ""}).`;
 
-    summaryDaemon.replaceChildren(...[
+    const actionable = s.open_decisions_actionable ?? 0;
+    const pendingCmds = s.pending_commands || 0;
+    healthStrip.replaceChildren(...[
       kv("모드", data.effective_mode, { mono: true, dot: modeDot }),
       kv("데몬", d.running ? `PID ${d.pid}` : "중지", { mono: true, dot: d.running ? "ok" : "danger" }),
       kv("Herdr", d.herdr_connected === true ? "연결" : (d.herdr_connected === false ? "끊김" : "-"), {
         dot: d.herdr_connected === true ? "ok" : (d.herdr_connected === false ? "danger" : null),
       }),
-      kv("SQLite", d.journal_mode || "-", { mono: true }),
-      kv("하트비트", fmtTime(d.last_heartbeat_at), { mono: true }),
-      kv("최근 보고", fmtTime(d.last_report_at), { mono: true }),
       kv("최근 결정", fmtTime(d.last_decide_at), { mono: true }),
-      d.last_decide_summary ? kv("결정 요약", d.last_decide_summary) : null,
+      kv("응답 대기", actionable, { dot: actionable > 0 ? "warn" : "ok" }),
+      kv("활성 Space", s.live_spaces ?? 0),
+      kv("작업 중", s.working_spaces ?? 0),
+      kv("일시정지", s.paused_spaces ?? 0, { dot: (s.paused_spaces || 0) > 0 ? "warn" : null }),
+      pendingCmds > 0 ? kv("전송 대기", pendingCmds, { dot: "warn" }) : null,
     ].filter(Boolean));
 
-    const liveCat = s.open_live_by_category || {};
-    const staleOpen = s.open_decisions_stale || 0;
-    const offlineOpen = s.open_decisions_offline || 0;
-    const pendingCmds = s.pending_commands || 0;
-    const decSummaryText =
-      `활성 ${s.open_decisions_live ?? 0} (blocked ${liveCat.blocked ?? 0} · approval ${liveCat.approval ?? 0} · decision ${liveCat.decision ?? 0})` +
-      (staleOpen > 0 ? ` · 작업 변경 ${staleOpen}` : "") +
-      (offlineOpen > 0 ? ` · 종료됨 ${offlineOpen}` : "");
-    summaryCounts.replaceChildren(...[
-      kv("활성 Space", s.live_spaces ?? 0),
-      kv("working", s.working_spaces ?? 0),
-      kv("blocked", s.blocked_spaces ?? 0, { dot: (s.blocked_spaces || 0) > 0 ? "danger" : null }),
-      kv("done", s.done_spaces ?? 0),
-      kv("일시정지", s.paused_spaces ?? 0, { dot: (s.paused_spaces || 0) > 0 ? "warn" : null }),
-      kv("트립 Space", s.tripped_spaces ?? 0, { dot: (s.tripped_spaces || 0) > 0 ? "danger" : null }),
-      kv("미해결 결정", decSummaryText),
-      pendingCmds > 0 ? kv("대기 명령", pendingCmds, { dot: "warn" }) : null,
-      kv("추적 PR", `${s.tracked_prs ?? 0} (트립 ${s.tripped_prs ?? 0})`),
-    ].filter(Boolean));
+    badgeInbox.textContent = String(actionable);
+    badgeSpaces.textContent = String(s.live_spaces ?? 0);
+
+    const daemonRows = [
+      ["실행 상태", d.running ? `실행 중 (PID ${d.pid})` : "중지됨", true],
+      ["Herdr 소켓", d.herdr_connected === true ? "연결" : (d.herdr_connected === false ? "끊김" : "-"), false],
+      ["SQLite 저널", d.journal_mode || "-", true],
+      ["DB 경로", d.db_path || "-", true],
+      ["하트비트", fmtDateTime(d.last_heartbeat_at), true],
+      ["최근 보고", fmtDateTime(d.last_report_at), true],
+      ["최근 결정", fmtDateTime(d.last_decide_at), true],
+      ["결정 요약", d.last_decide_summary || "-", false],
+    ];
+    diagDaemon.replaceChildren(
+      ...daemonRows.flatMap(([k, v, mono]) => [
+        el("dt", { textContent: k }),
+        el("dd", { className: mono ? "mono" : "", textContent: String(v) }),
+      ])
+    );
 
     const launcher = data.decider_launcher
       ? `${data.decider_launcher} (${data.decider_launcher_source || "-"})`
       : "-";
-    const model = data.effective_decide_model || cfg.decide_model || "default";
-    summaryConfig.replaceChildren(
-      kv("결정기", launcher, { mono: true }),
-      kv("모델", model, { mono: true }),
-      kv("결정 주기", `${cfg.decide_interval_seconds ?? 600}s`, { mono: true }),
-      kv("쿨다운", `${cfg.user_cooldown_seconds ?? 300}s`, { mono: true }),
-      kv("연속 한도", lim.max_consecutive ?? 3, { mono: true }),
-      kv("PR 동기화 한도", lim.max_pr_sync ?? 2, { mono: true }),
-      kv("알림", cfg.notify_enabled ? "켬" : "끔"),
-      kv("회전 런처", data.rotate_launcher || "-", { mono: true })
+    // Rely only on effective_decide_model; never fall back to legacy SQLite model column.
+    const model = data.effective_decide_model
+      || (data.decider_launcher ? `${data.decider_launcher} 기본값` : "기본값");
+    const configRows = [
+      ["결정기", launcher, true],
+      ["모델", model, true],
+      ...(data.effective_decide_effort ? [["노력(effort)", data.effective_decide_effort, true]] : []),
+      ["결정 주기", `${cfg.decide_interval_seconds ?? 600}s`, true],
+      ["사용자 쿨다운", `${cfg.user_cooldown_seconds ?? 300}s`, true],
+      ["연속 자동 한도", String(lim.max_consecutive ?? 3), true],
+      ["PR 동기화 한도", String(lim.max_pr_sync ?? 2), true],
+      ["알림", cfg.notify_enabled ? "켬" : "끔", false],
+      ["회전 런처", data.rotate_launcher || "-", true],
+      ["설정 파일", data.config_path || "-", true],
+    ];
+    diagConfig.replaceChildren(
+      ...configRows.flatMap(([k, v, mono]) => [
+        el("dt", { textContent: k }),
+        el("dd", { className: mono ? "mono" : "", textContent: String(v) }),
+      ])
     );
+  }
+
+  function renderSpaceBadge(item) {
+    if (!item.live) {
+      return el("span", { className: "tag", textContent: "종료됨" });
+    }
+    const att = item.space_attention || "-";
+    const attClass = att === "blocked" ? "danger" : (att === "done" ? "ok" : (att === "working" ? "accent" : ""));
+    const agentInfo = item.space_agent_kind
+      ? `${att} · ${item.space_agent_kind}:${item.space_agent_status || "-"}`
+      : att;
+    return el("span", { className: `tag ${attClass}`, textContent: agentInfo });
   }
 
   function renderDecisions(data) {
@@ -772,14 +1001,18 @@
       return matchesQuery([
         `#${item.id}`, item.category, item.workspace_id, item.label,
         item.pr_number, item.summary, item.recommendation, item.detail,
+        item.resolution_note,
       ]);
     });
     decisionsCount.textContent = String(items.length);
     if (!items.length) {
       decisionsMore.hidden = true;
       decisionsMore.replaceChildren();
+      const emptyMsg = state.decStatus === "open" && !state.query && state.decCat === "all"
+        ? "지금 응답이 필요한 결정이 없습니다."
+        : "조건에 맞는 결정 항목이 없습니다.";
       decisionsList.replaceChildren(
-        el("li", { className: "empty", textContent: "조건에 맞는 결정 항목이 없습니다." })
+        el("li", { className: "empty", textContent: emptyMsg })
       );
       return;
     }
@@ -793,113 +1026,142 @@
       const top = [
         el("code", { textContent: `#${item.id}` }),
         el("span", { className: `tag ${catClass}`, textContent: item.category }),
-        item.label_mismatch
-          ? el("span", { className: "tag warn", textContent: `작업 변경됨 (현재: ${item.current_label})` })
-          : null,
-        item.live === false ? el("span", { className: "tag", textContent: "종료됨" }) : null,
         item.label ? el("strong", { textContent: item.label }) : null,
         item.workspace_id ? el("code", { className: "muted", textContent: item.workspace_id }) : null,
         item.pr_number ? el("code", { className: "muted", textContent: `PR #${item.pr_number}` }) : null,
+        renderSpaceBadge(item),
+        item.label_mismatch
+          ? el("span", { className: "tag warn", textContent: `작업 변경됨 (${item.current_label})` })
+          : null,
+        herdrAnchor(item.herdr_url, "Herdr 열기 ↗"),
         el("span", { className: "time", textContent: fmtDateTime(item.updated_at) }),
       ];
       const body = [
         el("div", { className: "decision-top" }, top),
         el("p", { className: "decision-summary", textContent: item.summary }),
       ];
-      if (item.recommendation) {
-        body.push(el("p", { className: "decision-rec", textContent: `권장: ${item.recommendation}` }));
-      }
-      if (item.resolution_note) {
-        body.push(el("p", { className: "decision-rec muted", textContent: `처리 메모: ${item.resolution_note}` }));
-      }
+
       if (item.detail) {
+        if (item.detail.length <= DETAIL_COLLAPSE_THRESHOLD) {
+          body.push(el("div", { className: "decision-question", textContent: item.detail }));
+        } else {
+          body.push(
+            el("details", { className: "decision-detail", open: "open" }, [
+              el("summary", { textContent: `질문·세부 내용 (${item.detail.length}자)` }),
+              el("pre", { textContent: item.detail }),
+            ])
+          );
+        }
+      }
+
+      if (item.has_actionable_recommendation && item.recommendation) {
         body.push(
-          el("details", { className: "decision-detail" }, [
-            el("summary", { textContent: "세부 내용 보기" }),
-            el("pre", { textContent: item.detail }),
+          el("div", { className: "decision-rec-box" }, [
+            el("span", { className: "decision-rec-label", textContent: "권장안" }),
+            el("span", { textContent: item.recommendation }),
           ])
         );
       }
-      if (item.status === "open") {
-        if (item.pending_command) {
-          const p = item.pending_command;
-          const waitMsg = p.error
-            ? `대기 중 (${p.error})`
-            : "전송 대기 중 (약 5초 내 데몬이 실행합니다)";
-          const cancelBtn = el("button", {
-            className: "btn small",
-            type: "button",
-            textContent: "대기 취소",
-          });
-          cancelBtn.addEventListener("click", () => cancelCommand(p.id, cancelBtn));
-          body.push(
-            el("div", { className: "pending-bar" }, [
-              el("span", { className: "tag warn", textContent: p.action }),
-              el("span", { textContent: waitMsg }),
-              p.message ? el("code", { className: "muted", textContent: p.message }) : null,
-              cancelBtn,
-            ])
-          );
-        } else {
-          const actionRow = [];
-          if (item.can_dispatch) {
-            if (item.recommendation) {
-              const recBtn = el("button", {
-                className: "btn small primary",
-                type: "button",
-                textContent: "권장안대로 진행",
-              });
+
+      if (item.status !== "open") {
+        const resolvedParts = [
+          item.resolved_at ? `종료 ${fmtDateTime(item.resolved_at)}` : null,
+          item.resolution_note ? item.resolution_note : null,
+        ].filter(Boolean).join(" · ");
+        if (resolvedParts) {
+          body.push(el("p", { className: "resolved-meta", textContent: resolvedParts }));
+        }
+      } else if (item.pending_command) {
+        const p = item.pending_command;
+        const waitMsg = p.error
+          ? `대기 중 (${p.error})`
+          : "전송 대기 중 (약 5초 내 데몬이 실행합니다)";
+        const cancelBtn = el("button", {
+          className: "btn small",
+          type: "button",
+          textContent: "대기 취소",
+        });
+        cancelBtn.addEventListener("click", () => cancelCommand(p.id, cancelBtn));
+        body.push(
+          el("div", { className: "pending-bar" }, [
+            el("span", { className: "tag warn", textContent: p.action }),
+            el("span", { textContent: waitMsg }),
+            p.message ? el("code", { className: "muted", textContent: p.message }) : null,
+            cancelBtn,
+          ])
+        );
+      } else {
+        const actionRow = [];
+        if (item.can_dispatch) {
+          if (item.has_actionable_recommendation && item.recommendation) {
+            const recBtn = el("button", {
+              className: "btn small primary",
+              type: "button",
+              textContent: "권장안대로 진행",
+              disabled: item.space_working ? "disabled" : null,
+            });
+            if (!item.space_working) {
               recBtn.addEventListener("click", () =>
                 submitDecisionAction(item, "accept_recommended", null, recBtn)
               );
-              actionRow.push(recBtn);
             }
-            const replyInput = el("input", {
-              className: "reply-input",
-              type: "text",
-              placeholder: "직접 보낼 지시 입력...",
-              "aria-label": `결정 #${item.id} 직접 답글`,
-            });
-            const sendBtn = el("button", {
-              className: "btn small",
-              type: "button",
-              textContent: "전송",
-            });
-            const doReply = () => {
-              const txt = replyInput.value.trim();
-              if (!txt) {
-                replyInput.focus();
-                return;
-              }
-              submitDecisionAction(item, "custom_reply", txt, sendBtn);
-            };
-            sendBtn.addEventListener("click", doReply);
-            replyInput.addEventListener("keydown", (ev) => {
-              if (ev.key === "Enter") {
-                ev.preventDefault();
-                doReply();
-              }
-            });
-            actionRow.push(replyInput, sendBtn);
-          } else {
-            const reasonText = item.label_mismatch
-              ? "현재 Space 작업이 바뀌어 전송할 수 없습니다."
-              : "종료된 Space입니다.";
-            actionRow.push(el("span", { className: "muted", textContent: reasonText }));
+            actionRow.push(recBtn);
+            if (item.space_working) {
+              actionRow.push(
+                el("span", {
+                  className: "working-note",
+                  textContent: "에이전트 작업 중 — 권장안 자동 전송 비활성",
+                })
+              );
+            }
           }
-          const resolveBtn = el("button", {
+          const replyInput = el("input", {
+            className: "reply-input",
+            type: "text",
+            placeholder: "직접 보낼 지시 입력...",
+            "aria-label": `결정 #${item.id} 직접 답글`,
+          });
+          const sendBtn = el("button", {
             className: "btn small",
             type: "button",
-            textContent: "해결 처리",
+            textContent: "전송",
           });
-          resolveBtn.addEventListener("click", () =>
-            submitDecisionAction(item, "resolve_only", null, resolveBtn)
-          );
-          actionRow.push(resolveBtn);
-          body.push(el("div", { className: "decision-actions" }, actionRow));
+          const doReply = () => {
+            const txt = replyInput.value.trim();
+            if (!txt) {
+              replyInput.focus();
+              return;
+            }
+            submitDecisionAction(item, "custom_reply", txt, sendBtn);
+          };
+          sendBtn.addEventListener("click", doReply);
+          replyInput.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              doReply();
+            }
+          });
+          actionRow.push(replyInput, sendBtn);
+        } else {
+          const reasonText = item.label_mismatch
+            ? "현재 Space 작업이 바뀌어 전송할 수 없습니다."
+            : "종료된 Space입니다.";
+          actionRow.push(el("span", { className: "muted", textContent: reasonText }));
         }
+        const resolveBtn = el("button", {
+          className: "btn small",
+          type: "button",
+          textContent: "해결 처리",
+        });
+        resolveBtn.addEventListener("click", () =>
+          submitDecisionAction(item, "resolve_only", null, resolveBtn)
+        );
+        actionRow.push(resolveBtn);
+        body.push(el("div", { className: "decision-actions" }, actionRow));
       }
-      return el("li", { className: "decision-item" }, body);
+
+      const cardClass = item.status === "open" ? "decision-card" : "decision-card resolved-card";
+      return el("li", { className: cardClass }, body);
     });
     decisionsList.replaceChildren(...nodes);
     if (!state.query && items.length > DEFAULT_LIMIT) {
@@ -949,6 +1211,9 @@
       ];
       if (sp.pr_number) {
         nameChildren.push(" ", el("code", { className: "muted", textContent: `#${sp.pr_number}` }));
+      }
+      if (sp.herdr_url) {
+        nameChildren.push(" ", herdrAnchor(sp.herdr_url, "열기 ↗"));
       }
 
       const att = sp.attention || "-";
@@ -1289,6 +1554,11 @@
   });
 
   document.addEventListener("click", (event) => {
+    const navBtn = event.target.closest("button.nav-tab");
+    if (navBtn && navBtn.dataset.mainTab) {
+      setMainTab(navBtn.dataset.mainTab);
+      return;
+    }
     const btn = event.target.closest("button.tab");
     if (!btn) return;
     if (btn.dataset.decScope) {
@@ -1346,6 +1616,8 @@
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "/" && document.activeElement !== filterInput) {
+      const tag = document.activeElement ? document.activeElement.tagName : "";
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
       event.preventDefault();
       filterInput.focus();
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -78,6 +79,31 @@ VALID_WHOAMI_ROLES = (
     "pane_worker",
     "outside_herdr",
 )
+
+
+_HUMAN_QUESTION_RECOMMENDATION_RE = re.compile(
+    r"(?:\?\s*$"
+    r"|？\s*$"
+    r"|(?:할까요|하시겠습니까|하실래요|주실까요|주시겠어요"
+    r"|알려\s*주세요|알려\s*주시겠어요|답해\s*주세요|답변해\s*주세요"
+    r"|확인해\s*주세요|선택해\s*주세요|결정해\s*주세요|검토해\s*주세요)[.!]?\s*$)"
+)
+
+
+def sanitize_recommendation(
+    recommended_option: str | None,
+    question: str | None = None,
+) -> str | None:
+    """Return a concrete sendable recommendation, or None if empty/question-like."""
+    clean_rec = recommended_option.strip() if isinstance(recommended_option, str) else ""
+    if not clean_rec:
+        return None
+    clean_q = question.strip() if isinstance(question, str) else ""
+    if clean_q and clean_rec == clean_q:
+        return None
+    if _HUMAN_QUESTION_RECOMMENDATION_RE.search(clean_rec):
+        return None
+    return clean_rec
 
 
 class CliError(Exception):

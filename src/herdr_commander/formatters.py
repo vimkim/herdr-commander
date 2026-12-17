@@ -1160,7 +1160,7 @@ def format_auto_status(result: AutoStatusResult, mode: OutputMode) -> str:
         eff_model = (
             result.effective_decide_model
             if result.effective_decide_model is not None
-            else (cfg.decide_model or "default")
+            else (cfg.decide_model if result.decider_launcher is None else None)
         )
         lines.append(
             f"Auto mode: enabled={cfg.enabled}, decide={cfg.auto_decide_enabled}, "

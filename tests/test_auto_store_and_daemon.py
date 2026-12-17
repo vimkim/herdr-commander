@@ -876,6 +876,154 @@ class AutoStoreSqliteTests(unittest.TestCase):
 
             store.mutate_auto_state(_mut)
 
+    def test_turn_based_auto_decisions_resolve_and_auto_unpause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = AutoStore(resolve_auto_db_path(tmp_path / "state"))
+            store.ensure_schema()
+
+            snap_done = _make_snapshot(
+                tmp_path, ws_id="w1", pane_id="w1:p1", label="task-a", status="done"
+            )
+            store.sync_live_spaces(parse_snapshot(snap_done, self_workspace_id="w4"), now=100.0)
+            bkey = binding_key_for_space(parse_snapshot(snap_done, self_workspace_id="w4")[0])
+
+            # Add an auto-decision (hcmd-auto:...) and a manual sticky decision (dedupe_key=None).
+            auto_dec = store.add_decision(
+                summary="Auto turn question",
+                workspace_id="w1",
+                label="task-a",
+                dedupe_key=f"hcmd-auto:{bkey}:1111aaaa",
+                binding_key=bkey,
+                now=110.0,
+            )
+            manual_dec = store.add_decision(
+                summary="Manual sticky note",
+                workspace_id="w1",
+                label="task-a",
+                dedupe_key=None,
+                binding_key=bkey,
+                now=111.0,
+            )
+            store.set_space_paused(
+                bkey, paused=True, reason="auto_escalate:escalate_human", now=112.0
+            )
+
+            # 1) Space resumes working -> auto_dec resolves + auto_escalate pause clears;
+            #    manual sticky decision remains open.
+            snap_work = _make_snapshot(
+                tmp_path, ws_id="w1", pane_id="w1:p1", label="task-a", status="working"
+            )
+            res_work = store.sync_live_spaces(
+                parse_snapshot(snap_work, self_workspace_id="w4"), now=120.0
+            )
+            self.assertEqual(res_work.auto_decisions_resolved, 1)
+            auto_after = store.get_decision(auto_dec.id)
+            assert auto_after is not None
+            self.assertEqual(auto_after.status, "resolved")
+            self.assertIn("resumed working", auto_after.resolution_note or "")
+            manual_after = store.get_decision(manual_dec.id)
+            assert manual_after is not None
+            self.assertEqual(manual_after.status, "open")
+            binding_after = store.get_space_binding(bkey)
+            assert binding_after is not None
+            self.assertFalse(binding_after.paused)
+            self.assertIsNone(binding_after.pause_reason)
+
+            # Manual pause is NOT cleared when Space resumes working.
+            store.set_space_paused(bkey, paused=True, reason="manual_pause", now=125.0)
+            store.sync_live_spaces(parse_snapshot(snap_work, self_workspace_id="w4"), now=126.0)
+            binding_manual = store.get_space_binding(bkey)
+            assert binding_manual is not None
+            self.assertTrue(binding_manual.paused)
+            self.assertEqual(binding_manual.pause_reason, "manual_pause")
+            store.set_space_paused(bkey, paused=False, reason=None, now=127.0)
+
+            # 2) Historical attention_changed -> working after decision created_at resolves
+            #    an open auto-decision even when Space is currently idle/done.
+            store.sync_live_spaces(parse_snapshot(snap_done, self_workspace_id="w4"), now=130.0)
+            hist_dec = store.add_decision(
+                summary="Historical question",
+                workspace_id="w1",
+                label="task-a",
+                dedupe_key=f"hcmd-auto:{bkey}:2222bbbb",
+                binding_key=bkey,
+                now=135.0,
+            )
+            store.record_activity_event(
+                event_type="attention_changed",
+                summary="task-a: done -> working",
+                binding_key=bkey,
+                workspace_id="w1",
+                label="task-a",
+                attention="working",
+                prev_attention="done",
+                now=140.0,
+            )
+            res_hist = store.sync_live_spaces(
+                parse_snapshot(snap_done, self_workspace_id="w4"), now=150.0
+            )
+            self.assertEqual(res_hist.auto_decisions_resolved, 1)
+            hist_after = store.get_decision(hist_dec.id)
+            assert hist_after is not None
+            self.assertEqual(hist_after.status, "resolved")
+            self.assertIn("resumed working after decision", hist_after.resolution_note or "")
+
+            # 3) Label change auto-resolves open auto-decision.
+            lbl_dec = store.add_decision(
+                summary="Old task question",
+                workspace_id="w1",
+                label="task-a",
+                dedupe_key=f"hcmd-auto:{bkey}:3333cccc",
+                binding_key=bkey,
+                now=160.0,
+            )
+            snap_renamed = _make_snapshot(
+                tmp_path, ws_id="w1", pane_id="w1:p1", label="task-b", status="done"
+            )
+            res_lbl = store.sync_live_spaces(
+                parse_snapshot(snap_renamed, self_workspace_id="w4"), now=170.0
+            )
+            self.assertEqual(res_lbl.auto_decisions_resolved, 1)
+            lbl_after = store.get_decision(lbl_dec.id)
+            assert lbl_after is not None
+            self.assertEqual(lbl_after.status, "resolved")
+            self.assertIn("label changed", lbl_after.resolution_note or "")
+
+            # 4) Space close and offline orphan sweep auto-resolve hcmd-auto decisions,
+            #    while manual sticky decisions remain open.
+            close_dec = store.add_decision(
+                summary="Closing question",
+                workspace_id="w1",
+                label="task-b",
+                dedupe_key=f"hcmd-auto:{bkey}:4444dddd",
+                binding_key=bkey,
+                now=180.0,
+            )
+            orphan_dec = store.add_decision(
+                summary="Orphan offline question",
+                workspace_id="w999",
+                label="gone-space",
+                dedupe_key="hcmd-auto:cwd:/tmp/gone:5555eeee",
+                binding_key="cwd:/tmp/gone",
+                now=181.0,
+            )
+            snap_empty = _make_snapshot(tmp_path, include_worker=False)
+            res_close = store.sync_live_spaces(
+                parse_snapshot(snap_empty, self_workspace_id="w4"), now=190.0
+            )
+            self.assertEqual(res_close.closed_spaces, 1)
+            self.assertEqual(res_close.auto_decisions_resolved, 2)
+            close_after = store.get_decision(close_dec.id)
+            orphan_after = store.get_decision(orphan_dec.id)
+            manual_final = store.get_decision(manual_dec.id)
+            assert close_after is not None and orphan_after is not None and manual_final is not None
+            self.assertEqual(close_after.status, "resolved")
+            self.assertEqual(close_after.resolution_note, "auto-resolved: space closed")
+            self.assertEqual(orphan_after.status, "resolved")
+            self.assertEqual(orphan_after.resolution_note, "auto-resolved: space offline")
+            self.assertEqual(manual_final.status, "open")
+
 
 class AutoDaemonAndCliTests(unittest.TestCase):
     def test_daemon_duplicate_instance_refusal(self) -> None:

@@ -37,6 +37,7 @@ from .models import (
     DecideSkipRecord,
     SpaceBindingRecord,
     SpaceSnapshot,
+    sanitize_recommendation,
 )
 from .orchestrate import (
     PromptAgentFn,
@@ -557,6 +558,10 @@ def build_decider_prompt(
         "5. `escalate_human`: If the worker requires manual UI/external action the agent cannot "
         "perform or offers no clear recommendation, return `escalate_human` with a concise "
         "Korean `summary` and `question`.\n"
+        "6. `recommended_option` field: ONLY populate `recommended_option` when there is a "
+        "concrete, directly sendable reply/option for the agent; otherwise leave it empty "
+        '`""` and put the explanation or choices in `question`. Never copy `question` into '
+        "`recommended_option`.\n"
         f"{policy_block}\n"
         "Return EXACTLY one decision item per candidate `workspace_id`.\n\n"
         f"Candidates JSON:\n{candidates_json}\n"
@@ -661,6 +666,14 @@ def _record_decider_audit(
     )
 
 
+def _sanitize_recommendation(
+    recommended_option: str | None,
+    question: str | None,
+) -> str | None:
+    """Return a concrete sendable recommendation, or None if empty or human-question-like."""
+    return sanitize_recommendation(recommended_option, question)
+
+
 def _escalate_with_sticky_and_notify(
     *,
     store: AutoStore,
@@ -686,7 +699,7 @@ def _escalate_with_sticky_and_notify(
         label=candidate.label,
         cwd=candidate.cwd,
         pr_number=candidate.pr_number,
-        recommendation=recommended_option or question,
+        recommendation=_sanitize_recommendation(recommended_option, question),
         detail=question,
         dedupe_key=dedupe_key,
         binding_key=candidate.binding_key,

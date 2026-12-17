@@ -233,6 +233,16 @@ class WebServerTests(unittest.TestCase):
                     root_html = resp.read().decode("utf-8")
                 self.assertIn('localStorage.getItem("hcmd-auto-web-theme")', root_html)
                 self.assertNotIn("prefers-color-scheme", root_html)
+                self.assertNotIn("cfg.decide_model", root_html)
+                for marker in (
+                    'id="nav-inbox"',
+                    'id="nav-spaces"',
+                    'id="nav-system"',
+                    'id="panel-inbox"',
+                    'id="panel-spaces"',
+                    'id="panel-system"',
+                ):
+                    self.assertIn(marker, root_html)
                 self.assertIn('href="/architecture"', root_html)
                 self.assertIn('href="/api-docs"', root_html)
 
@@ -722,6 +732,166 @@ class WebAuthAndQueueTests(unittest.TestCase):
             self.assertEqual([d.id for d in open_left], [dec_stale.id])
             cmds = load_web_commands(db_path)["commands"]
             self.assertEqual(len(cmds), 4)
+
+    def test_snapshot_ai3_ignores_legacy_ay_model_and_emits_herdr_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "auto.db"
+            cfg_path = tmp_path / "config.toml"
+            cfg_path.write_text(
+                '[llm]\ndecider_launcher = "ai3"\n\n'
+                '[web_ui]\nbase_url = "https://dev2.example.ts.net"\nview = "terminal"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HCMD_CONFIG_PATH": str(cfg_path),
+            }
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            store.update_config(
+                enabled=True,
+                auto_decide_enabled=True,
+                decide_model="gemini-4-hydrogen-medium",
+                now=100.0,
+            )
+            empty_rollup = SubTabRollup(
+                extra_tab_count=0,
+                extra_pane_count=0,
+                status_counts={},
+                any_blocked=False,
+                any_working=False,
+            )
+            store.sync_live_spaces(
+                [
+                    SpaceSnapshot(
+                        workspace_id="w10",
+                        label="CBRD-100",
+                        number=1,
+                        focused=False,
+                        is_self=False,
+                        deleted_hint=False,
+                        primary_tab_id="t1",
+                        primary_tab_label="main",
+                        primary_pane=None,
+                        sub_tabs=empty_rollup,
+                        attention="done",
+                        tabs=(),
+                    ),
+                ],
+                now=110.0,
+            )
+            store.add_decision(
+                summary="Need choice",
+                workspace_id="w10",
+                label="CBRD-100",
+                recommendation="이 초안을 등록할까요?",
+                detail="이 초안을 등록할까요?",
+                now=120.0,
+            )
+            store.add_decision(
+                summary="Has concrete option",
+                workspace_id="w10",
+                label="CBRD-100",
+                recommendation="Option B 진행",
+                detail="옵션을 골라주세요.",
+                now=121.0,
+            )
+            snap = load_web_status(db_path, env=env)
+            self.assertEqual(snap["decider_launcher"], "ai3")
+            self.assertEqual(snap["decider_launcher_source"], "config")
+            self.assertIsNone(snap["effective_decide_model"])
+            self.assertEqual(snap["herdr_web_ui_base_url"], "https://dev2.example.ts.net")
+            self.assertTrue(
+                snap["spaces"][0]["herdr_url"].startswith("https://dev2.example.ts.net/")
+            )
+            by_sum = {d["summary"]: d for d in snap["decisions"]}
+            self.assertFalse(by_sum["Need choice"]["has_actionable_recommendation"])
+            self.assertTrue(by_sum["Has concrete option"]["has_actionable_recommendation"])
+            self.assertFalse(by_sum["Has concrete option"]["space_working"])
+            self.assertTrue(
+                by_sum["Has concrete option"]["herdr_url"].startswith(
+                    "https://dev2.example.ts.net/"
+                )
+            )
+
+    def test_daemon_aborts_accept_recommended_when_working_or_already_resolved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "auto.db"
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            empty_rollup = SubTabRollup(
+                extra_tab_count=0,
+                extra_pane_count=0,
+                status_counts={},
+                any_blocked=False,
+                any_working=False,
+            )
+            store.sync_live_spaces(
+                [
+                    SpaceSnapshot(
+                        workspace_id="w10",
+                        label="task-one",
+                        number=1,
+                        focused=False,
+                        is_self=False,
+                        deleted_hint=False,
+                        primary_tab_id="t1",
+                        primary_tab_label="main",
+                        primary_pane=None,
+                        sub_tabs=empty_rollup,
+                        attention="idle",
+                        tabs=(),
+                    ),
+                ],
+                now=100.0,
+            )
+            dec_work = store.add_decision(
+                summary="Approve step 2?",
+                workspace_id="w10",
+                label="task-one",
+                recommendation="Run step 2",
+                now=110.0,
+            )
+            dec_resolved = store.add_decision(
+                summary="Will resolve before daemon runs",
+                workspace_id="w10",
+                label="task-one",
+                recommendation="Run old step",
+                now=111.0,
+            )
+            cmd_work = store.enqueue_operator_command(
+                decision_id=dec_work.id, action="accept_recommended", now=120.0
+            )
+            cmd_res = store.enqueue_operator_command(
+                decision_id=dec_resolved.id, action="accept_recommended", now=121.0
+            )
+            store.resolve_decisions(
+                decision_id=dec_resolved.id, note="handled in terminal", now=122.0
+            )
+
+            raw_snap = {
+                "workspaces": [
+                    {"workspace_id": "w10", "number": 1, "label": "task-one", "focused": False}
+                ],
+                "tabs": [{"tab_id": "t1", "workspace_id": "w10", "label": "main", "number": 1}],
+                "panes": [{"pane_id": "w10:p1", "tab_id": "t1", "cwd": tmp}],
+                "agents": [{"pane_id": "w10:p1", "agent": "claude", "agent_status": "working"}],
+                "layouts": [],
+            }
+            sent_prompts: list[tuple[str, str]] = []
+            outcomes = process_pending_operator_commands(
+                store,
+                _FakeQueueClient(raw_snap),  # type: ignore[arg-type]
+                prompt_fn=lambda pid, prompt, **_kw: sent_prompts.append((pid, prompt)) or {},
+                now=130.0,
+            )
+            by_id = {o["id"]: o for o in outcomes}
+            self.assertEqual(by_id[cmd_work["id"]]["status"], "failed")
+            self.assertEqual(by_id[cmd_work["id"]]["error"], "aborted_space_working")
+            self.assertEqual(by_id[cmd_res["id"]]["status"], "failed")
+            self.assertEqual(by_id[cmd_res["id"]]["error"], "decision_not_open:resolved")
+            self.assertEqual(sent_prompts, [])
 
 
 if __name__ == "__main__":
