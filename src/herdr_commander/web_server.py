@@ -193,7 +193,14 @@ def make_handler(
                     )
                 elif path == "/openapi.json":
                     host_hdr = self.headers.get("Host")
-                    server_url = f"http://{host_hdr}" if host_hdr else None
+                    raw_proto = (
+                        (self.headers.get("X-Forwarded-Proto") or "")
+                        .split(",", 1)[0]
+                        .strip()
+                        .lower()
+                    )
+                    scheme = "https" if raw_proto == "https" else "http"
+                    server_url = f"{scheme}://{host_hdr}" if host_hdr else None
                     self._send_json(build_openapi_spec(server_url=server_url))
                 elif path in ("/api-docs", "/api-docs.html"):
                     self._send(HTTPStatus.OK, "text/html; charset=utf-8", api_docs_html)

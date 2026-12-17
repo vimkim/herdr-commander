@@ -267,6 +267,15 @@ class WebServerTests(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     spec = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(spec["openapi"], "3.1.0")
+                self.assertTrue(spec["servers"][0]["url"].startswith("http://"))
+                proto_req = urllib.request.Request(
+                    base + "/openapi.json",
+                    headers={"X-Forwarded-Proto": "https"},
+                )
+                with urllib.request.urlopen(proto_req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    proto_spec = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(proto_spec["servers"][0]["url"].startswith("https://"))
                 for route in PUBLIC_API_ROUTES:
                     self.assertIn(route, spec["paths"])
                 self.assertEqual(set(build_openapi_spec()["paths"].keys()), set(PUBLIC_API_ROUTES))

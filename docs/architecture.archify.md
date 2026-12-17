@@ -1,12 +1,12 @@
 # hcmd auto 상태 사이트는 어떻게 동작하나 {#hcmd-auto-web}
 
-`http://192.168.4.2:8776/`는 `hcmd auto` 데몬 상태, 결정 대기 목록, Space별 서킷 브레이커, PR 동기화 횟수, 감사 로그를 보여 주고, 토큰 인증 후 권장안 수락이나 직접 지시 명령을 데몬 큐로 전달하는 웹 화면이다.
+`http://192.168.4.2:8776/`(Tailscale `https://dev2.baboon-rudd.ts.net:8776/`)는 `hcmd auto` 데몬 상태와 **결정 인박스 / Space 현황 / 시스템·로그** 3개 탭을 보여 주고, 토큰 인증 후 권장안 수락이나 직접 지시 명령을 데몬 큐로 전달하는 웹 화면이다.
 
 - 조회 요청(`GET`)은 SQLite WAL(`auto.db`)을 `mode=ro`로만 열어 데몬과 잠금을 다투지 않는다.[](source:snapshot)
 - 쓰기 요청(`POST`)은 개인 토큰(`web-token`, `0600`) 인증 뒤 `operator_commands` 큐에 기록하며, 실제 Herdr 전송은 `herdr-commander-auto.service`가 5초 내 검증 후 처리한다.[](source:server)
 - Python 표준 라이브러리(`http.server`, `sqlite3`, `hmac`, `json`)만 쓰며 외부 런타임 패키지가 없다.[](source:auth)
 
-@answer scope="dev2 · 192.168.4.2:8776 · SQLite WAL 큐 · 5초 데몬 실행"
+@answer scope="dev2 · 192.168.4.2:8776 · Tailscale :8776 · SQLite WAL 큐 · 5초 데몬 실행"
 @meta locale=ko
 @source server title="src/herdr_commander/web_server.py" url=https://github.com/vimkim/herdr-commander/blob/main/src/herdr_commander/web_server.py
 @source snapshot title="src/herdr_commander/web_snapshot.py" url=https://github.com/vimkim/herdr-commander/blob/main/src/herdr_commander/web_snapshot.py
@@ -31,15 +31,15 @@
 | web > token | Bearer · 쿠키 검증 | security |
 | web > db | mode=ro 조회 · 큐 등록 | |
 | web > lock | flock 비파괴 확인 | dashed |
-| web > cfg | 런처 · 모델 읽기 | dashed |
+| web > cfg | 런처 · 모델(`effective_decide_model`) · Web UI URL 읽기 | dashed |
 | auto > db | 5초마다 큐 소비 · 기록 | |
 
 @steps id=web-steps
-| s1 | 브라우저 · CLI | 조회는 무인증으로 동작하며 대기 명령이 있으면 2초, 평소에는 15초마다 `/api/status`를 갱신한다. | web-map | browser |
-| s2 | hcmd-web :8776 | 쓰기 `POST`는 토큰 인증과 stale 라벨 검사를 통과한 요청만 `operator_commands`에 `pending`으로 넣는다. | web-map | web |
+| s1 | 브라우저 · CLI | 조회는 무인증으로 동작하며 대기 명령이 있으면 2초, 평소에는 15초마다 `/api/status`를 갱신하고 `[web_ui].base_url`로 Herdr 딥링크를 연다. | web-map | browser |
+| s2 | hcmd-web :8776 | 쓰기 `POST`는 토큰 인증과 stale 라벨 검사를 통과한 요청만 `operator_commands`에 `pending`으로 넣으며, `/openapi.json`은 `X-Forwarded-Proto`를 반영한다. | web-map | web |
 | s3 | web-token (0600) | `~/.config/herdr-commander/web-token`을 읽어 `Bearer` 헤더나 `HttpOnly` 서명 쿠키를 `hmac.compare_digest`로 확인한다. | web-map | token |
-| s4 | auto.db (WAL) | 조회 경로는 `mode=ro`를 유지하고, 쓰기 큐와 결정 상태는 SQLite WAL 트랜잭션으로 직렬화한다. | web-map | db |
-| s5 | herdr-commander-auto | 이벤트 루프가 최대 5초 주기로 깨어나 라벨 일치, `blocked`/`busy_bg`, 입력창 초안을 검증한 뒤 `execute_send`를 실행한다. | web-map | auto |
+| s4 | auto.db (WAL) | `hcmd-auto:*` 자동 결정은 작업 재개·라벨 변경·종료 시 자동 해결(`auto_escalate:*` 일시정지도 자동 해제)되고, 수동 sticky 결정만 유지된다. | web-map | db |
+| s5 | herdr-commander-auto | 최대 5초 주기로 깨어나 결정 열림 여부, 라벨 일치, `working`/`blocked`/`busy_bg`를 검증하며 `accept_recommended`는 작업 중이면 즉시 중단한다. | web-map | auto |
 | s6 | systemd user | `herdr-commander-web.service`와 `herdr-commander-auto.service`를 독립 유닛으로 유지한다. | web-map | systemd |
 
 ## 웹 버튼과 명령 큐는 어떻게 동작하나? {#request-flow}
@@ -59,7 +59,7 @@
 
 | 경로 | 메서드 | 설명 |
 | --- | --- | --- |
-| `/` | `GET` | 요약, 결정 대기(활성 기본 · 과거 포함), Space, PR, 기록 화면 |
+| `/` | `GET` | **결정 인박스**(구체적 권장안 분리·Herdr 딥링크), **Space 현황**, **시스템·로그** 3탭 화면 |
 | `/healthz` | `GET` | `ok` 반환 |
 | `/api/status` | `GET` | 전체 상태 스냅샷 (`scope`, `decision_scope`, `decision_status`) |
 | `/api/decisions` | `GET` | 결정 대기 목록 (`scope`, `status`, `category`, `workspace`, `limit`) |
