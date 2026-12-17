@@ -233,6 +233,8 @@ class WebServerTests(unittest.TestCase):
                     root_html = resp.read().decode("utf-8")
                 self.assertIn('localStorage.getItem("hcmd-auto-web-theme")', root_html)
                 self.assertNotIn("prefers-color-scheme", root_html)
+                self.assertIn("#282c34", root_html)
+                self.assertIn("#56b6c2", root_html)
                 self.assertNotIn("cfg.decide_model", root_html)
                 for marker in (
                     'id="nav-inbox"',
@@ -287,6 +289,8 @@ class WebServerTests(unittest.TestCase):
                     self.assertIn("@scalar/api-reference@1.87.0", docs_html)
                     self.assertIn("/openapi.json", docs_html)
                     self.assertNotIn("prefers-color-scheme", docs_html)
+                    self.assertIn("#282c34", docs_html)
+                    self.assertIn("#56b6c2", docs_html)
 
                 with urllib.request.urlopen(base + "/architecture") as resp:
                     self.assertEqual(resp.status, 200)
