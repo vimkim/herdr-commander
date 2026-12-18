@@ -10,6 +10,7 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 - `src/herdr_commander/snapshot.py`: Pure snapshot parsing, first-tab resolution, caller hierarchy role resolution, sub-tab rollup, Claude/Antigravity busy classification, and filtering.
 - `src/herdr_commander/orchestrate.py`: Pure planning and execution for `ensure`, `send`, `wait`, `tab`, `pane`, and `rotate`.
 - `src/herdr_commander/check_brief.py`: Pure `hcmd check` logic: zero-token pre-filter, deep-peek enrichment plan, toolless 1-shot LLM prompt/schema/response parsing, and brief item assembly in `digest` jump order.
+- `src/herdr_commander/triage_policy.py`: Pure shared triage criteria embedded in both the auto-decider and `hcmd check` prompts, the decider skip key (content + policy fingerprint + sub-tab signature), and the per-Space triage mapping shown on the website.
 - `src/herdr_commander/formatters.py`: Output mode detection and `human`, `plain`, and `json` renderers.
 - `src/herdr_commander/cli.py`: CLI entry point; only module permitted to write to stdout/stderr or exit.
 - `src/herdr_commander/web_snapshot.py`: Pure read-only SQLite WAL (`mode=ro`) and config snapshot loader for the `hcmd auto` status site.
@@ -23,6 +24,6 @@ Repository guidance for `herdr-commander` (`hcmd`, legacy alias `hss`).
 ## Rules
 
 - Keep CLI and hook startup fast; prefer the standard library for simple tasks, and allow vetted lightweight runtime dependencies via uv when they materially improve maintainability.
-- Keep business logic pure in `config.py`, `snapshot.py`, `orchestrate.py`, `check_brief.py`, `formatters.py`, `web_snapshot.py`, and `web_openapi.py`; isolate socket, config-file, and subprocess I/O in `config.py`/`herdr_client.py`, HTTP I/O in `web_server.py`, and stream I/O in `cli.py`.
+- Keep business logic pure in `config.py`, `snapshot.py`, `orchestrate.py`, `check_brief.py`, `triage_policy.py`, `formatters.py`, `web_snapshot.py`, and `web_openapi.py`; isolate socket, config-file, and subprocess I/O in `config.py`/`herdr_client.py`, HTTP I/O in `web_server.py`, and stream I/O in `cli.py`.
 - Never assume the first tab of a workspace is `t1` or `number == 1`; always select `tabs[0]` per workspace (and `panes[0]` via layout order).
 - Verify changes with `just check` and install from `main` with `just sync`.

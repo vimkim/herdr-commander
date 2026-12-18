@@ -72,7 +72,7 @@ just --choose
 | `hcmd auto pause <ws>` / `resume <ws>` | | 특정 Space만 일시정지하거나 재개하면서 circuit-breaker 카운터 초기화 |
 | `hcmd auto decision list` / `resolve <id>` | | WAL SQLite에 남아 있는 사람 확인 대기 항목 조회 및 해결 처리 |
 
-10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`claude -p`, `codex exec`, `agy --print`, `ay --print`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시 중복 제거가 포함됩니다. 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다. 저장소 코드를 고치지 않고 개인·프로젝트별 판단 기준을 더하려면 `~/.config/herdr-commander/decider-policy.md`에 Markdown을 두면 됩니다. 경로는 `HCMD_DECIDER_POLICY_FILE` 환경 변수나 `hcmd-auto decide --policy-file`로 바꿀 수 있습니다. 추가 정책으로도 PR 머지와 `/close-gate` 하드 스톱은 우회할 수 없습니다.
+10분 주기마다 `auto_decider.py`는 설정된 스크립트 모드 LLM 런처(`claude -p`, `codex exec`, `agy --print`, `ay --print`, 또는 사용자 정의 `argv_json`)를 부르기 전에 0-토큰 사전 필터를 먼저 통과시킵니다. 여기에는 Claude/Antigravity `busy_bg` 확인(`verify_agent_busy`), 300초 사용자 입력 쿨다운, 미전송 프롬프트 버퍼 감지, 일시정지·제외·circuit-breaker 검사, 최근 40줄 정규화 SHA-256 해시에 triage 정책 지문과 서브탭 상태를 합친 skip 키 중복 제거가 포함됩니다(정책이나 서브탭이 바뀌면 같은 화면도 한 번 다시 판정합니다). 후보 Space가 하나도 없으면 LLM을 호출하지 않고 0토큰으로 넘어갑니다. LLM이 JSON을 반환하면 Python 하드 스톱이 PR 머지 지시를 `escalate_merge`로 강제 전환하고, `/close-gate` zero-`HOLD` 검증이 없는 워크스페이스 종료를 막은 뒤 해당 Space를 정지시키고 `auto.db`에 결정을 저장하며 `hermes-notify` 알림을 보냅니다. 저장소 코드를 고치지 않고 개인·프로젝트별 판단 기준을 더하려면 `~/.config/herdr-commander/decider-policy.md`에 Markdown을 두면 됩니다. 경로는 `HCMD_DECIDER_POLICY_FILE` 환경 변수나 `hcmd-auto decide --policy-file`로 바꿀 수 있습니다. 추가 정책으로도 PR 머지와 `/close-gate` 하드 스톱은 우회할 수 없습니다. 결정기와 `hcmd check`는 `triage_policy.py`의 같은 기준과 이 추가 정책을 함께 쓰며, `wait_external` 판정에는 사용자가 할 다음 단계(`next_step`)를 붙일 수 있습니다. 닫힌 지 24시간이 지난 Space의 수동·`blocked:` 결정은 `auto-archived: space closed` 메모와 함께 `dismissed`로 보관되고, `hcmd auto decision reopen <id>`로 되살릴 수 있습니다.
 
 호스트마다 `systemd --user` 유닛을 한 번 등록한 뒤 자동 모드를 켜고, 상태를 보고, 끕니다. `hcmd-auto off`는 `down`의 별칭입니다.
 
@@ -105,7 +105,7 @@ hcmd self-context --rotate-ctx 20 --rotate-tokens 60k --json
 hcmd rotate --rotate-ctx 20 --rotate-tokens 60k --json
 ```
 
-`hcmd check`는 `digest --since-last --compact` 변경분을 짧은 한국어 결정 우선 브리핑으로 바꿉니다. 변경이 없고 계속 막힌 항목도 없으면 LLM을 부르지 않고 `변경 없음 — 활성 N개, 유휴 M개`만 출력합니다. 그 외에는 막혔거나 잘린 pane을 60줄로 다시 읽고, 구조화한 요약을 도구 없는 1-shot script-mode 런처(`[llm].check_launcher`, 없으면 `decider_launcher`; `--launcher`, `--model`, `--effort`, `--timeout`으로 덮어쓰기)에 보낸 뒤, `digest` 점프 번호와 `web_url` 링크, workspace ID를 붙인 브리핑을 Python에서 렌더링합니다. 커서는 LLM 호출 전에 스테이징하고 호출이 성공한 뒤에만 커밋하므로, 타임아웃이나 쿼터 오류가 나도 변경분을 잃지 않습니다. `--with-auto-decisions`는 살아 있는 Space의 열린 `auto.db` 결정을 더하고, `--dry-run`은 LLM을 부르지 않고 입력만 미리 봅니다.
+`hcmd check`는 `digest --since-last --compact` 변경분을 짧은 한국어 결정 우선 브리핑으로 바꿉니다. 변경이 없고 계속 막힌 항목도 없으면 LLM을 부르지 않고 `변경 없음 — 활성 N개, 유휴 M개`만 출력합니다. 그 외에는 막혔거나 잘린 pane을 60줄로 다시 읽고, 구조화한 요약을 도구 없는 1-shot script-mode 런처(`[llm].check_launcher`, 없으면 `decider_launcher`; `--launcher`, `--model`, `--effort`, `--timeout`으로 덮어쓰기)에 보낸 뒤, `digest` 점프 번호와 `web_url` 링크, workspace ID를 붙인 브리핑을 Python에서 렌더링합니다. 커서는 LLM 호출 전에 스테이징하고 호출이 성공한 뒤에만 커밋하므로, 타임아웃이나 쿼터 오류가 나도 변경분을 잃지 않습니다. `--with-auto-decisions`는 살아 있는 Space의 열린 `auto.db` 결정을 더하고, `--dry-run`은 LLM을 부르지 않고 입력만 미리 봅니다. `auto.db`가 있으면 브리핑을 `hcmd-web`용으로도 저장합니다. Space별 판정 스냅샷, 실행 시각과 개요, 그리고 `decision` 항목마다 Space당 하나의 `hcmd-check:<binding>` 결정(알림·일시정지 없음, 다른 열린 결정이 있으면 생략)입니다.
 
 ### 4계층 구조 및 기본 제한
 
@@ -166,6 +166,7 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 | [`src/herdr_commander/snapshot.py`](./src/herdr_commander/snapshot.py) | 스냅샷 파싱, `tabs[0]`/`panes[0]` 해석, 계층 권한 검사, `busy_bg` 판별, 워크스페이스 매칭 |
 | [`src/herdr_commander/orchestrate.py`](./src/herdr_commander/orchestrate.py) | `ensure`, `send`, `wait`, `tab`, `pane`, `rotate` 순수 계획 및 실행 |
 | [`src/herdr_commander/check_brief.py`](./src/herdr_commander/check_brief.py) | `hcmd check` 순수 로직: 0-token 사전 필터, 심층 peek 계획, 1-shot LLM 프롬프트·스키마, 브리핑 조립 |
+| [`src/herdr_commander/triage_policy.py`](./src/herdr_commander/triage_policy.py) | 결정기와 `hcmd check`가 공유하는 순수 triage 기준, 결정기 skip 키, Space별 판정 매핑 |
 | [`src/herdr_commander/formatters.py`](./src/herdr_commander/formatters.py) | 출력 모드 판별 및 `human`, `plain`, `json` 포매터 |
 | [`src/herdr_commander/cli.py`](./src/herdr_commander/cli.py) | `hcmd` 및 `hcmd-auto` CLI 진입점 |
 | [`src/herdr_commander/web_snapshot.py`](./src/herdr_commander/web_snapshot.py) | 읽기 전용 SQLite WAL(`mode=ro`) 및 설정 스냅샷 로더 |
@@ -183,7 +184,7 @@ Space Lead의 기본 탭인 Tab 1은 두 가드가 보호합니다.
 
 ## 상태 웹사이트 (`hcmd-web`)
 
-`hcmd-web`은 `~/.local/state/herdr-commander/auto.db`와 `~/.config/herdr-commander/config.toml`을 조회해 포트 `8776`(`http://192.168.4.2:8776/`)에서 상태 화면을 제공합니다. 데몬 상태, 미해결·해결 결정 목록(기본 활성 Space 표시, 과거 포함 토글), Space별 서킷 브레이커, PR 동기화 횟수, 최근 감사 로그, 활동 이벤트, 웹 명령 큐를 표시합니다.
+`hcmd-web`은 `~/.local/state/herdr-commander/auto.db`와 `~/.config/herdr-commander/config.toml`을 조회해 포트 `8776`(`http://192.168.4.2:8776/`)에서 상태 화면을 제공합니다. 데몬 상태, Space 브리프(활성 Space마다 결정기나 `hcmd check`의 최신 판정: 결정 필요·기본값·대기와 다음 단계), 미해결·해결 결정 목록(기본 활성 Space 표시, 과거 포함 토글), Space별 서킷 브레이커, PR 동기화 횟수, 최근 감사 로그, 활동 이벤트, 웹 명령 큐를 표시합니다.
 
 - 쓰기 동작(권장안대로 진행, 직접 지시 전송, 해결 처리, 대기 취소)은 `~/.config/herdr-commander/web-token`(`0600`) 토큰 인증이 필요합니다.
 - 웹 서버는 `operator_commands` 큐 테이블에만 기록하며, `herdr-commander-auto.service`가 5초 내 현재 Space 라벨 일치·`busy_bg`·입력창 초안을 검증한 뒤 실제 전송하고 결정을 닫습니다.

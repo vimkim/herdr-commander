@@ -198,6 +198,65 @@ class WebSnapshotTests(unittest.TestCase):
             events_res = load_web_events(db_path, workspace_id="w20")
             self.assertGreaterEqual(len(events_res["events"]), 1)
 
+    def test_triage_snapshot_last_check_and_decision_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "auto.db"
+            lock_path = Path(tmp) / "auto-daemon.lock"
+            _seed_store(db_path)
+            store = AutoStore(db_path)
+            self.assertTrue(
+                store.record_space_triage(
+                    workspace_id="w10",
+                    section="default",
+                    summary="CI 대기",
+                    recommendation="CI 통과 후 PR 머지 결정",
+                    source="auto",
+                    now=1030.0,
+                )
+            )
+            self.assertFalse(
+                store.record_space_triage(
+                    workspace_id="w404", section="wait", summary="x", source="check"
+                )
+            )
+            store.set_last_check_meta(
+                1040.0, overview="2개 진행", section_counts={"decision": 1}, status="brief"
+            )
+
+            snap = load_web_status(db_path, lock_path, env={})
+            w10 = next(sp for sp in snap["spaces"] if sp["workspace_id"] == "w10")
+            self.assertEqual(
+                w10["triage"],
+                {
+                    "section": "default",
+                    "summary": "CI 대기",
+                    "recommendation": "CI 통과 후 PR 머지 결정",
+                    "reply_prompt": None,
+                    "source": "auto",
+                    "at": 1030.0,
+                },
+            )
+            w20 = next(sp for sp in snap["spaces"] if sp["workspace_id"] == "w20")
+            self.assertIsNone(w20["triage"])
+            self.assertEqual(snap["summary"]["triage_live"]["default"], 1)
+            self.assertEqual(snap["last_check"]["overview"], "2개 진행")
+            self.assertEqual(snap["last_check"]["sections"], {"decision": 1})
+            self.assertEqual({d["origin"] for d in snap["decisions"]}, {"manual", "blocked"})
+
+            empty = load_web_status(Path(tmp) / "none.db", lock_path, env={})
+            self.assertIsNone(empty["last_check"])
+            self.assertEqual(empty["summary"]["triage_live"]["decision"], 0)
+
+    def test_index_html_renders_space_brief(self) -> None:
+        html = (WEB_ASSETS / "index.html").read_text(encoding="utf-8")
+        for marker in (
+            'id="brief-list"',
+            "function renderBrief",
+            "data-brief-filter",
+            "last_check",
+        ):
+            self.assertIn(marker, html)
+
 
 class WebServerTests(unittest.TestCase):
     def test_server_routes_openapi_scalar_and_archify_theme(self) -> None:
@@ -1123,7 +1182,8 @@ const elementIds = [
   "theme", "health-strip", "badge-inbox", "badge-spaces", "panel-inbox",
   "panel-spaces", "panel-system", "diag-daemon", "diag-config", "decisions-list",
   "decisions-more", "decisions-count", "spaces-body", "spaces-count", "prs-body",
-  "prs-count", "logs-body", "logs-count", "footer-status",
+  "prs-count", "logs-body", "logs-count", "footer-status", "brief-list", "brief-count",
+  "brief-meta",
 ];
 const elementsById = new Map(elementIds.map((id) => [id, new FakeElement("div", id)]));
 const docListeners = {};

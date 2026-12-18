@@ -281,6 +281,12 @@
     background: var(--surface);
   }
   .decision-card:hover { background: var(--hover); }
+  .brief-card { border-left: 3px solid var(--line); }
+  .brief-card.sec-decision { border-left-color: var(--danger); }
+  .brief-card.sec-default { border-left-color: var(--accent); }
+  .brief-card.sec-wait { opacity: 0.85; }
+  .brief-meta { margin: 4px 0 0; font-size: 12px; }
+  .triage-line { margin-top: 4px; font-size: 12px; color: var(--muted); }
   .decision-card.resolved-card {
     background: var(--tint);
     opacity: 0.92;
@@ -659,6 +665,15 @@
 
   <div class="tab-panel" id="panel-inbox" role="tabpanel" aria-labelledby="nav-inbox">
     <div class="sub-head">
+      <h2>Space 브리프 <span class="sec-count" id="brief-count">0</span></h2>
+      <div class="tabs">
+        <button class="tab" data-brief-filter="action" aria-pressed="true" type="button">결정·기본값</button>
+        <button class="tab" data-brief-filter="all" aria-pressed="false" type="button">대기 포함</button>
+      </div>
+    </div>
+    <p class="muted brief-meta" id="brief-meta"></p>
+    <ul class="list" id="brief-list"></ul>
+    <div class="sub-head">
       <h2>응답 대기 결정 <span class="sec-count" id="decisions-count">0</span></h2>
       <div class="tabs">
         <button class="tab" data-dec-status="open" aria-pressed="true" type="button">미해결</button>
@@ -769,6 +784,7 @@
   const DETAIL_COLLAPSE_THRESHOLD = 450;
   const state = {
     data: null,
+    briefFilter: "action",
     authenticated: false,
     tokenConfigured: false,
     mainTab: "inbox",
@@ -802,6 +818,9 @@
   const badgeInbox = document.getElementById("badge-inbox");
   const badgeSpaces = document.getElementById("badge-spaces");
   const panelInbox = document.getElementById("panel-inbox");
+  const briefList = document.getElementById("brief-list");
+  const briefCount = document.getElementById("brief-count");
+  const briefMeta = document.getElementById("brief-meta");
   const panelSpaces = document.getElementById("panel-spaces");
   const panelSystem = document.getElementById("panel-system");
   const diagDaemon = document.getElementById("diag-daemon");
@@ -927,6 +946,8 @@
 
     const actionable = s.open_decisions_actionable ?? 0;
     const pendingCmds = s.pending_commands || 0;
+    const tri = s.triage_live || {};
+    const briefActionable = briefItems(data, "action").length;
     healthStrip.replaceChildren(...[
       kv("모드", data.effective_mode, { mono: true, dot: modeDot }),
       kv("데몬", d.running ? `PID ${d.pid}` : "중지", { mono: true, dot: d.running ? "ok" : "danger" }),
@@ -935,13 +956,17 @@
       }),
       kv("최근 결정", fmtTime(d.last_decide_at), { mono: true }),
       kv("응답 대기", actionable, { dot: actionable > 0 ? "warn" : "ok" }),
+      kv("브리프", `결정 ${tri.decision || 0} · 기본값 ${tri.default || 0} · 대기 ${tri.wait || 0}`, {
+        dot: (tri.decision || 0) > 0 ? "warn" : null,
+      }),
+      kv("최근 check", data.last_check ? fmtTime(data.last_check.at) : "-", { mono: true }),
       kv("활성 Space", s.live_spaces ?? 0),
       kv("작업 중", s.working_spaces ?? 0),
       kv("일시정지", s.paused_spaces ?? 0, { dot: (s.paused_spaces || 0) > 0 ? "warn" : null }),
       pendingCmds > 0 ? kv("전송 대기", pendingCmds, { dot: "warn" }) : null,
     ].filter(Boolean));
 
-    badgeInbox.textContent = String(actionable);
+    badgeInbox.textContent = String(actionable + briefActionable);
     badgeSpaces.textContent = String(s.live_spaces ?? 0);
 
     const daemonRows = [
@@ -985,6 +1010,81 @@
         el("dd", { className: mono ? "mono" : "", textContent: String(v) }),
       ])
     );
+  }
+
+  const TRIAGE_LABELS = { decision: "결정 필요", default: "기본값", wait: "대기", status: "현황" };
+  const TRIAGE_ORDER = { decision: 0, default: 1, wait: 2, status: 3 };
+  const TRIAGE_TAG = { decision: "blocked", default: "decision", wait: "", status: "ok" };
+  const SOURCE_LABELS = { auto: "auto 결정기", check: "hcmd check" };
+
+  // Live Spaces whose latest triage needs the user's attention and that no open decision covers.
+  function briefItems(data, filter) {
+    const covered = new Set(
+      (data.decisions || [])
+        .filter((d) => d.status === "open" && d.workspace_id)
+        .map((d) => d.workspace_id)
+    );
+    const wanted = filter === "all" ? ["decision", "default", "wait"] : ["decision", "default"];
+    return (data.spaces || [])
+      .filter((sp) => sp.live && sp.triage && wanted.includes(sp.triage.section))
+      .filter((sp) => !covered.has(sp.workspace_id))
+      .sort((a, b) =>
+        (TRIAGE_ORDER[a.triage.section] - TRIAGE_ORDER[b.triage.section]) ||
+        ((b.triage.at || 0) - (a.triage.at || 0))
+      );
+  }
+
+  function renderBrief(data) {
+    const lc = data.last_check;
+    briefMeta.textContent = lc
+      ? `마지막 hcmd check ${fmtDateTime(lc.at)}${lc.overview ? ` · ${lc.overview}` : ""}`
+      : "hcmd check 기록 없음 — auto 결정기의 판정만 표시합니다.";
+    const items = briefItems(data, state.briefFilter).filter((sp) =>
+      matchesQuery([
+        sp.label, sp.workspace_id, sp.pr_number, sp.triage.summary,
+        sp.triage.recommendation, sp.triage.section,
+      ])
+    );
+    briefCount.textContent = String(items.length);
+    if (!items.length) {
+      briefList.replaceChildren(
+        el("li", { className: "empty", textContent: "결정이나 기본값 판단이 필요한 Space가 없습니다." })
+      );
+      return;
+    }
+    briefList.replaceChildren(...items.map((sp) => {
+      const t = sp.triage;
+      const top = [
+        el("span", { className: `tag ${TRIAGE_TAG[t.section] || ""}`, textContent: TRIAGE_LABELS[t.section] || t.section }),
+        el("strong", { textContent: sp.label || sp.binding_key }),
+        el("code", { className: "muted", textContent: sp.workspace_id }),
+        sp.pr_number ? el("code", { className: "muted", textContent: `PR #${sp.pr_number}` }) : null,
+        el("span", { className: `tag ${sp.attention === "blocked" ? "danger" : ""}`, textContent: sp.attention || "-" }),
+        herdrAnchor(sp.herdr_url, "Herdr 열기 ↗"),
+        el("span", {
+          className: "time",
+          textContent: `${SOURCE_LABELS[t.source] || t.source || "-"} · ${fmtDateTime(t.at)}`,
+        }),
+      ];
+      const body = [
+        el("div", { className: "decision-top" }, top),
+        el("p", { className: "decision-summary", textContent: t.summary || "-" }),
+      ];
+      if (t.recommendation) {
+        body.push(
+          el("div", { className: "decision-rec-box" }, [
+            el("span", { className: "decision-rec-label", textContent: t.section === "wait" ? "다음 단계" : "권장안" }),
+            el("span", { textContent: t.recommendation }),
+          ])
+        );
+      }
+      if (t.reply_prompt) {
+        body.push(el("div", { className: "triage-line" }, [
+          "추천 응답: ", el("code", { textContent: t.reply_prompt }),
+        ]));
+      }
+      return el("li", { className: `decision-card brief-card sec-${t.section}` }, body);
+    }));
   }
 
   function renderSpaceBadge(item) {
@@ -1066,6 +1166,9 @@
       const top = [
         el("code", { textContent: `#${item.id}` }),
         el("span", { className: `tag ${catClass}`, textContent: item.category }),
+        item.origin && item.origin !== "manual"
+          ? el("span", { className: "tag", textContent: item.origin === "check" ? "hcmd check" : item.origin })
+          : null,
         item.label ? el("strong", { textContent: item.label }) : null,
         item.workspace_id ? el("code", { className: "muted", textContent: item.workspace_id }) : null,
         item.pr_number ? el("code", { className: "muted", textContent: `PR #${item.pr_number}` }) : null,
@@ -1243,6 +1346,7 @@
       return matchesQuery([
         sp.label, sp.workspace_id, sp.binding_key, sp.pr_number,
         sp.attention, sp.agent_kind, sp.pause_reason, sp.last_handled_action,
+        sp.triage && sp.triage.summary,
       ]);
     });
     spacesCount.textContent = String(items.length);
@@ -1301,7 +1405,16 @@
         el("td", { "data-label": "상태" }, stateChildren),
         el("td", { "data-label": "자동화" }, autoChildren),
         el("td", { "data-label": "연속" }, cbChildren),
-        el("td", { "data-label": "마지막 조치" }, [el("code", { textContent: `${actionText}${outcomeText}` })]),
+        el("td", { "data-label": "마지막 조치" }, [
+          el("code", { textContent: `${actionText}${outcomeText}` }),
+          sp.triage
+            ? el("div", {
+              className: "triage-line",
+              textContent: `[${TRIAGE_LABELS[sp.triage.section] || sp.triage.section}] ${sp.triage.summary}`,
+              title: sp.triage.recommendation || "",
+            })
+            : null,
+        ]),
         el("td", { "data-label": "최근 확인" }, [el("code", { textContent: fmtTime(sp.last_seen_at) })]),
       ]);
     });
@@ -1420,6 +1533,7 @@
   function renderAll({ fromPoll = false } = {}) {
     if (!state.data) return;
     renderSummary(state.data);
+    renderBrief(state.data);
     if (fromPoll && (isEditingDecisionInput() || pointerDownInDecisions)) {
       state.decisionsRenderDeferred = true;
     } else {
@@ -1648,6 +1762,12 @@
         b.setAttribute("aria-pressed", String(b === btn));
       }
       renderAll();
+    } else if (btn.dataset.briefFilter) {
+      state.briefFilter = btn.dataset.briefFilter;
+      for (const b of document.querySelectorAll("[data-brief-filter]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      renderBrief(state.data || {});
     } else if (btn.dataset.logTab) {
       state.logTab = btn.dataset.logTab;
       for (const b of document.querySelectorAll("[data-log-tab]")) {

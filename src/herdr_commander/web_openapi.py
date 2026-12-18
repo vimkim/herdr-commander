@@ -451,9 +451,36 @@ def build_openapi_spec(server_url: str | None = None) -> dict[str, Any]:
                         "rotate_launcher": {"type": ["string", "null"]},
                         "herdr_web_ui_base_url": {"type": ["string", "null"]},
                         "limits": {"type": "object"},
-                        "summary": {"type": "object"},
-                        "decisions": {"type": "array", "items": {"type": "object"}},
-                        "spaces": {"type": "array", "items": {"type": "object"}},
+                        "summary": {
+                            "type": "object",
+                            "description": (
+                                "Counts; `triage_live` counts live Spaces per triage section "
+                                "(decision, default, wait, status)."
+                            ),
+                        },
+                        "last_check": {
+                            "type": ["object", "null"],
+                            "description": (
+                                "Latest persisted `hcmd check` run: `at`, `status`, `overview`, "
+                                "and per-section item counts in `sections`."
+                            ),
+                        },
+                        "decisions": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": (
+                                "Sticky decisions; `origin` is auto, check, blocked, or manual."
+                            ),
+                        },
+                        "spaces": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": (
+                                "Space bindings; `triage` holds the latest auto-decider or "
+                                "`hcmd check` verdict (section, summary, recommendation, "
+                                "reply_prompt, source, at) or null."
+                            ),
+                        },
                         "prs": {"type": "array", "items": {"type": "object"}},
                         "recent_audit": {"type": "array", "items": {"type": "object"}},
                         "recent_events": {"type": "array", "items": {"type": "object"}},

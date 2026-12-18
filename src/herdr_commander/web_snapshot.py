@@ -37,6 +37,7 @@ from .models import (
     CliError,
     sanitize_recommendation,
 )
+from .triage_policy import TRIAGE_SECTIONS
 
 _DECISION_CATEGORY_ORDER: dict[str, int] = {
     "blocked": 0,
@@ -279,6 +280,55 @@ def _decision_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _decision_origin(dedupe_key: str | None) -> str:
+    """Classify who opened a decision: auto-decider, hcmd check, blocked watcher, or manual."""
+    key = str(dedupe_key or "")
+    for prefix, origin in (
+        ("hcmd-auto:", "auto"),
+        ("hcmd-check:", "check"),
+        ("blocked:", "blocked"),
+    ):
+        if key.startswith(prefix):
+            return origin
+    return "manual"
+
+
+def _space_triage(row: sqlite3.Row) -> dict[str, Any] | None:
+    """Return the latest auto-decider / `hcmd check` triage verdict stored for a Space."""
+    section = _opt_col(row, "triage_section")
+    if not section:
+        return None
+    triage_at = _safe_float(_opt_col(row, "triage_at"))
+    return {
+        "section": section,
+        "summary": _opt_col(row, "triage_summary") or "",
+        "recommendation": _opt_col(row, "triage_recommendation"),
+        "reply_prompt": _opt_col(row, "triage_reply_prompt"),
+        "source": _opt_col(row, "triage_source"),
+        "at": round(triage_at, 3) if triage_at is not None else None,
+    }
+
+
+def _read_last_check(meta: Mapping[str, str]) -> dict[str, Any] | None:
+    """Return the latest persisted `hcmd check` run summary from meta, if any."""
+    at = _safe_float(meta.get("last_check_at"))
+    if at is None:
+        return None
+    try:
+        brief = json.loads(meta.get("last_check_brief") or "{}")
+    except ValueError:
+        brief = {}
+    if not isinstance(brief, dict):
+        brief = {}
+    sections = brief.get("sections")
+    return {
+        "at": round(at, 3),
+        "status": brief.get("status"),
+        "overview": brief.get("overview") or "",
+        "sections": dict(sections) if isinstance(sections, dict) else {},
+    }
+
+
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
@@ -452,6 +502,7 @@ def _query_decisions(
             item["recommendation"], item["detail"]
         )
         item["is_auto_decision"] = bool(str(item["dedupe_key"] or "").startswith("hcmd-auto:"))
+        item["origin"] = _decision_origin(item["dedupe_key"])
         item["herdr_url"] = (
             build_web_ui_url(
                 base_url,
@@ -590,6 +641,7 @@ def _query_spaces(
                 "excluded": bool(row["excluded"]),
                 "pause_reason": row["pause_reason"],
                 "last_handled_action": row["last_handled_action"],
+                "triage": _space_triage(row),
                 "last_auto_sent_at": (
                     round(float(row["last_auto_sent_at"]), 3)
                     if row["last_auto_sent_at"] is not None
@@ -637,6 +689,7 @@ def _query_spaces(
                     "excluded": False,
                     "pause_reason": None,
                     "last_handled_action": None,
+                    "triage": None,
                     "last_auto_sent_at": None,
                     "last_user_activity_at": None,
                     "last_seen_at": round(float(cb["updated_at"]), 3),
@@ -661,10 +714,15 @@ def _query_spaces(
     )
 
     live_rows = conn.execute(
-        "SELECT attention, paused, excluded, workspace_id FROM space_bindings "
+        "SELECT * FROM space_bindings "
         "WHERE workspace_id IS NOT NULL AND (? IS NULL OR workspace_id != ?)",
         (exclude_workspace_id, exclude_workspace_id),
     ).fetchall()
+    triage_live = dict.fromkeys(TRIAGE_SECTIONS, 0)
+    for r in live_rows:
+        section = _opt_col(r, "triage_section")
+        if section in triage_live:
+            triage_live[section] += 1
     live_total = len(live_rows)
     working_count = sum(1 for r in live_rows if r["attention"] == "working")
     blocked_count = sum(1 for r in live_rows if r["attention"] == "blocked")
@@ -680,6 +738,7 @@ def _query_spaces(
         "paused_spaces": paused_count,
         "excluded_spaces": excluded_count,
         "tripped_spaces": tripped_spaces,
+        "triage_live": triage_live,
     }
 
 
@@ -842,6 +901,7 @@ def _empty_status(
             "paused_spaces": 0,
             "excluded_spaces": 0,
             "tripped_spaces": 0,
+            "triage_live": dict.fromkeys(TRIAGE_SECTIONS, 0),
             "tracked_prs": 0,
             "tripped_prs": 0,
             "open_decisions": 0,
@@ -864,6 +924,7 @@ def _empty_status(
                 "escalation": 0,
             },
         },
+        "last_check": None,
         "decisions": [],
         "spaces": [],
         "prs": [],
@@ -953,6 +1014,7 @@ def load_web_status(
             "open_by_category": dec_summary["open_by_category"],
             "open_live_by_category": dec_summary["open_live_by_category"],
         },
+        "last_check": _read_last_check(meta),
         "decisions": decisions,
         "spaces": spaces,
         "prs": prs,
