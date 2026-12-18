@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import atexit
 import copy
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -177,6 +179,11 @@ class MockHerdrServer:
                     time.sleep(0.05)
 
 
+# Default state dir for CLI subprocesses: tests must never open the user's real auto.db.
+_ISOLATED_STATE_HOME = tempfile.mkdtemp(prefix="hcmd-test-state-")
+atexit.register(shutil.rmtree, _ISOLATED_STATE_HOME, ignore_errors=True)
+
+
 def run_cli(
     args: list[str],
     *,
@@ -199,6 +206,7 @@ def run_cli(
         merged_env.pop(var, None)
     merged_env["HCMD_CONFIG_PATH"] = "/nonexistent/herdr-commander-test/config.toml"
     merged_env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    merged_env["XDG_STATE_HOME"] = _ISOLATED_STATE_HOME
     if env:
         merged_env.update(env)
     return subprocess.run(
