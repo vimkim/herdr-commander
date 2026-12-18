@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import tempfile
 import unittest
 from collections.abc import Sequence
@@ -665,9 +666,14 @@ class CliWiringRegressionTests(unittest.TestCase):
             ns = build_parser().parse_args(
                 ["ensure", "--cwd", resolved_dir, "--launcher", "ay", "--json"]
             )
+            fake_home = Path(tmpdir) / "home"
+            fake_home.mkdir()
             with (
                 patch("herdr_commander.herdr_client.shutil.which", return_value=None),
                 patch("herdr_commander.herdr_client._run_subprocess", side_effect=fake_run),
+                # The real launch path trusts the workspace in ~/.gemini; keep it off the
+                # developer's real home directory.
+                patch.dict(os.environ, {"HOME": str(fake_home)}),
             ):
                 raw_out = _dispatch(
                     ns,
