@@ -1087,6 +1087,53 @@ class AutoStoreSqliteTests(unittest.TestCase):
             again.ensure_schema()
             self.assertEqual(again.get_decision(by_summary["closed-space ask"].id).status, "open")
 
+    def test_apply_check_triage_promotes_reclassifies_and_defers_to_other_decisions(self) -> None:
+        from herdr_commander.check_brief import CheckTriageEntry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = AutoStore(tmp_path / "auto.db")
+            store.ensure_schema()
+            snap = _make_snapshot(tmp_path, ws_id="w1", label="task-a", status="done")
+            store.sync_live_spaces(parse_snapshot(snap, self_workspace_id="w4"), now=100.0)
+            bkey = store.get_space_binding_by_ws("w1").binding_key
+
+            ask = CheckTriageEntry("w1", "decision", "ADR 옵션 선택 필요", "옵션 B", "B로 진행")
+            res = store.apply_check_triage([ask, CheckTriageEntry("w9", "status", "x")], now=110.0)
+            self.assertEqual((res["recorded"], res["promoted"]), (1, 1))
+            self.assertEqual(res["unknown_workspaces"], ["w9"])
+            (dec,) = store.list_decisions(status="open")
+            self.assertEqual(dec.dedupe_key, f"hcmd-check:{bkey}")
+            self.assertEqual((dec.recommendation, dec.detail), ("옵션 B", "추천 응답: B로 진행"))
+
+            # Re-running updates the same row instead of opening a duplicate.
+            store.apply_check_triage([ask], now=120.0)
+            self.assertEqual(len(store.list_decisions(status="open")), 1)
+
+            # Reclassification to a non-decision resolves the open check decision.
+            res = store.apply_check_triage(
+                [CheckTriageEntry("w1", "default", "CI 대기")], now=130.0
+            )
+            self.assertEqual(res["superseded"], 1)
+            self.assertEqual(store.get_decision(dec.id).status, "resolved")
+
+            # Another open decision for the Space (manual or auto) takes precedence.
+            store.add_decision(summary="manual ask", workspace_id="w1", now=140.0)
+            res = store.apply_check_triage([ask], now=150.0)
+            self.assertEqual(res["promoted"], 0)
+            self.assertEqual(
+                [d.summary for d in store.list_decisions(status="open")], ["manual ask"]
+            )
+
+            # Resuming work clears the triage snapshot.
+            working = _make_snapshot(tmp_path, ws_id="w1", label="task-a", status="working")
+            store.sync_live_spaces(parse_snapshot(working, self_workspace_id="w4"), now=160.0)
+            with sqlite3.connect(store.db_path) as conn:
+                row = conn.execute(
+                    "SELECT triage_section FROM space_bindings WHERE workspace_id = 'w1'"
+                ).fetchone()
+            self.assertIsNone(row[0])
+
     def test_spaceless_label_isolation_and_shared_cwd_task_separation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

@@ -43,6 +43,7 @@ from .check_brief import (
     filter_live_auto_decisions,
     parse_check_response,
     plan_check_enrichment,
+    plan_check_triage,
     should_skip_llm,
 )
 from .config import (
@@ -116,6 +117,7 @@ from .herdr_client import (
     has_pending_cursor,
     invoke_llm_decider,
     load_commander_record,
+    load_custom_decider_policy,
     load_digest_cursor,
     load_handoff_state,
     load_jump_state,
@@ -150,6 +152,7 @@ from .herdr_client import (
 )
 from .models import (
     AUTO_SEND_ACTIONS,
+    CHECK_SECTIONS,
     DEFAULT_AUTO_MAX_CONSECUTIVE,
     DEFAULT_AUTO_MAX_PR_SYNC,
     DEFAULT_AUTO_REPORT_INTERVAL,
@@ -3259,6 +3262,36 @@ def _load_live_auto_decisions(
     return filter_live_auto_decisions(decisions, {s.workspace_id for s in spaces})
 
 
+def _persist_check_brief(
+    env: dict[str, str],
+    state_dir: Path,
+    result: CheckResult,
+    warnings: list[str],
+) -> None:
+    """Best-effort: store the brief in auto.db for the `hcmd auto` website (never creates it)."""
+    if not resolve_auto_db_path(state_dir).exists():
+        return
+    try:
+        store, *_ = _open_auto_store(env)
+        outcome = store.apply_check_triage(plan_check_triage(result.items))
+        store.set_last_check_meta(
+            time.time(),
+            overview=result.overview,
+            section_counts={name: len(result.section_items(name)) for name in CHECK_SECTIONS},
+            status=result.status,
+        )
+    except (sqlite3.Error, OSError, CliError) as exc:
+        warnings.append(f"check: brief not saved to auto.db: {exc}")
+        return
+    unknown = outcome["unknown_workspaces"]
+    if unknown:
+        warnings.append(
+            "check: no auto.db binding yet for "
+            + ", ".join(unknown)
+            + " (start `hcmd auto` so the website can show them)"
+        )
+
+
 def _emit_check(result: CheckResult, mode: OutputMode, warnings: Sequence[str]) -> str:
     if mode.fmt != "json":
         for warn in warnings:
@@ -3328,6 +3361,7 @@ def _run_check(
     if should_skip_llm(result, auto_decisions):
         if advance:
             save_digest_cursor(run.cursor_path, run.next_cursor)
+            _persist_check_brief(env, run.state_dir, base, warnings)
         return _emit_check(base, mode, warnings)
 
     targets = _digest_jump_targets(run, result)
@@ -3343,7 +3377,12 @@ def _run_check(
     check_input = build_check_input(
         result, targets, enriched=enriched, auto_decisions=auto_decisions
     )
-    prompt = build_check_prompt(check_input)
+    try:
+        custom_policy, _policy_path = load_custom_decider_policy(env)
+    except CliError as exc:
+        custom_policy = None
+        warnings.append(f"check: custom triage policy ignored: {exc.message}")
+    prompt = build_check_prompt(check_input, custom_policy=custom_policy)
     web_base, web_view, web_machine = run.web_ui
     space_links = {
         s.workspace_id: (s.label, s.web_url)
@@ -3421,6 +3460,7 @@ def _run_check(
     brief = replace(
         base, status="brief", llm_called=True, items=items, overview=overview, usage=usage
     )
+    _persist_check_brief(env, run.state_dir, brief, warnings)
     return _emit_check(brief, mode, warnings)
 
 

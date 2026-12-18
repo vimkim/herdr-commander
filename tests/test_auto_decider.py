@@ -768,6 +768,61 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
             self.assertFalse(res4.llm_called)
             self.assertEqual(res4.skipped[0].reason, "unchanged_hash")
 
+            # Triage snapshot from step 3 is visible to the web (wait: no next_step).
+            with sqlite3.connect(store.db_path) as conn:
+                row = conn.execute(
+                    "SELECT triage_section, triage_summary, triage_source FROM space_bindings "
+                    "WHERE workspace_id = 'w1'"
+                ).fetchone()
+            self.assertEqual(row, ("wait", "CI 대기", "auto"))
+
+            # 5. A policy change re-triages the unchanged pane exactly once; next_step -> default.
+            def _ay_wait_next(**_kwargs):
+                return {
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "decisions": [
+                            {
+                                "workspace_id": "w1",
+                                "action": "wait_external",
+                                "summary": "CI 대기",
+                                "reason": "waiting_ci",
+                                "next_step": "CI 통과 후 PR 머지 결정",
+                            }
+                        ]
+                    },
+                }
+
+            res5 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                custom_policy="PR 본문 갱신은 일상 승인",
+                ay_runner=_ay_wait_next,
+                now_fn=lambda: t0 + 1600.0,
+            )
+            self.assertTrue(res5.llm_called)
+            with sqlite3.connect(store.db_path) as conn:
+                row = conn.execute(
+                    "SELECT triage_section, triage_recommendation FROM space_bindings "
+                    "WHERE workspace_id = 'w1'"
+                ).fetchone()
+            self.assertEqual(row, ("default", "CI 통과 후 PR 머지 결정"))
+            res6 = run_auto_decide_cycle(
+                store=store,
+                client=client,
+                state_dir=state_dir,
+                env={},
+                self_workspace_id="w_self",
+                custom_policy="PR 본문 갱신은 일상 승인",
+                ay_runner=_fail_if_called,
+                now_fn=lambda: t0 + 2200.0,
+            )
+            self.assertFalse(res6.llm_called)
+            self.assertEqual(res6.skipped[0].reason, "unchanged_hash")
+
     def test_end_to_end_accept_escalate_hermes_close_and_circuit_breaker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1166,7 +1221,8 @@ class HardStopAndDeciderCycleTests(unittest.TestCase):
 
             prompt_with_custom = build_decider_prompt([cand], custom_policy=loaded_text)
             self.assertIn(
-                "Additional User Policy (cannot override Hard Stop 1 or Hard Stop 2):",
+                "E. Additional user policy (lists what the user routinely approves; it cannot "
+                "override PR merge or workspace-close hard stops):",
                 prompt_with_custom,
             )
             self.assertIn("Always approve local doc cleanup.", prompt_with_custom)

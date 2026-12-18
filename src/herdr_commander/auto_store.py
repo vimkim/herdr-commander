@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .models import (
     DEFAULT_AUTO_DECIDE_INTERVAL,
@@ -42,14 +42,23 @@ from .models import (
     SpaceBindingRecord,
     SpaceSnapshot,
 )
+from .triage_policy import TRIAGE_SECTIONS, TRIAGE_SOURCES
+
+if TYPE_CHECKING:
+    from .check_brief import CheckTriageEntry
 
 _T = TypeVar("_T")
 
 # Dedupe-key prefixes of machine-generated decisions that follow the live Space lifecycle
 # (auto-resolved when the Space resumes working, changes label, closes, or goes offline).
-AUTO_DEDUPE_PREFIXES = ("hcmd-auto:", "hcmd-check:")
+CHECK_DEDUPE_PREFIX = "hcmd-check:"
+AUTO_DEDUPE_PREFIXES = ("hcmd-auto:", CHECK_DEDUPE_PREFIX)
 _AUTO_DEDUPE_SQL = "(" + " OR ".join(f"dedupe_key LIKE '{p}%'" for p in AUTO_DEDUPE_PREFIXES) + ")"
 ARCHIVED_CLOSED_NOTE = "auto-archived: space closed"
+_TRIAGE_CLEAR_SQL = (
+    "triage_section = NULL, triage_summary = NULL, triage_recommendation = NULL, "
+    "triage_reply_prompt = NULL, triage_source = NULL, triage_at = NULL"
+)
 # Closed Spaces keep open manual decisions this long before archiving (Herdr restarts rebind).
 CLOSED_SPACE_ARCHIVE_GRACE = 24 * 3600.0
 # A decision updated within this many seconds after a Space's last sighting predates the close.
@@ -450,6 +459,15 @@ class AutoStore:
             self._ensure_column_locked(
                 conn, "space_bindings", "was_focused", "INTEGER NOT NULL DEFAULT 0"
             )
+            for column in (
+                "triage_section",
+                "triage_summary",
+                "triage_recommendation",
+                "triage_reply_prompt",
+                "triage_source",
+            ):
+                self._ensure_column_locked(conn, "space_bindings", column, "TEXT")
+            self._ensure_column_locked(conn, "space_bindings", "triage_at", "REAL")
 
             archived = conn.execute(
                 "SELECT value FROM meta WHERE key = 'closed_space_decisions_archived'"
@@ -1836,6 +1854,10 @@ class AutoStore:
                             ts=ts,
                         )
                     if space.attention == "working":
+                        conn.execute(
+                            f"UPDATE space_bindings SET {_TRIAGE_CLEAR_SQL} WHERE binding_key = ?",
+                            (effective_bkey,),
+                        )
                         working_rows = conn.execute(
                             "SELECT id FROM decisions "
                             f"WHERE status = 'open' AND {_AUTO_DEDUPE_SQL} "
@@ -2585,6 +2607,210 @@ class AutoStore:
                 conn.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_decide_summary', ?)",
                     (summary,),
+                )
+
+    def record_space_triage(
+        self,
+        *,
+        section: str,
+        summary: str,
+        source: str,
+        binding_key: str | None = None,
+        workspace_id: str | None = None,
+        recommendation: str = "",
+        reply_prompt: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """Store the latest triage verdict for a Space; return False when no binding matches."""
+        if section not in TRIAGE_SECTIONS or source not in TRIAGE_SOURCES:
+            raise ValueError(f"invalid triage section/source: {section!r}/{source!r}")
+        ts = time.time() if now is None else now
+        if binding_key is not None:
+            where, key = "binding_key = ?", binding_key
+        elif workspace_id:
+            where, key = "workspace_id = ?", workspace_id
+        else:
+            return False
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                cur = conn.execute(
+                    f"""
+                    UPDATE space_bindings SET
+                        triage_section = ?,
+                        triage_summary = ?,
+                        triage_recommendation = ?,
+                        triage_reply_prompt = ?,
+                        triage_source = ?,
+                        triage_at = ?
+                    WHERE {where}
+                    """,
+                    (
+                        section,
+                        summary.strip(),
+                        recommendation.strip() or None,
+                        reply_prompt.strip() or None,
+                        source,
+                        ts,
+                        key,
+                    ),
+                )
+        return cur.rowcount > 0
+
+    def apply_check_triage(
+        self,
+        entries: Sequence[CheckTriageEntry],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist `hcmd check` verdicts: triage snapshots plus promoted `decision` rows.
+
+        A `decision` entry becomes one open `hcmd-check:<binding_key>` decision per Space
+        (no notification, no pause) unless another open decision already covers that Space.
+        A later non-decision verdict for the Space resolves its open check decision.
+        Returns counts plus workspace IDs without a binding (the daemon has not seen them).
+        """
+        ts = time.time() if now is None else now
+        recorded = promoted = superseded = 0
+        unknown: list[str] = []
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                for entry in entries:
+                    if entry.section not in TRIAGE_SECTIONS:
+                        continue
+                    row = conn.execute(
+                        "SELECT binding_key, label, cwd, pr_number FROM space_bindings "
+                        "WHERE workspace_id = ? LIMIT 1",
+                        (entry.workspace_id,),
+                    ).fetchone()
+                    if row is None:
+                        unknown.append(entry.workspace_id)
+                        continue
+                    bkey = str(row["binding_key"])
+                    conn.execute(
+                        """
+                        UPDATE space_bindings SET
+                            triage_section = ?, triage_summary = ?,
+                            triage_recommendation = ?, triage_reply_prompt = ?,
+                            triage_source = 'check', triage_at = ?
+                        WHERE binding_key = ?
+                        """,
+                        (
+                            entry.section,
+                            entry.summary.strip(),
+                            entry.recommendation.strip() or None,
+                            entry.reply_prompt.strip() or None,
+                            ts,
+                            bkey,
+                        ),
+                    )
+                    recorded += 1
+                    dedupe = f"{CHECK_DEDUPE_PREFIX}{bkey}"
+                    open_check = conn.execute(
+                        "SELECT id FROM decisions WHERE dedupe_key = ? AND status = 'open'",
+                        (dedupe,),
+                    ).fetchone()
+                    if entry.section != "decision":
+                        if open_check is not None:
+                            superseded += self._resolve_decisions_by_ids_locked(
+                                conn,
+                                [int(open_check["id"])],
+                                note=f"auto-resolved: check reclassified as {entry.section}",
+                                ts=ts,
+                            )
+                        continue
+                    other_open = conn.execute(
+                        "SELECT 1 FROM decisions WHERE binding_key = ? AND status = 'open' "
+                        "AND (dedupe_key IS NULL OR dedupe_key != ?) LIMIT 1",
+                        (bkey, dedupe),
+                    ).fetchone()
+                    if other_open is not None:
+                        continue
+                    detail = (
+                        f"추천 응답: {entry.reply_prompt.strip()}"
+                        if entry.reply_prompt.strip()
+                        else None
+                    )
+                    recommendation = entry.recommendation.strip() or None
+                    if open_check is not None:
+                        conn.execute(
+                            "UPDATE decisions SET summary = ?, recommendation = ?, detail = ?, "
+                            "workspace_id = ?, label = ?, updated_at = ? WHERE id = ?",
+                            (
+                                entry.summary.strip(),
+                                recommendation,
+                                detail,
+                                entry.workspace_id,
+                                row["label"],
+                                ts,
+                                int(open_check["id"]),
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO decisions (
+                                dedupe_key, binding_key, workspace_id, label, cwd, pr_number,
+                                category, summary, recommendation, detail, status,
+                                created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'decision', ?, ?, ?, 'open', ?, ?)
+                            """,
+                            (
+                                dedupe,
+                                bkey,
+                                entry.workspace_id,
+                                row["label"],
+                                row["cwd"],
+                                row["pr_number"],
+                                entry.summary.strip(),
+                                recommendation,
+                                detail,
+                                ts,
+                                ts,
+                            ),
+                        )
+                        self._insert_event_locked(
+                            conn,
+                            ts=ts,
+                            binding_key=bkey,
+                            workspace_id=entry.workspace_id,
+                            label=row["label"],
+                            event_type="decision_opened",
+                            attention=None,
+                            prev_attention=None,
+                            summary=f"hcmd check decision: {entry.summary.strip()}",
+                            source="check",
+                        )
+                    promoted += 1
+        return {
+            "recorded": recorded,
+            "promoted": promoted,
+            "superseded": superseded,
+            "unknown_workspaces": unknown,
+        }
+
+    def set_last_check_meta(
+        self,
+        ts: float,
+        *,
+        overview: str,
+        section_counts: Mapping[str, int],
+        status: str,
+    ) -> None:
+        """Record the latest `hcmd check` run (time, overview, per-section counts) in meta."""
+        payload = json.dumps(
+            {"overview": overview, "sections": dict(section_counts), "status": status},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_check_at', ?)",
+                    (str(ts),),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_check_brief', ?)",
+                    (payload,),
                 )
 
     def set_commander_identity(self, workspace_id: str | None, cwd: str | None) -> None:

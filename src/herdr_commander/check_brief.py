@@ -28,6 +28,7 @@ from .orchestrate import (
     compact_peek_text,
     read_pane_with_fallback,
 )
+from .triage_policy import shared_policy_block
 
 CHECK_ENRICH_LINES = 60
 CHECK_ENRICH_MAX_CHARS = 6000
@@ -65,6 +66,17 @@ CHECK_BRIEF_JSON_SCHEMA: dict[str, Any] = {
     "required": ["items", "overview"],
     "additionalProperties": False,
 }
+
+
+@dataclass(frozen=True)
+class CheckTriageEntry:
+    """Per-Space `hcmd check` verdict persisted to auto.db for the `hcmd auto` website."""
+
+    workspace_id: str
+    section: str  # "decision" | "default" | "status"
+    summary: str
+    recommendation: str = ""
+    reply_prompt: str = ""
 
 
 @dataclass(frozen=True)
@@ -257,7 +269,11 @@ def build_check_input(
     return payload
 
 
-def build_check_prompt(check_input: Mapping[str, Any]) -> str:
+def build_check_prompt(
+    check_input: Mapping[str, Any],
+    *,
+    custom_policy: str | None = None,
+) -> str:
     """Build the stateless toolless 1-shot prompt that classifies and summarizes each target."""
     input_json = json.dumps(check_input, ensure_ascii=False, indent=2)
     return (
@@ -268,16 +284,17 @@ def build_check_prompt(check_input: Mapping[str, Any]) -> str:
         "`peek` is the latest terminal tail of that pane. `auto_decisions[]` are open decisions "
         "recorded earlier by the auto-decider. `closed_workspaces[]` were closed since the last "
         "check.\n\n"
+        f"{shared_policy_block(custom_policy)}\n"
         "Rules:\n"
         "1. Emit exactly one item per `targets[]` entry, copying its `index` and `workspace_id`. "
         "Also emit one item per `auto_decisions[]` entry whose workspace has no target "
         "(use index 0).\n"
-        "2. section=`decision`: the worker is blocked on an approval/menu/question, or needs a "
-        "choice only the user can make (PR merge, force push, destructive cleanup, external "
-        "posts, scope or product choices). Always use `decision` for PR merge approval.\n"
+        "2. section=`decision`: the worker is blocked on an approval/menu/question, or asks the "
+        "user now for a user-only decision (criteria A). Always use `decision` when the worker "
+        "asks for PR merge approval now.\n"
         "3. section=`default`: a routine, reversible next step with a clear safe default "
-        "(continue, run tests, sync branch, wait for CI or review, run `/close-gate` before "
-        "closing a finished Space).\n"
+        "(criteria B and E), a waiting Space (criteria C, including a conditional merge after "
+        "CI or approval), or a finished Space whose next step is `/close-gate` (criteria D).\n"
         "4. section=`status`: progress-only or finished updates that need no action. If "
         "`sub_tabs_working` is true, say the sub-tabs are still running.\n"
         "5. `summary`: one concise Korean line (max ~120 chars) stating the core question or "
@@ -294,6 +311,33 @@ def build_check_prompt(check_input: Mapping[str, Any]) -> str:
         "8. `overview`: one Korean line summarizing overall progress across all Spaces.\n\n"
         f"INPUT JSON:\n{input_json}\n"
     )
+
+
+def plan_check_triage(items: Sequence[CheckBriefItem]) -> tuple[CheckTriageEntry, ...]:
+    """Pick one triage entry per workspace: the most urgent brief item (items are pre-sorted).
+
+    Echoes of existing auto-decisions (`source="auto_decision"`) are skipped because the
+    decision row already shows them; sub-tab items carry their tab label in the summary.
+    """
+    entries: list[CheckTriageEntry] = []
+    seen: set[str] = set()
+    for item in items:
+        if item.source == "auto_decision" or not item.workspace_id:
+            continue
+        if item.workspace_id in seen:
+            continue
+        seen.add(item.workspace_id)
+        summary = f"[{item.tab_label}] {item.summary}" if item.tab_label else item.summary
+        entries.append(
+            CheckTriageEntry(
+                workspace_id=item.workspace_id,
+                section=item.section,
+                summary=summary,
+                recommendation=item.recommendation,
+                reply_prompt="" if item.blocked else item.reply_prompt,
+            )
+        )
+    return tuple(entries)
 
 
 def _extract_items_from_text(raw_text: str) -> dict[str, Any] | None:
@@ -518,6 +562,7 @@ __all__ = [
     "CHECK_BRIEF_JSON_SCHEMA",
     "CHECK_ENRICH_LINES",
     "CHECK_ENRICH_MAX_CHARS",
+    "CheckTriageEntry",
     "EnrichRequest",
     "assemble_check_items",
     "build_check_input",
@@ -527,5 +572,6 @@ __all__ = [
     "filter_live_auto_decisions",
     "parse_check_response",
     "plan_check_enrichment",
+    "plan_check_triage",
     "should_skip_llm",
 ]

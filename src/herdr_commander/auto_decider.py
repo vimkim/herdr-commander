@@ -14,7 +14,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .auto_store import AutoStore, binding_key_for_space, extract_pr_hint, is_commander_self_space
+from .auto_store import (
+    CHECK_DEDUPE_PREFIX,
+    AutoStore,
+    binding_key_for_space,
+    extract_pr_hint,
+    is_commander_self_space,
+)
 from .config import load_commander_config, resolve_decider_selection
 from .herdr_client import (
     HerdrSocketClient,
@@ -58,6 +64,13 @@ from .snapshot import (
     verify_agent_busy,
     verify_subtabs_agent_busy,
 )
+from .triage_policy import (
+    compute_handled_key,
+    decider_triage,
+    policy_fingerprint,
+    shared_policy_block,
+    subtab_signature,
+)
 
 DECIDER_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -78,6 +91,7 @@ DECIDER_JSON_SCHEMA: dict[str, Any] = {
                     "question": {"type": "string"},
                     "recommended_option": {"type": "string"},
                     "close_gate_verified": {"type": "boolean"},
+                    "next_step": {"type": "string"},
                 },
                 "required": ["workspace_id", "action", "summary", "reason"],
             },
@@ -181,6 +195,7 @@ class DecideCandidate:
     content_hash: str
     pane_text: str
     detection_text: str
+    handled_key: str = ""
 
     def to_batch_dict(self) -> dict[str, Any]:
         snippet, truncated = compact_peek_text(self.pane_text, max_chars=2400)
@@ -321,6 +336,7 @@ def enforce_hard_stops(
     reply_prompt = str(decision.get("reply_prompt") or "").strip()
     question = str(decision.get("question") or "").strip()
     rec_opt = str(decision.get("recommended_option") or "").strip()
+    next_step = str(decision.get("next_step") or "").strip()
     close_gate_verified = has_verified_close_gate_pass(candidate.pane_text)
     enforced_override: str | None = None
 
@@ -413,6 +429,7 @@ def enforce_hard_stops(
         "question": question,
         "recommended_option": rec_opt,
         "close_gate_verified": close_gate_verified,
+        "next_step": next_step if action == "wait_external" else "",
     }
 
 
@@ -523,46 +540,41 @@ def build_decider_prompt(
     """Build the stateless 1-shot triage prompt with embedded candidate snippets."""
     batch_payload = [c.to_batch_dict() for c in candidates]
     candidates_json = json.dumps(batch_payload, ensure_ascii=False, indent=2)
-    policy_block = ""
-    clean_custom = custom_policy.strip() if isinstance(custom_policy, str) else ""
-    if clean_custom:
-        policy_block = (
-            "\nAdditional User Policy (cannot override Hard Stop 1 or Hard Stop 2):\n"
-            f"{clean_custom}\n"
-        )
     return (
         "You are the stateless 1-shot triage decider for `herdr-commander`.\n"
         "Do NOT call any tools, read any files, or run any shell commands. "
         "Decide solely from the candidate JSON below and output strict JSON matching "
         "the schema.\n\n"
-        "Policy (A-option + /close-gate):\n"
+        f"{shared_policy_block(custom_policy)}\n"
+        "Actions (A-option + /close-gate):\n"
         "1. Hard Stop 1 (`escalate_merge`): NEVER approve or send `gh pr merge` or PR merge "
-        "approvals. If the worker asks whether to merge a PR or recommends merging a PR, ALWAYS "
-        "return action=`escalate_merge` with empty `reply_prompt` and a concise Korean `question` "
-        "asking the user.\n"
+        "approvals. If the worker asks whether to merge a PR or recommends merging a PR now, "
+        "ALWAYS return action=`escalate_merge` with empty `reply_prompt` and a concise Korean "
+        "`question` asking the user.\n"
         "   (Note: `git merge origin/<branch>` / branch sync is NOT a PR merge.)\n"
         "2. Hard Stop 2 (`/close-gate` before workspace close): NEVER return `close_workspace` "
         "unless `close_gate_verified_hint` is true AND the output clearly confirms `/close-gate` "
         "passed with zero HOLD items. If the worker says work is complete and asks/suggests "
         "closing the workspace without `/close-gate` passing, return action=`request_close_gate` "
         'with `reply_prompt`=`"/close-gate"`.\n'
-        "3. `accept_recommended`: For routine worker questions/prompts that have a clear "
-        "recommended next step (running tests, local fixes, PR description updates, branch syncs, "
-        "committing/pushing feature branches, etc.), return action=`accept_recommended` and a "
-        "concise, natural `reply_prompt` accepting the recommended option "
+        "3. `accept_recommended`: For routine worker questions/prompts (criteria B and E) that "
+        "have a clear recommended next step, return action=`accept_recommended` and a concise, "
+        "natural `reply_prompt` accepting the recommended option "
         '(e.g. `"1. 추천안대로 진행해 주세요."` or the exact command).\n'
         "   Note: if `attention` == `blocked` (interactive TUI menu), you cannot send text safely "
         "unless no menu blocks it — prefer `escalate_human` for interactive blocked menus.\n"
-        "4. `wait_external`: If the worker is waiting on external CI, human reviewer, or bot "
-        "activity, OR already finished with no question or close prompt, return `wait_external`.\n"
-        "5. `escalate_human`: If the worker requires manual UI/external action the agent cannot "
-        "perform or offers no clear recommendation, return `escalate_human` with a concise "
-        "Korean `summary` and `question`.\n"
+        "4. `wait_external`: If the worker is waiting (criteria C), OR already finished with no "
+        "question or close prompt, return `wait_external`. Put the user's next step in Korean in "
+        "`next_step` (criteria D, e.g. `CI 통과 후 PR 머지 결정`, `/close-gate 후 Space 종료`); "
+        "leave it empty only when nothing is expected from the user.\n"
+        "5. `escalate_human`: If the worker asks the user for a user-only decision (criteria A) "
+        "other than a PR merge — even with a recommended option — or requires manual UI/external "
+        "action the agent cannot perform, or offers no clear recommendation, return "
+        "`escalate_human` with a concise Korean `summary` and `question`.\n"
         "6. `recommended_option` field: ONLY populate `recommended_option` when there is a "
         "concrete, directly sendable reply/option for the agent; otherwise leave it empty "
         '`""` and put the explanation or choices in `question`. Never copy `question` into '
-        "`recommended_option`.\n"
-        f"{policy_block}\n"
+        "`recommended_option`.\n\n"
         "Return EXACTLY one decision item per candidate `workspace_id`.\n\n"
         f"Candidates JSON:\n{candidates_json}\n"
     )
@@ -692,6 +704,11 @@ def _escalate_with_sticky_and_notify(
     notify_kind: str,
 ) -> tuple[int, str]:
     dedupe_key = f"hcmd-auto:{candidate.binding_key}:{candidate.content_hash[:8]}"
+    store.resolve_decisions(
+        dedupe_key=f"{CHECK_DEDUPE_PREFIX}{candidate.binding_key}",
+        note="auto-resolved: superseded by auto-decider escalation",
+        now=now,
+    )
     rec = store.add_decision(
         summary=summary,
         category=category,
@@ -795,6 +812,12 @@ def run_auto_decide_cycle(
         target_spaces = [resolve_target(spaces, workspace_filter)]
     else:
         target_spaces = list(spaces)
+
+    if custom_policy is not None:
+        resolved_policy: str | None = custom_policy.strip() or None
+    else:
+        resolved_policy, _ = load_custom_decider_policy(env, explicit_path=policy_file)
+    policy_fp = policy_fingerprint(resolved_policy)
 
     skipped: list[DecideSkipRecord] = []
     candidates: list[DecideCandidate] = []
@@ -912,7 +935,10 @@ def run_auto_decide_cycle(
 
         hash_source = recent_text.strip() or detection_text
         content_hash = compute_content_hash(hash_source, max_lines=40)
-        if binding is not None and binding.last_handled_hash == content_hash:
+        # Skip key = pane content + triage policy + sub-tab state, so a policy change or a
+        # sub-tab update re-triages an otherwise unchanged pane exactly once.
+        handled_key = compute_handled_key(content_hash, policy_fp, subtab_signature(space.sub_tabs))
+        if binding is not None and binding.last_handled_hash == handled_key:
             skipped.append(_build_skip(space, bkey, "unchanged_hash", content_hash[:12]))
             continue
 
@@ -931,6 +957,7 @@ def run_auto_decide_cycle(
                 content_hash=content_hash,
                 pane_text=hash_source,
                 detection_text=detection_text,
+                handled_key=handled_key,
             )
         )
 
@@ -978,11 +1005,6 @@ def run_auto_decide_cycle(
     )
     _prune_old_batches(batches_dir)
 
-    if custom_policy is not None:
-        resolved_policy: str | None = custom_policy.strip() or None
-    else:
-        resolved_policy, _ = load_custom_decider_policy(env, explicit_path=policy_file)
-
     prompt = build_decider_prompt(candidates, custom_policy=resolved_policy)
     if ay_runner is not None:
         raw_envelope = ay_runner(
@@ -1011,6 +1033,7 @@ def run_auto_decide_cycle(
     )
 
     results: list[DecideActionRecord] = []
+    enforced_by_bkey: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
         raw_item = decisions_by_ws.get(candidate.workspace_id)
         if raw_item is None:
@@ -1022,6 +1045,7 @@ def run_auto_decide_cycle(
                 "question": f"{candidate.label} 상태를 확인해 주세요.",
             }
         enforced = enforce_hard_stops(raw_item, candidate)
+        enforced_by_bkey[candidate.binding_key] = enforced
         action = enforced["action"]
 
         if dry_run:
@@ -1050,7 +1074,7 @@ def run_auto_decide_cycle(
         if action == "wait_external":
             store.mark_space_handled(
                 candidate.binding_key,
-                content_hash=candidate.content_hash,
+                content_hash=candidate.handled_key or candidate.content_hash,
                 revision=candidate.revision,
                 action="wait_external",
                 now=exec_now,
@@ -1097,7 +1121,7 @@ def run_auto_decide_cycle(
             )
             store.mark_space_handled(
                 candidate.binding_key,
-                content_hash=candidate.content_hash,
+                content_hash=candidate.handled_key or candidate.content_hash,
                 revision=candidate.revision,
                 action=action,
                 now=exec_now,
@@ -1269,7 +1293,7 @@ def run_auto_decide_cycle(
 
         store.mark_space_handled(
             candidate.binding_key,
-            content_hash=candidate.content_hash,
+            content_hash=candidate.handled_key or candidate.content_hash,
             revision=(
                 live_space.primary_pane.revision if live_space.primary_pane else candidate.revision
             ),
@@ -1287,6 +1311,7 @@ def run_auto_decide_cycle(
         )
 
     if not dry_run:
+        _record_decider_triage(store, results, enforced_by_bkey, now=now_fn())
         store.set_last_decide_meta(
             now,
             f"{len(candidates)} candidate(s) triaged -> {len(results)} decision(s)",
@@ -1305,6 +1330,27 @@ def run_auto_decide_cycle(
         llm_usage=llm_usage,
         conversation_id=conv_id,
     )
+
+
+def _record_decider_triage(
+    store: AutoStore,
+    results: Sequence[DecideActionRecord],
+    enforced_by_bkey: Mapping[str, Mapping[str, Any]],
+    *,
+    now: float,
+) -> None:
+    """Persist each verdict as the Space triage snapshot shown on the `hcmd auto` website."""
+    for rec in results:
+        enforced = enforced_by_bkey.get(rec.binding_key)
+        triage = decider_triage(enforced, rec.outcome) if enforced is not None else None
+        if triage is None:
+            continue
+        store.record_space_triage(
+            binding_key=rec.binding_key,
+            source="auto",
+            now=now,
+            **triage,
+        )
 
 
 def _trip_circuit_breaker_and_escalate(

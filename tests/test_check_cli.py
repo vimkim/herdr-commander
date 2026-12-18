@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -10,9 +11,11 @@ from pathlib import Path
 
 from test_cli_contract import FIXTURE_PATH, MockHerdrServer, run_cli
 
+from herdr_commander.auto_store import AutoStore, resolve_auto_db_path
 from herdr_commander.cli import _run_check
 from herdr_commander.formatters import OutputMode
 from herdr_commander.herdr_client import HerdrSocketClient
+from herdr_commander.snapshot import parse_snapshot
 
 # Fake script-mode launcher: answers every numbered target from the prompt's INPUT JSON,
 # counts calls in $FAKE_CALLS, and fails with exit 1 when $FAKE_MODE == "fail".
@@ -153,6 +156,39 @@ class CheckCliTests(unittest.TestCase):
             self.assertEqual(self._call_count(), 0)
             self.assertFalse((self.cursor_dir / "named-slot.json").exists())
             self.assertTrue((self.state / "herdr-commander" / "check" / "last-input.json").exists())
+
+    def test_brief_is_persisted_to_auto_db_for_the_website(self) -> None:
+        sock = self.tmp / "herdr.sock"
+        store = AutoStore(resolve_auto_db_path(self.state / "herdr-commander"))
+        store.ensure_schema()
+        # The daemon saw the Space while it was idle, so no `blocked:` decision exists yet.
+        store.sync_live_spaces(
+            parse_snapshot(_live_snapshot(self.tmp, unblock=True), self_workspace_id="w4"),
+            now=100.0,
+        )
+        with MockHerdrServer(sock, _live_snapshot(self.tmp)):
+            run1 = self._check(sock, "--json")
+            self.assertEqual(run1.returncode, 0, run1.stderr)
+        w1 = store.get_space_binding_by_ws("w1")
+        assert w1 is not None
+        with sqlite3.connect(store.db_path) as conn:
+            triage = conn.execute(
+                "SELECT triage_section, triage_source, triage_summary, triage_reply_prompt "
+                "FROM space_bindings WHERE workspace_id = 'w1'"
+            ).fetchone()
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        self.assertEqual(triage[:2], ("decision", "check"))
+        self.assertIn("요약 w1", triage[2])
+        self.assertIsNone(triage[3], "blocked menu answers are never stored as sendable text")
+        self.assertIn("last_check_at", meta)
+        self.assertEqual(json.loads(meta["last_check_brief"])["overview"], "fake overview")
+        opened = [
+            d
+            for d in store.list_decisions(status="open")
+            if d.dedupe_key == f"hcmd-check:{w1.binding_key}"
+        ]
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0].recommendation, "1번 승인")
 
 
 class CheckRunnerInvocationTests(unittest.TestCase):
