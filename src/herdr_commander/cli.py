@@ -1935,6 +1935,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dec_resolve.add_argument("--note", default=None, help="Resolution note")
 
+    p_dec_reopen = decision_sub.add_parser(
+        "reopen",
+        parents=[common],
+        help="Reopen a resolved or dismissed decision (e.g. one archived on Space close)",
+    )
+    p_dec_reopen.add_argument("decision_id", type=int, help="Decision ID to reopen")
+
     p_auto_report = auto_sub.add_parser(
         "report",
         parents=[common],
@@ -5556,6 +5563,9 @@ def _dispatch_auto(
                 note=ns.note,
             )
             return format_auto_decision(items, mode, action=status_val), EXIT_OK
+        if dsub == "reopen":
+            rec = store.reopen_decision(int(ns.decision_id))
+            return format_auto_decision([rec], mode, action="reopened"), EXIT_OK
         raise CliError(
             "UNKNOWN_COMMAND",
             f"Unsupported auto decision command {dsub!r}.",

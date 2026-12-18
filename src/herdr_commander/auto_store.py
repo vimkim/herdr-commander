@@ -44,6 +44,16 @@ from .models import (
 )
 
 _T = TypeVar("_T")
+
+# Dedupe-key prefixes of machine-generated decisions that follow the live Space lifecycle
+# (auto-resolved when the Space resumes working, changes label, closes, or goes offline).
+AUTO_DEDUPE_PREFIXES = ("hcmd-auto:", "hcmd-check:")
+_AUTO_DEDUPE_SQL = "(" + " OR ".join(f"dedupe_key LIKE '{p}%'" for p in AUTO_DEDUPE_PREFIXES) + ")"
+ARCHIVED_CLOSED_NOTE = "auto-archived: space closed"
+# Closed Spaces keep open manual decisions this long before archiving (Herdr restarts rebind).
+CLOSED_SPACE_ARCHIVE_GRACE = 24 * 3600.0
+# A decision updated within this many seconds after a Space's last sighting predates the close.
+_CLOSE_DETECTION_SLACK = 600.0
 _PR_HINT_RE = re.compile(r"(?:^|[/\-_])pr[-_]?(\d+)(?:$|[^0-9])", re.IGNORECASE)
 
 
@@ -440,6 +450,18 @@ class AutoStore:
             self._ensure_column_locked(
                 conn, "space_bindings", "was_focused", "INTEGER NOT NULL DEFAULT 0"
             )
+
+            archived = conn.execute(
+                "SELECT value FROM meta WHERE key = 'closed_space_decisions_archived'"
+            ).fetchone()
+            if archived is None:
+                self._archive_closed_space_decisions_locked(
+                    conn, ts=time.time(), source="migration", untouched_since_close=False
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) "
+                    "VALUES ('closed_space_decisions_archived', '1')"
+                )
 
             migrated = conn.execute(
                 "SELECT value FROM meta WHERE key = 'legacy_migrated'"
@@ -1207,6 +1229,120 @@ class AutoStore:
         )
         return len(ids)
 
+    def _archive_closed_space_decisions_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        ts: float,
+        source: str,
+        untouched_since_close: bool,
+    ) -> int:
+        """Dismiss open decisions of Spaces closed for `CLOSED_SPACE_ARCHIVE_GRACE` or longer.
+
+        Machine-generated (`AUTO_DEDUPE_PREFIXES`) rows are resolved at close time; this archives
+        the remaining manual and `blocked:` rows with an auditable note and event. The grace
+        period keeps decisions across Herdr restarts, where Spaces vanish and rebind later.
+        With `untouched_since_close`, rows created or reopened after the close are kept, so
+        `hcmd auto decision reopen <id>` is stable. Free-standing rows (no binding) never match.
+        """
+        sql = (
+            "SELECT d.id, d.binding_key, d.workspace_id, d.label, d.summary, "
+            "b.label AS space_label FROM decisions d "
+            "JOIN space_bindings b ON b.binding_key = d.binding_key "
+            "WHERE d.status = 'open' AND b.workspace_id IS NULL AND b.attention = 'closed' "
+            "AND b.last_seen_at <= ?"
+        )
+        if untouched_since_close:
+            sql += " AND d.updated_at <= b.last_seen_at + ?"
+            rows = conn.execute(
+                sql, (ts - CLOSED_SPACE_ARCHIVE_GRACE, _CLOSE_DETECTION_SLACK)
+            ).fetchall()
+        else:
+            rows = conn.execute(sql, (ts - CLOSED_SPACE_ARCHIVE_GRACE,)).fetchall()
+        for row in rows:
+            note = (
+                f"{ARCHIVED_CLOSED_NOTE} "
+                f"({row['space_label'] or row['label'] or row['binding_key']})"
+            )
+            conn.execute(
+                "UPDATE decisions SET status = 'dismissed', resolution_note = ?, "
+                "updated_at = ?, resolved_at = ? WHERE id = ? AND status = 'open'",
+                (note, ts, ts, int(row["id"])),
+            )
+            self._insert_event_locked(
+                conn,
+                ts=ts,
+                binding_key=row["binding_key"],
+                workspace_id=row["workspace_id"],
+                label=row["label"],
+                event_type="decision_archived",
+                attention="closed",
+                prev_attention=None,
+                summary=f"Decision #{row['id']} archived (space closed): {row['summary']}",
+                detail=note,
+                source=source,
+            )
+        return len(rows)
+
+    def reopen_decision(self, decision_id: int, *, now: float | None = None) -> DecisionRecord:
+        """Reopen a resolved or dismissed decision (for example one archived on Space close)."""
+        ts = time.time() if now is None else now
+        with self._connect() as conn:
+            with self._write_tx(conn):
+                row = conn.execute(
+                    "SELECT * FROM decisions WHERE id = ?", (decision_id,)
+                ).fetchone()
+                if row is None:
+                    raise CliError(
+                        "DECISION_NOT_FOUND",
+                        f"Decision #{decision_id} was not found.",
+                        "Run `hcmd auto decision list --status all` to inspect IDs.",
+                        exit_code=EXIT_DOMAIN,
+                    )
+                if row["status"] == "open":
+                    return self._row_to_decision(row)
+                dedupe = row["dedupe_key"]
+                if dedupe is not None:
+                    clash = conn.execute(
+                        "SELECT id FROM decisions WHERE dedupe_key = ? AND status = 'open' LIMIT 1",
+                        (dedupe,),
+                    ).fetchone()
+                    if clash is not None:
+                        raise CliError(
+                            "DECISION_REOPEN_CONFLICT",
+                            f"Decision #{clash['id']} is already open with the same dedupe key.",
+                            f"Resolve #{clash['id']} first or keep using it.",
+                            exit_code=EXIT_DOMAIN,
+                        )
+                conn.execute(
+                    """
+                    UPDATE decisions SET
+                        status = 'open',
+                        resolution_note = NULL,
+                        resolved_at = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (ts, decision_id),
+                )
+                self._insert_event_locked(
+                    conn,
+                    ts=ts,
+                    binding_key=row["binding_key"],
+                    workspace_id=row["workspace_id"],
+                    label=row["label"],
+                    event_type="decision_reopened",
+                    attention=None,
+                    prev_attention=None,
+                    summary=f"Decision #{decision_id} reopened: {row['summary']}",
+                    detail=row["resolution_note"],
+                    source="cli",
+                )
+                updated = conn.execute(
+                    "SELECT * FROM decisions WHERE id = ?", (decision_id,)
+                ).fetchone()
+        return self._row_to_decision(updated)
+
     def list_decisions(
         self,
         *,
@@ -1688,7 +1824,7 @@ class AutoStore:
                     if clean_label:
                         label_stale_rows = conn.execute(
                             "SELECT id FROM decisions "
-                            "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                            f"WHERE status = 'open' AND {_AUTO_DEDUPE_SQL} "
                             "AND (binding_key = ? OR workspace_id = ?) "
                             "AND label IS NOT NULL AND TRIM(label) != '' AND TRIM(label) != ?",
                             (effective_bkey, space.workspace_id, clean_label),
@@ -1702,7 +1838,7 @@ class AutoStore:
                     if space.attention == "working":
                         working_rows = conn.execute(
                             "SELECT id FROM decisions "
-                            "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                            f"WHERE status = 'open' AND {_AUTO_DEDUPE_SQL} "
                             "AND (binding_key = ? OR workspace_id = ?)",
                             (effective_bkey, space.workspace_id),
                         ).fetchall()
@@ -1715,7 +1851,7 @@ class AutoStore:
                     else:
                         resumed_rows = conn.execute(
                             "SELECT id FROM decisions "
-                            "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                            f"WHERE status = 'open' AND {_AUTO_DEDUPE_SQL} "
                             "AND (binding_key = ? OR workspace_id = ?) "
                             "AND EXISTS ("
                             "  SELECT 1 FROM activity_events ae "
@@ -1954,7 +2090,7 @@ class AutoStore:
                     new_events += 1
                     closed_dec_rows = conn.execute(
                         "SELECT id FROM decisions "
-                        "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%' "
+                        f"WHERE status = 'open' AND {_AUTO_DEDUPE_SQL} "
                         "AND (binding_key = ? OR workspace_id = ?)",
                         (bkey, prev["workspace_id"]),
                     ).fetchall()
@@ -1967,7 +2103,7 @@ class AutoStore:
 
                 remaining_auto_rows = conn.execute(
                     "SELECT id, workspace_id, binding_key FROM decisions "
-                    "WHERE status = 'open' AND dedupe_key LIKE 'hcmd-auto:%'"
+                    f"WHERE status = 'open' AND {_AUTO_DEDUPE_SQL}"
                 ).fetchall()
                 orphan_ids = [
                     int(r["id"])
@@ -1980,6 +2116,9 @@ class AutoStore:
                     orphan_ids,
                     note="auto-resolved: space offline",
                     ts=ts,
+                )
+                auto_resolved += self._archive_closed_space_decisions_locked(
+                    conn, ts=ts, source=source, untouched_since_close=True
                 )
 
         return RebindResult(

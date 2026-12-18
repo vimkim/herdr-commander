@@ -990,8 +990,8 @@ class AutoStoreSqliteTests(unittest.TestCase):
             self.assertEqual(lbl_after.status, "resolved")
             self.assertIn("label changed", lbl_after.resolution_note or "")
 
-            # 4) Space close and offline orphan sweep auto-resolve hcmd-auto decisions,
-            #    while manual sticky decisions remain open.
+            # 4) Space close and offline orphan sweep auto-resolve hcmd-auto decisions;
+            #    manual sticky decisions are archived (dismissed) once the grace period ends.
             close_dec = store.add_decision(
                 summary="Closing question",
                 workspace_id="w1",
@@ -1022,7 +1022,70 @@ class AutoStoreSqliteTests(unittest.TestCase):
             self.assertEqual(close_after.resolution_note, "auto-resolved: space closed")
             self.assertEqual(orphan_after.status, "resolved")
             self.assertEqual(orphan_after.resolution_note, "auto-resolved: space offline")
-            self.assertEqual(manual_final.status, "open")
+            self.assertEqual(manual_final.status, "open")  # grace period (Herdr restarts)
+
+            store.sync_live_spaces(
+                parse_snapshot(snap_empty, self_workspace_id="w4"), now=190.0 + 25 * 3600
+            )
+            manual_final = store.get_decision(manual_dec.id)
+            assert manual_final is not None
+            self.assertEqual(manual_final.status, "dismissed")
+            self.assertEqual(manual_final.resolution_note, "auto-archived: space closed (task-b)")
+            with sqlite3.connect(store.db_path) as conn:
+                events = [r[0] for r in conn.execute("SELECT event_type FROM activity_events")]
+            self.assertIn("decision_archived", events)
+
+            # 5) Archived decisions can be reopened and are not re-archived by later sweeps.
+            reopened = store.reopen_decision(manual_dec.id, now=190.0 + 26 * 3600)
+            self.assertEqual(reopened.status, "open")
+            self.assertIsNone(reopened.resolution_note)
+            self.assertIsNone(reopened.resolved_at)
+            self.assertEqual(store.reopen_decision(manual_dec.id).status, "open")
+            store.sync_live_spaces(
+                parse_snapshot(snap_empty, self_workspace_id="w4"), now=190.0 + 60 * 3600
+            )
+            self.assertEqual(store.get_decision(manual_dec.id).status, "open")
+
+    def test_backfill_archives_open_decisions_of_already_closed_spaces_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "auto.db"
+            store = AutoStore(db_path)
+            store.ensure_schema()
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT INTO space_bindings (binding_key, workspace_id, label, attention, "
+                    "last_seen_at, updated_at) VALUES "
+                    "('pr:8845', NULL, 'oos-p1', 'closed', 1.0, 1.0), "
+                    "('pr:9315', 'w34P', 'live-pr', 'done', 1.0, 1.0)"
+                )
+                conn.executemany(
+                    "INSERT INTO decisions (dedupe_key, binding_key, workspace_id, label, "
+                    "category, summary, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'approval', ?, 'open', 2.0, 2.0)",
+                    [
+                        ("oos:cleanup", "pr:8845", "w20N", "oos-p1", "closed-space ask"),
+                        (None, "pr:9315", "w34P", "live-pr", "live-space ask"),
+                        (None, None, None, None, "free-standing ask"),
+                    ],
+                )
+                conn.execute("DELETE FROM meta WHERE key = 'closed_space_decisions_archived'")
+
+            fresh = AutoStore(db_path)
+            fresh.ensure_schema()
+            by_summary = {d.summary: d for d in fresh.list_decisions(status="all")}
+            self.assertEqual(by_summary["closed-space ask"].status, "dismissed")
+            self.assertEqual(
+                by_summary["closed-space ask"].resolution_note,
+                "auto-archived: space closed (oos-p1)",
+            )
+            self.assertEqual(by_summary["live-space ask"].status, "open")
+            self.assertEqual(by_summary["free-standing ask"].status, "open")
+
+            # Runs once: a reopened decision on the closed binding stays open afterwards.
+            fresh.reopen_decision(by_summary["closed-space ask"].id)
+            again = AutoStore(db_path)
+            again.ensure_schema()
+            self.assertEqual(again.get_decision(by_summary["closed-space ask"].id).status, "open")
 
     def test_spaceless_label_isolation_and_shared_cwd_task_separation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
