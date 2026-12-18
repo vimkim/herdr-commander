@@ -5059,8 +5059,13 @@ def _record_commander_identity(
         cmd_rec = load_commander_record(resolve_commander_path(resolve_state_dir(env)))
     except OSError:
         cmd_rec = None
-    if cmd_rec is not None and cmd_rec.workspace_id != self_ws and spaces is not None:
-        if any(getattr(sp, "workspace_id", None) == cmd_rec.workspace_id for sp in spaces):
+    if cmd_rec is not None and cmd_rec.workspace_id != self_ws:
+        # Another pane owns Commander: take over the auto.db identity only when a live
+        # snapshot proves that Commander Space is gone. Without a snapshot (`hcmd auto ...`
+        # paths), never overwrite it, or a Space Lead would hijack Commander self-exclusion.
+        if spaces is None or any(
+            getattr(sp, "workspace_id", None) == cmd_rec.workspace_id for sp in spaces
+        ):
             return
     caller_cwd: str | None = None
     if spaces is not None:

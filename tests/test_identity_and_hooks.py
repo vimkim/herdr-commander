@@ -710,6 +710,18 @@ class IdentityCliAndHookTests(unittest.TestCase):
                 )
                 self.assertEqual(store.get_commander_identity()[0], "w1")
 
+                # `hcmd auto ...` paths pass only a store (no snapshot): a Space Lead must not
+                # clobber the registered Commander either (regression: w2T9 hijacked w2P2).
+                lead_env = {
+                    "HERDR_ENV": "1",
+                    "HERDR_WORKSPACE_ID": "w2",
+                    "XDG_STATE_HOME": str(state_home),
+                }
+                _record_commander_identity(lead_env, store=store)
+                self.assertEqual(store.get_commander_identity()[0], "w1")
+                _record_commander_identity(lead_env)
+                self.assertEqual(store.get_commander_identity()[0], "w1")
+
                 # Worker tab running _record_commander_identity also does not clobber.
                 _record_commander_identity(
                     {
